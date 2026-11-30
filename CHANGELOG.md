@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **The ticket page fits a phone.** Its two columns (plan and diff, then details and timeline) did not stack on a narrow screen, so the right column was squeezed to 70 pixels and the page scrolled sideways. They stack below 980 pixels now.
 - **Watch the agent work, live.** Each ticket page has a "Live agent log" card that follows the run as it happens: what the agent says, which tool it calls (file, command, search) and the start of each result, refreshed every two seconds. The engine now asks the Claude CLI for `stream-json` and writes a condensed, secret-scrubbed log per run (at most 1 MiB, `<data dir>/live/t<ticket>.jsonl`); the card says "running" while a job is running and "last run" afterwards.
 - **The agent no longer shows as "not connected" while it works.** The engine answered one request at a time, so its status check waited behind a long run and timed out. Status and capability checks are now answered at once.
 - **Several agents at once, within what the host can bear.** `TASKLANE_ENGINE_CONCURRENCY` (1 to 8, default 1) lets the engine run that many tickets side by side, never one ticket twice. `TASKLANE_MIN_FREE_MEM_MB` (default 8192) and `TASKLANE_MIN_FREE_DISK_GB` (default 20) hold a new development run back, without failing it, while the host is short; each sandbox is also limited to `TASKLANE_SANDBOX_CPUS` (default 2) cores, and the engine keeps at most 8 MiB of a run's output in memory.

@@ -862,7 +862,7 @@ pub async fn detail(
     }
     b.push_str(&delivery_card(&st, id, &d.state, &d.service, &source, &sess.csrf).await);
     // layout
-    b.push_str("<div class=\"grid\" style=\"grid-template-columns:minmax(0,2fr) minmax(0,1fr);align-items:start\"><div>");
+    b.push_str("<div class=\"grid g21\"><div>");
     if let Some(plan) = &d.plan {
         b.push_str(&format!("<div class=\"card\" style=\"margin-bottom:1rem\"><h2>Plan</h2><div class=\"prewrap\">{}</div></div>", esc(plan)));
     }
