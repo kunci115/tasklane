@@ -133,7 +133,8 @@ class Roles(Fixture):
         res = r["result"]
         self.assertEqual((res["level"], res["plan"], res["questions"]), (2, "do x", ["q?"]))
         self.assertEqual(res["exit_reason"], "ok")
-        self.assertEqual(res["usage"], {"tokens_in": 120, "tokens_out": 30, "secs": 1.5})
+        # 100 fresh + 20 cached input + 30 output; weighted: 100 + 0.1 * 20 + 5 * 30
+        self.assertEqual(res["usage"], {"tokens_in": 120, "tokens_out": 30, "tokens_weighted": 252, "secs": 1.5})
         a = self.record()["argv"]
         self.assertEqual(flag(a, "--tools"), "Read,Grep,Glob")
         self.assertEqual(flag(a, "--allowedTools"), "Read,Grep,Glob")
