@@ -219,8 +219,10 @@ pub async fn render(
     let paused = st.orch.is_paused().await.unwrap_or(false);
     let needs: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM tickets t JOIN services s ON s.id = t.service_id
-         WHERE NOT s.archived AND t.state IN ('awaiting_approval','failed')",
+         WHERE NOT s.archived AND NOT (s.hidden OR s.external_id = ANY($1))
+           AND t.state IN ('awaiting_approval','failed')",
     )
+    .bind(super::repos::hidden_repos())
     .fetch_one(pool)
     .await
     .unwrap_or(0);

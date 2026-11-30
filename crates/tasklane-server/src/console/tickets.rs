@@ -986,9 +986,11 @@ async fn repos_with_tickets(st: &AppState, states: &[String]) -> Vec<(i64, Strin
     sqlx::query_as(&format!(
         "SELECT s.id, s.external_id, count(*) FILTER (WHERE cardinality($1::text[]) = 0 OR {STATE_EXPR} = ANY($1))
          FROM services s JOIN tickets t ON t.service_id = s.id
-         WHERE NOT s.archived GROUP BY s.id, s.external_id ORDER BY lower(s.external_id)"
+         WHERE NOT s.archived AND NOT (s.hidden OR s.external_id = ANY($2))
+         GROUP BY s.id, s.external_id ORDER BY lower(s.external_id)"
     ))
     .bind(states)
+    .bind(super::repos::hidden_repos())
     .fetch_all(st.orch.pool())
     .await
     .unwrap_or_default()
@@ -1043,11 +1045,13 @@ pub async fn list(
         "SELECT count(*) FROM tickets t JOIN services s ON s.id = t.service_id
          WHERE NOT s.archived AND (cardinality($1::text[]) = 0 OR {STATE_EXPR} = ANY($1))
            AND ($2::text IS NULL OR t.title ILIKE $2 OR t.external_ref ILIKE $2 OR s.external_id ILIKE $2)
-           AND ($3::bigint IS NULL OR s.id = $3)"
+           AND ($3::bigint IS NULL OR s.id = $3)
+           AND NOT (s.hidden OR s.external_id = ANY($4))"
     ))
     .bind(&states_v)
     .bind(needle.as_deref())
     .bind(repo)
+    .bind(super::repos::hidden_repos())
     .fetch_one(st.orch.pool())
     .await
     .unwrap_or(0);
@@ -1059,6 +1063,7 @@ pub async fn list(
          WHERE NOT s.archived AND (cardinality($1::text[]) = 0 OR {STATE_EXPR} = ANY($1))
            AND ($2::text IS NULL OR t.title ILIKE $2 OR t.external_ref ILIKE $2 OR s.external_id ILIKE $2)
            AND ($5::bigint IS NULL OR s.id = $5)
+           AND NOT (s.hidden OR s.external_id = ANY($6))
          ORDER BY t.updated_at DESC, t.id DESC LIMIT $3 OFFSET $4"
     ))
     .bind(&states_v)
@@ -1066,6 +1071,7 @@ pub async fn list(
     .bind(i64::from(PER_PAGE))
     .bind(i64::from(page - 1) * i64::from(PER_PAGE))
     .bind(repo)
+    .bind(super::repos::hidden_repos())
     .fetch_all(st.orch.pool())
     .await
     .unwrap_or_default();
@@ -1074,9 +1080,11 @@ pub async fn list(
     // each tab says how many tickets it holds, so an empty one need not be opened to find out
     let by_state: Vec<(String, i64)> = sqlx::query_as(&format!(
         "SELECT {STATE_EXPR}, count(*) FROM tickets t JOIN services s ON s.id = t.service_id
-         WHERE NOT s.archived AND ($1::bigint IS NULL OR s.id = $1) GROUP BY {STATE_EXPR}"
+         WHERE NOT s.archived AND ($1::bigint IS NULL OR s.id = $1)
+           AND NOT (s.hidden OR s.external_id = ANY($2)) GROUP BY {STATE_EXPR}"
     ))
     .bind(repo)
+    .bind(super::repos::hidden_repos())
     .fetch_all(st.orch.pool())
     .await
     .unwrap_or_default();
@@ -1155,10 +1163,12 @@ pub async fn list(
                 let elsewhere: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM tickets t JOIN services s ON s.id = t.service_id
                      WHERE NOT s.archived AND ($1::bigint IS NULL OR s.id = $1)
-                       AND (t.title ILIKE $2 OR t.external_ref ILIKE $2 OR s.external_id ILIKE $2)",
+                       AND (t.title ILIKE $2 OR t.external_ref ILIKE $2 OR s.external_id ILIKE $2)
+                       AND NOT (s.hidden OR s.external_id = ANY($3))",
                 )
                 .bind(repo)
                 .bind(needle.as_deref())
+                .bind(super::repos::hidden_repos())
                 .fetch_one(st.orch.pool())
                 .await
                 .unwrap_or(0);

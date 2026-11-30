@@ -45,11 +45,14 @@ async fn start(st: &AppState, sess: &Session) -> Response {
         "Learn how a repository works, think out loud about a feature, then turn the conversation into an issue. The AI only reads; it changes nothing.",
         "",
     );
-    let repos =
-        sqlx::query("SELECT id, external_id FROM services WHERE NOT archived ORDER BY external_id")
-            .fetch_all(st.orch.pool())
-            .await
-            .unwrap_or_default();
+    let repos = sqlx::query(
+        "SELECT id, external_id FROM services
+             WHERE NOT archived AND NOT (hidden OR external_id = ANY($1)) ORDER BY external_id",
+    )
+    .bind(super::repos::hidden_repos())
+    .fetch_all(st.orch.pool())
+    .await
+    .unwrap_or_default();
     if repos.is_empty() {
         b.push_str(&empty(
             "No repositories yet",

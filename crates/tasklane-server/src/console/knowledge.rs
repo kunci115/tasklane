@@ -44,8 +44,10 @@ pub async fn page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
     let rows = sqlx::query(
         "SELECT s.id, s.external_id, s.agent_profile,
                 (SELECT count(*) FROM memory_notes m WHERE m.service_id = s.id) AS notes
-         FROM services s WHERE NOT s.archived ORDER BY s.external_id",
+         FROM services s WHERE NOT s.archived AND NOT (s.hidden OR s.external_id = ANY($1))
+         ORDER BY s.external_id",
     )
+    .bind(super::repos::hidden_repos())
     .fetch_all(st.orch.pool())
     .await
     .unwrap_or_default();
@@ -190,8 +192,10 @@ async fn sources_html(st: &AppState, csrf: &str) -> String {
     .await
     .unwrap_or_default();
     let repos: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT id, external_id FROM services WHERE NOT archived ORDER BY external_id",
+        "SELECT id, external_id FROM services
+         WHERE NOT archived AND NOT (hidden OR external_id = ANY($1)) ORDER BY external_id",
     )
+    .bind(super::repos::hidden_repos())
     .fetch_all(st.orch.pool())
     .await
     .unwrap_or_default();
@@ -437,8 +441,10 @@ async fn tools_html(st: &AppState, csrf: &str) -> String {
     .await
     .unwrap_or_default();
     let repos: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT id, external_id FROM services WHERE NOT archived ORDER BY external_id",
+        "SELECT id, external_id FROM services
+         WHERE NOT archived AND NOT (hidden OR external_id = ANY($1)) ORDER BY external_id",
     )
+    .bind(super::repos::hidden_repos())
     .fetch_all(st.orch.pool())
     .await
     .unwrap_or_default();

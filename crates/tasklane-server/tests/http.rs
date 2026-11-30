@@ -2808,6 +2808,29 @@ async fn repositories_on_the_hidden_list_stay_out_of_the_list_and_the_map() {
     assert!(map.contains("org/repo") && !map.contains("acme/hidden"));
     let (_, _, shown) = send(&e.app, get("/services?hidden=1", Some(e.cookie.clone()))).await;
     assert!(shown.contains("acme/hidden") && !shown.contains("Show in list"));
+    // the other pages that name repositories leave it out as well, and so do its tickets
+    sqlx::query(
+        "INSERT INTO tickets (service_id, external_ref, title, state)
+         SELECT id, 'hid-1', 'Hidden repo ticket', 'failed' FROM services WHERE external_id = 'acme/hidden'",
+    )
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    for path in [
+        "/tickets?view=all",
+        "/knowledge",
+        "/ask",
+        "/pulls",
+        "/system",
+    ] {
+        let (_, _, page) = send(&e.app, get(path, Some(e.cookie.clone()))).await;
+        assert!(
+            !page.contains("acme/hidden") && !page.contains("Hidden repo ticket"),
+            "{path} still shows a hidden repository"
+        );
+    }
+    let (_, _, all) = send(&e.app, get("/tickets?view=all", Some(e.cookie.clone()))).await;
+    assert!(all.contains("Tickets"), "the page itself still renders");
 }
 
 #[tokio::test]

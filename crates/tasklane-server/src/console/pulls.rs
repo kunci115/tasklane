@@ -51,8 +51,10 @@ fn cache_key(st: &Arc<AppState>) -> usize {
 
 async fn load(st: &Arc<AppState>) -> (Vec<RepoPulls>, usize) {
     let rows = sqlx::query(
-        "SELECT external_id, source FROM services WHERE NOT archived AND kind = 'repo' ORDER BY external_id",
+        "SELECT external_id, source FROM services
+         WHERE NOT archived AND kind = 'repo' AND NOT (hidden OR external_id = ANY($1)) ORDER BY external_id",
     )
+    .bind(super::repos::hidden_repos())
     .fetch_all(st.orch.pool())
     .await
     .unwrap_or_default();
@@ -682,8 +684,10 @@ pub async fn switch(
 /// The page's section that lists which repositories may merge from here.
 async fn switches_html(st: &AppState, csrf: &str) -> String {
     let rows = sqlx::query(
-        "SELECT external_id, mode, agent_profile->>'console_merge' AS on_ FROM services WHERE NOT archived AND kind = 'repo' ORDER BY external_id",
+        "SELECT external_id, mode, agent_profile->>'console_merge' AS on_ FROM services
+         WHERE NOT archived AND kind = 'repo' AND NOT (hidden OR external_id = ANY($1)) ORDER BY external_id",
     )
+    .bind(super::repos::hidden_repos())
     .fetch_all(st.orch.pool())
     .await
     .unwrap_or_default();
