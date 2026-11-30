@@ -21,7 +21,7 @@ Nothing reached the owner without opening the console. Token cost was not in the
 * **A ticket counts in the week of its merge**, a failure in the week it happened. A ticket that took two days is one
   merge, not two half tickets, and a week is never changed by what happens to a ticket later.
 * **The Health page** shows the table under the Results card. The first row is the week still going.
-* **Telegram, owners only.** On Monday morning (01:00 UTC, 08:00 in Jakarta) each owner with a numeric Telegram id is
+* **Telegram, owners only.** On Monday morning (01:00 UTC) each owner with a numeric Telegram id is
   sent the week that has ended and the one before it to compare with. A week with nothing in it is not sent. Writing
   `/report` to the bot gives the last four weeks at any time, so a change can be checked the same day. Team approvers
   and strangers get what they always got.

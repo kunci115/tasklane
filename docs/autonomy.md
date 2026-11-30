@@ -53,7 +53,7 @@ A retry never skips review: only a commit a reviewer approved can go straight to
 | Everything on its own, a person only when something fails | Mode `full` (the default behaviour of `full`) |
 | Mostly on its own, but ask about risky tickets | Mode `full` and tick **Ask a person about risky tickets** in the repository's Settings |
 | Always ask a person | Mode `triage`, or `always_ask: true` in `.tasklane.yml` |
-| More protected areas (matter in `triage` mode, or in `full` with the careful setting) | Add paths in the console, or `protected_paths` in `.tasklane.yml` |
+| More protected areas (matter in `triage` mode, or in `full` with the careful setting) | Add `protected_paths` in `.tasklane.yml` (the console lists them, read-only) |
 | Smaller changes only (same) | `max_diff_lines` in `.tasklane.yml` |
 | A hard stop | Mode `watch`, or **Pause all work** in the console |
 | Limit cost | `TASKLANE_MAX_TOKENS_PER_TICKET`, and `TASKLANE_MAX_DEV` for parallel runs |

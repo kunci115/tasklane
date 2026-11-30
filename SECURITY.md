@@ -1,6 +1,6 @@
 # Security policy
 
-tasklane is in design phase and has no released version. Report security concerns privately through GitHub's "Report a vulnerability" feature on this repository, not in a public issue.
+tasklane is pre-release software (see the latest release). Report security concerns privately through GitHub's "Report a vulnerability" feature on this repository, not in a public issue, and say which release you tested.
 
 Design rules that every change must keep:
 

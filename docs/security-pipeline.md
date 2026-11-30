@@ -1,7 +1,7 @@
 # Security pipeline: alerts in, audit log out
 
 tasklane is not a SIEM and does not detect or block attacks. It helps with the part after detection: an alert
-becomes a ticket, an agent proposes the fix as a pull request, a person approves the exact plan and diff, and the
+becomes a ticket, an agent proposes the fix as a pull request, a person approves the exact plan (and, unless the repository is hands-off, the exact diff), and the
 result is visible in the SIEM. Both directions are off until you set a secret.
 
 ```
@@ -36,7 +36,7 @@ What the alert can and can not do:
 - Severity is a **floor** on the risk level (`medium` → level 2, `high` and `critical` → level 3). Triage can raise it, never lower it.
 - A ticket made from an alert **always waits for a person**, whatever its level or the repository's mode.
 - The alert's text goes into the issue inside a fenced block marked as data from the alert source. Anything that looks like an instruction in it is not one.
-- Nothing is merged without the usual approval of the exact plan and diff.
+- Nothing is merged without the reviewer's approval of the exact commit and a green CI, and a ticket made from an alert always waits for a person to approve its plan. Unless the repository is hands-off, a protected-path or very big diff waits again for approval of that exact diff.
 
 ## Audit log out: `GET /api/v1/audit`
 

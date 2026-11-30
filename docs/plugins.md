@@ -18,7 +18,7 @@ tasklane talks to everything outside itself through plug-ins: a **ticket source*
 5. **Tokens and keys passed in `params` are secrets.** Never log them and never put them in error messages. Tests should check for that (the GitHub plug-in's tests have a leak check to copy).
 6. Never crash the read loop: catch every exception and answer with an error. A line that is not JSON is ignored.
 7. The core gives a plug-in **only the environment variables listed for it** (`TASKLANE_SOURCE_ENV`, `TASKLANE_ENGINE_ENV`, `TASKLANE_CHAT_ENV`), nothing else.
-8. A plug-in that stops answering is killed after the call's timeout and started again on the next call.
+8. A call that gets no answer within its timeout fails with a timeout error. A plug-in whose process has exited is started again on the next call; a process that is still running is not killed, so keep the read loop alive and answer every request.
 
 The exact operations and JSON shapes for every role are in [docs/design/06-plugin-operations.md](design/06-plugin-operations.md); the contracts and their rules are in [docs/design/03-plugin-interfaces.md](design/03-plugin-interfaces.md).
 

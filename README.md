@@ -23,6 +23,7 @@ Open an issue, get a reviewed pull request. You decide, per repository, how much
   <a href="#safety-model">Safety model</a> ·
   <a href="docs/operations.md">Operations guide</a> ·
   <a href="docs/design">Design</a> ·
+  <a href="https://github.com/kunci115/tasklane/wiki">Wiki</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
   <a href="#support-the-project">Support</a>
 </p>
@@ -42,7 +43,7 @@ It is the orchestration layer around an agent, not another agent: a durable job 
 - **The agent holds no keys.** The daemon pushes and merges with short-lived, single-repository tokens. The agent runs read-only, or in a locked-down Docker container with no secrets.
 - **Work survives crashes.** A Postgres queue with `SKIP LOCKED` claims, leases, heartbeats and fencing tokens means a job never runs twice and a dead worker's job is picked up again.
 - **Two installs do not collide.** An install claims a repository on GitHub with an atomic ref; a second install on the same repository stays out of the way.
-- **Bring your own agent or tracker.** Ticket sources, agent engines, notifiers and chat channels are separate programs speaking JSON lines over stdio. Python plug-ins ship today; any language works.
+- **Bring your own agent or tracker.** Ticket sources, agent engines and chat channels are separate programs speaking JSON lines over stdio. Python plug-ins ship today; any language works.
 - **One daemon, one database, no build step.** The web console is served by the daemon: setup, approvals, a live 3D map of agents at work (and an office where each agent has a desk), replay, and a conversation with the AI about a repository.
 
 ## How it works
@@ -53,7 +54,7 @@ It is the orchestration layer around an agent, not another agent: a durable job 
 2. **Develop.** After approval (or at once in a `full` repository), the developer agent edits files in a throwaway git worktree. It cannot push.
 3. **Re-check.** tasklane scores the real diff with the same fixed rules. In `triage` mode (and in `full` with the risky-ticket setting) a protected path or a much bigger change than planned sends it back for approval of that exact diff.
 4. **Pull request, review, CI.** tasklane opens the PR and a second agent reviews the diff at once, so a change the reviewer sends back does not wait for a slow CI run on code that is about to change. Then it waits for your CI. Requested changes, and a red CI, go back to the developer, within a retry budget. Only a commit that was both approved and passed CI is merged.
-5. **Merge.** Only the reviewed head commit is merged, to your development branch, and only if branch rules pass on the server. Promotion to production is outside the system.
+5. **Merge.** Only the reviewed head commit is merged, into the repository's target branch (its default branch unless you set another, for example `dev`), and only if branch rules pass on the server. Promotion to production is outside the system.
 
 ## Quickstart
 
@@ -172,7 +173,7 @@ The agent can run **unsandboxed** only if you explicitly opt in; the default is 
 
 **How is it different from running a coding agent in CI?** tasklane is the layer around the agent: the queue, the risk rules, the approvals, the review step, retries, an audit trail and a console. You can swap the agent without changing how work is controlled.
 
-**Can it merge to production?** No. It merges to a development branch after CI and review. Promotion is yours.
+**Can it merge to production?** It never deploys. It merges the reviewed commit into the branch you set per repository (the default branch unless you choose another, for example `dev`) after review and CI, and releasing from there is yours.
 
 **Does every developer need a Claude account?** No. One install can use shared accounts for everything. If your company gives each person an account, people can sign in to the console and add their own: work then runs on the account of whoever approved it, and shared accounts are the fallback. Use API keys for shared accounts; a subscription token is one person's plan.
 
@@ -195,7 +196,7 @@ tasklane is **pre-release (0.1.0-alpha.5)**. Expect rough edges, and read the ne
 |---|---|
 | Core | Rust (2021 edition): [tokio](https://tokio.rs) (async runtime), [axum](https://github.com/tokio-rs/axum) 0.8 (HTTP), [sqlx](https://github.com/launchbadge/sqlx) 0.8 (PostgreSQL, embedded migrations), serde and serde_json, thiserror, sha2, hmac, subtle (constant-time comparison), base64, getrandom |
 | Database | PostgreSQL 14+ (the queue, state and audit trail live here; no Redis, no broker) |
-| Plug-ins | Python 3 standard library only (no pip dependencies): `source-github`, `engine-claude`, `chat-telegram` |
+| Plug-ins | Python 3 standard library only (no pip dependencies): `source-github`, `source-gitlab`, `engine-claude`, `engine-cli`, `chat-telegram` |
 | Agent | [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI, driven by the `engine-claude` plug-in |
 | Console | Server-rendered HTML from the daemon, plain CSS and JavaScript, a canvas-drawn 3D map; no frontend framework and no build step. Fonts bundled: Inter, JetBrains Mono, Chakra Petch ([docs/THIRD_PARTY.md](docs/THIRD_PARTY.md)) |
 | Packaging | One Docker image (Debian bookworm, Node 22 for the CLI) and Docker Compose files |
@@ -204,8 +205,9 @@ tasklane is **pre-release (0.1.0-alpha.5)**. Expect rough edges, and read the ne
 
 | | |
 |---|---|
+| [Wiki](https://github.com/kunci115/tasklane/wiki) | Guides for installing, using, running and extending tasklane, page by page |
 | [Writing a plug-in](docs/plugins.md) | The protocol in one page, a tested template, how to register a plug-in |
-| [Evaluations](docs/evals.md) | Fixed cases that measure triage, review, duplicate and device roles; baseline comparison; outcome metrics |
+| [Evaluations](docs/evals.md) | Fixed cases for six agent roles, with a baseline to compare against; outcome metrics |
 | [Roadmap and status](docs/roadmap.md) | Each part of the design: built, next, and what has run for real |
 | [Autonomy and escalation](docs/autonomy.md) | When agents act alone, when a person is needed, and every setting that turns the dial |
 | [GBrain with tasklane](docs/gbrain.md) | Optional: connect a GBrain you run as a memory for the agents and, over MCP, for developers' AI tools; off unless you set it up |
