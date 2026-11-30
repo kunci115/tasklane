@@ -724,7 +724,7 @@ pub async fn detail(
         b.push_str(&order_card(&st, id, &sess.csrf, &sess.role).await);
         b.push_str(&message_card(&st, id, &d.state, &sess.csrf).await);
     }
-    b.push_str(&delivery_card(&st, id, &d.state).await);
+    b.push_str(&delivery_card(&st, id, &d.state, &d.service, &source).await);
     // layout
     b.push_str("<div class=\"grid\" style=\"grid-template-columns:minmax(0,2fr) minmax(0,1fr);align-items:start\"><div>");
     if let Some(plan) = &d.plan {
@@ -1176,14 +1176,15 @@ type DeliveryRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 /// Where the change goes and how far it has come: the branch it merges into, whether it reached
 /// the default branch (the repository's release line), and the release tag that holds it.
-async fn delivery_card(st: &AppState, id: i64, state: &str) -> String {
+async fn delivery_card(st: &AppState, id: i64, state: &str, repo: &str, source: &str) -> String {
     let row: Option<DeliveryRow> =
         sqlx::query_as(
-            "SELECT t.base_branch, t.released_in, s.agent_profile->>'target_branch', s.facts->>'default_branch'
+            "SELECT t.base_branch, t.released_in, s.agent_profile->>'target_branch', s.facts->>'default_branch', s.agent_profile->>'promote_workflow'
                FROM tickets t JOIN services s ON s.id = t.service_id WHERE t.id = $1",
         )
         .bind(id)
@@ -1191,7 +1192,7 @@ async fn delivery_card(st: &AppState, id: i64, state: &str) -> String {
         .await
         .ok()
         .flatten();
-    let Some((stored, released, target, default)) = row else {
+    let Some((stored, released, target, default, promote)) = row else {
         return String::new();
     };
     let default = default
@@ -1264,7 +1265,88 @@ async fn delivery_card(st: &AppState, id: i64, state: &str) -> String {
             None => "No release tag yet".to_string(),
         },
     ));
-    h.push_str("</ul></div>");
+    h.push_str("</ul>");
+    if merged && !reached_default && source == "github" {
+        h.push_str(&deploy_steps(
+            repo,
+            &base,
+            &default,
+            promote.as_deref(),
+            released.is_some(),
+        ));
+    }
+    h.push_str("</div>");
+    h
+}
+
+/// Click-by-click steps for the part tasklane leaves to a person: moving the merged work from the
+/// target branch to the release branch and tagging it. The link to the repository's own promote
+/// workflow comes from the `promote_workflow` setting (a file name under `.github/workflows`).
+fn deploy_steps(
+    repo: &str,
+    base: &str,
+    default: &str,
+    workflow: Option<&str>,
+    tagged: bool,
+) -> String {
+    let repo = esc(repo);
+    let link = |path: &str, text: &str| {
+        format!("<a href=\"https://github.com/{repo}/{path}\" target=\"_blank\" rel=\"noopener\">{text}</a>")
+    };
+    let (base, default) = (esc(base), esc(default));
+    let mut h = String::from(
+        "<h3 style=\"margin:.8rem 0 .3rem\">To put it live</h3><p class=\"small muted\">Tasklane stops at the merge. These steps are yours.</p><ol style=\"margin:.3rem 0;padding-left:1.3rem\">"
+    );
+    let wf = workflow
+        .filter(|w| {
+            !w.is_empty()
+                && w.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+        .map(|w| format!("actions/workflows/{}", esc(w)));
+    match wf {
+        Some(path) => {
+            h.push_str(&format!(
+                "<li>Wait until the checks on <code>{base}</code> are green and staging shows the change: {}.</li>",
+                link(&format!("commits/{base}"), &format!("commits on <code>{base}</code>"))
+            ));
+            h.push_str(&format!(
+                "<li>Open {}, press <strong>Run workflow</strong> (top right of the list of runs).</li>",
+                link(&path, "the promote workflow")
+            ));
+            h.push_str(&format!(
+                "<li>Leave <em>Use workflow from</em> on <code>{default}</code>. Leave <strong>version</strong> empty and pick <strong>bump</strong> (<code>patch</code> for a fix, <code>minor</code> for a feature), then press the green <strong>Run workflow</strong>.</li>"
+            ));
+            h.push_str(&format!(
+                "<li>Open the new run and watch it: it refuses when <code>{base}</code> is not releasable, then fast-forwards <code>{default}</code>, pushes the <code>v*</code> tag and starts the release.</li>"
+            ));
+            h.push_str(&format!(
+                "<li>Open {} and wait for the production deploy to finish. This card shows the tag within about 10 minutes.</li>",
+                link("actions/workflows/release.yml", "the Release workflow")
+            ));
+        }
+        None => {
+            h.push_str(&format!(
+                "<li>Open {} and check the checks on <code>{base}</code> are green.</li>",
+                link(
+                    &format!("commits/{base}"),
+                    &format!("the commits on <code>{base}</code>")
+                )
+            ));
+            h.push_str(&format!(
+                "<li>Bring <code>{base}</code> into <code>{default}</code> the way your repository does it (a pull request from <code>{base}</code> to <code>{default}</code>: {}).</li>",
+                link(&format!("compare/{default}...{base}?expand=1"), "open it here")
+            ));
+            h.push_str(&format!(
+                "<li>Make the release tag: {}, <strong>Choose a tag</strong>, type a new version such as <code>v1.2.3</code>, target <code>{default}</code>, then <strong>Publish release</strong>.</li>",
+                link("releases/new", "Releases, Draft a new release")
+            ));
+        }
+    }
+    if tagged {
+        h.push_str("<li>Done: the tag above holds this change.</li>");
+    }
+    h.push_str("</ol>");
     h
 }
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **After a merge the ticket page gives the clicks to put it live.** When a change is merged into a branch other than the release branch, the **Where it goes** card adds a numbered list: check the commits, run the repository's promote workflow (set its file name in the repository profile as `promote_workflow`) or open the pull request and draft the release, then watch the Release run. tasklane still makes no tag itself.
 - **The ticket page says where the change goes and whether it was released.** A new card, **Where it goes**, shows the branch the change will be merged into (or was, with the commit), whether it reached the default branch (when the repository merges into another branch first, such as `dev`), and the release tag that holds it, or that none does yet. tasklane looks for the tag itself every ten minutes for changes merged in the last 90 days (new optional source operation `release_of`; the GitHub one compares the commit with the `v*` tags in version order). tasklane never makes tags. New ticket columns `released_in`, `release_checked_at`.
 - **Jobs of a repository in `watch` mode are no longer picked up and put back every two minutes.** That made the live map show the triage agent as busy for a moment while "Working now" stayed empty. They now wait until the repository is switched on.
 
