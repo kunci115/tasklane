@@ -110,7 +110,7 @@ const EDGES: &[(State, State, &[Actor])] = &[
     (New, Triaged, &[Orchestrator]),
     (New, NeedsInfo, &[Orchestrator]),
     (New, DuplicateProposed, &[Orchestrator]),
-    (NeedsInfo, New, &[Reporter]),
+    (NeedsInfo, New, &[Reporter, Approver]),
     (NeedsInfo, ClosedStale, &[Timer]),
     (DuplicateProposed, ClosedDuplicate, &[Approver]),
     (DuplicateProposed, Triaged, &[Approver]),

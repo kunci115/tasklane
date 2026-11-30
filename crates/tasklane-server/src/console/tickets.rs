@@ -1118,9 +1118,18 @@ async fn message_card(st: &AppState, id: i64, state: &str, csrf: &str) -> String
     .unwrap_or_default();
     // states in which a model run may be going on right now
     let running = matches!(state, "new" | "developing" | "reviewing");
-    let mut h =
-        String::from("<div class=\"card\" style=\"margin:1rem 0\"><h2>Message to the agent</h2>");
-    h.push_str(if running {
+    let asking = state == "needs_info";
+    let mut h = format!(
+        "<div class=\"card\" style=\"margin:1rem 0\"><h2>{}</h2>",
+        if asking {
+            "Answer the agent's question"
+        } else {
+            "Message to the agent"
+        }
+    );
+    h.push_str(if asking {
+        "<p class=\"hint\">The agent asked the questions below (they are also on the issue). <strong>Send</strong> answers them here: your answer goes on the issue and the agent plans again at once. You can also answer on GitHub.</p>"
+    } else if running {
         "<p class=\"hint\">The agent is working or about to. <strong>Send</strong> gives it your message at its next step. <strong>Stop and restart now</strong> ends the run that is going on and starts it again at once with your message (what it had written so far is dropped; no attempt is used up).</p>"
     } else {
         "<p class=\"hint\">Your message is given to the next run on this ticket (after approval, or when you try again). It comes with your name; the agent follows it in addition to the issue, but it never overrides the safety rules.</p>"
@@ -1185,6 +1194,12 @@ pub async fn send_message(
         return (StatusCode::CONFLICT, "That ticket is finished.").into_response();
     }
     let author = format!("{}:{}", sess.channel, sess.reference);
+    if state == "needs_info" {
+        return match st.orch.answer_question(id, &author, &f.body).await {
+            Ok(_) => redirect(&format!("/tickets/{id}")),
+            Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
+        };
+    }
     if let Err(e) = st.orch.add_message(id, &author, &f.body).await {
         return (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response();
     }

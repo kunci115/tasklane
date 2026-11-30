@@ -3232,6 +3232,50 @@ async fn reference_documents_are_added_read_and_removed_and_their_credential_sta
 }
 
 #[tokio::test]
+async fn a_ticket_waiting_for_the_reporter_can_be_answered_in_the_console() {
+    let Some(e) = env().await else { return };
+    let t = seed_ticket(&e, "72", "Needs an answer", "needs_info", 3).await;
+    let (_, _, page) = send(
+        &e.app,
+        get(&format!("/tickets/{t}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(
+        page.contains("Answer the agent&#39;s question")
+            || page.contains("Answer the agent's question")
+    );
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &format!("/tickets/{t}/message"),
+            format!("csrf={}&body=Keep+the+number+random&now=0", e.csrf),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert!(st.is_redirection());
+    let state: String = sqlx::query_scalar("SELECT state FROM tickets WHERE id = $1")
+        .bind(t)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "new", "the answer sends it back to triage");
+    let jobs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM jobs WHERE ticket_id = $1 AND kind = 'triage'")
+            .bind(t)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(jobs, 1);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM ticket_messages WHERE ticket_id = $1")
+        .bind(t)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
 async fn people_who_can_approve_send_the_agent_a_message_and_others_cannot() {
     let Some(e) = env().await else { return };
     let t = seed_ticket(&e, "71", "Working on it", "developing", 1).await;

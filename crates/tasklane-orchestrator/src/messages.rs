@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 
-use crate::{Error, Orchestrator};
+use crate::{Error, Orchestrator, MARKER};
 
 pub const MAX_CHARS: usize = 10_000;
 
@@ -80,5 +80,60 @@ impl Orchestrator {
             Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).contains("\"cancelled\": true"),
             _ => false,
         }
+    }
+
+    /// Answer the question a ticket is waiting on from the console: the answer is kept as a message to
+    /// the agent, shown on the issue, and the ticket goes back to triage. Returns false when the ticket
+    /// was not waiting for the reporter any more.
+    pub async fn answer_question(
+        &self,
+        ticket_id: i64,
+        author: &str,
+        answer: &str,
+    ) -> Result<bool, Error> {
+        use tasklane_core::state::{transition, Actor, State};
+        let waiting: Option<(String, String)> = sqlx::query_as(
+            "SELECT s.external_id, t.external_ref FROM tickets t JOIN services s ON s.id = t.service_id WHERE t.id = $1 AND t.state = 'needs_info'",
+        )
+        .bind(ticket_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((service, reference)) = waiting else {
+            return Ok(false);
+        };
+        self.add_message(ticket_id, author, answer).await?;
+        transition(State::NeedsInfo, State::New, Actor::Approver)
+            .map_err(|e| Error::Fatal(e.to_string()))?;
+        let mut tx = self.pool.begin().await?;
+        let r = sqlx::query("UPDATE tickets SET state = 'new', updated_at = now() WHERE id = $1 AND state = 'needs_info'")
+            .bind(ticket_id)
+            .execute(&mut *tx)
+            .await?;
+        if r.rows_affected() != 1 {
+            return Ok(false);
+        }
+        sqlx::query("INSERT INTO jobs (ticket_id, kind) VALUES ($1, 'triage')")
+            .bind(ticket_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ($1, 'ticket.answered', $2, '{}')")
+            .bind(author)
+            .bind(ticket_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let body = format!(
+            "{MARKER}\nAnswer from the team console:\n\n{}",
+            answer.trim()
+        );
+        let _ = self
+            .source
+            .call(
+                "comment",
+                json!({"service": service, "ref": reference, "body": body}),
+                self.cfg.call_timeout,
+            )
+            .await;
+        Ok(true)
     }
 }
