@@ -20,6 +20,11 @@
     var ex = e.target.closest("[data-expand-all]");
     if (ex) { document.querySelectorAll(ex.getAttribute("data-expand-all") + " details").forEach(function (d) { d.open = ex.dataset.state !== "open"; }); ex.dataset.state = ex.dataset.state === "open" ? "" : "open"; }
   });
+  // a choice that applies as soon as it is made; the form's button does the same without this file
+  document.addEventListener("change", function (e) {
+    var s = e.target.closest("[data-submit-on-change]");
+    if (s && s.form) s.form.submit();
+  });
   // double submit guard: a form posts once
   document.addEventListener("submit", function (e) {
     var f = e.target;

@@ -910,6 +910,85 @@ async fn the_ticket_list_filters_by_view_and_searches_without_trusting_the_query
 }
 
 #[tokio::test]
+async fn the_ticket_list_can_show_one_repository_and_keeps_that_choice() {
+    let Some(e) = env().await else { return };
+    // one repository with tickets: nothing to choose from, so no choice is offered
+    seed_ticket(&e, "1", "Printing fails", "failed", 1).await;
+    seed_ticket(&e, "2", "Footer typo", "merged", 1).await;
+    let (_, _, one) = send(&e.app, get("/tickets", Some(e.cookie.clone()))).await;
+    assert!(!one.contains("name=\"repo\""), "{one}");
+    sqlx::query("INSERT INTO tickets (service_id, external_ref, title, state, level) SELECT id, '7', 'Slow export', 'failed', 1 FROM services WHERE external_id = 'org/watched'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let ids: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT external_id, id FROM services WHERE external_id IN ('org/repo', 'org/watched')",
+    )
+    .fetch_all(&e.pool)
+    .await
+    .unwrap();
+    let id = |name: &str| ids.iter().find(|(n, _)| n == name).unwrap().1;
+    let (repo, watched) = (id("org/repo"), id("org/watched"));
+
+    let (_, _, all) = send(&e.app, get("/tickets", Some(e.cookie.clone()))).await;
+    assert!(all.contains("Printing fails") && all.contains("Slow export"));
+    assert!(all.contains("All repositories (3)"), "{all}");
+    assert!(all.contains(&format!("<option value=\"{repo}\">repo (2)</option>")));
+    assert!(all.contains(&format!("<option value=\"{watched}\">watched (1)</option>")));
+    assert!(all.contains("<th>Repository</th>"));
+
+    let (_, _, only) = send(
+        &e.app,
+        get(&format!("/tickets?repo={watched}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(only.contains("Slow export") && !only.contains("Printing fails"));
+    assert!(only.contains(&format!("<option value=\"{watched}\" selected>")));
+    assert!(only.contains("The issues of org/watched."));
+    assert!(
+        !only.contains("<th>Repository</th>"),
+        "its name on every row says nothing"
+    );
+    // the tabs keep the repository, and the numbers beside the names follow the tab
+    assert!(only.contains(&format!("/tickets?view=failed&repo={watched}")));
+    let (_, _, failed) = send(
+        &e.app,
+        get(
+            &format!("/tickets?view=failed&repo={repo}"),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert!(failed.contains("Printing fails"));
+    assert!(!failed.contains("Footer typo") && !failed.contains("Slow export"));
+    assert!(failed.contains("All repositories (2)") && failed.contains(">repo (1)<"));
+    // the search stays inside the chosen repository
+    let (_, _, found) = send(
+        &e.app,
+        get(
+            &format!("/tickets?repo={repo}&q=export"),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert!(found.contains("No tickets match.") && !found.contains("Slow export"));
+    // a repository that does not exist, or is not a number, means all of them
+    for odd in ["999999", "abc", "%22%3E%3Cscript%3E", "-1"] {
+        let (st, _, page) = send(
+            &e.app,
+            get(&format!("/tickets?repo={odd}"), Some(e.cookie.clone())),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{odd}");
+        assert!(
+            page.contains("Printing fails") && page.contains("Slow export"),
+            "{odd}"
+        );
+        assert!(!page.contains("<script>"), "{odd}");
+    }
+}
+
+#[tokio::test]
 async fn the_ticket_page_has_a_stepper_a_timeline_and_live_parts_and_unknown_tickets_are_a_404() {
     let Some(e) = env().await else { return };
     let t = seed_ticket(&e, "9", "Add a line", "ci_running", 1).await;

@@ -774,9 +774,40 @@ pub struct ListQuery {
     view: Option<String>,
     q: Option<String>,
     page: Option<u32>,
+    /// One repository's tickets only: the id of the service. Anything that is not a number means all.
+    repo: Option<String>,
 }
 
 const PER_PAGE: u32 = 25;
+
+/// The repositories that have tickets, each with its number of tickets in the chosen view.
+async fn repos_with_tickets(st: &AppState, states: &[String]) -> Vec<(i64, String, i64)> {
+    sqlx::query_as(
+        "SELECT s.id, s.external_id, count(*) FILTER (WHERE cardinality($1::text[]) = 0 OR t.state = ANY($1))
+         FROM services s JOIN tickets t ON t.service_id = s.id
+         WHERE NOT s.archived GROUP BY s.id, s.external_id ORDER BY lower(s.external_id)",
+    )
+    .bind(states)
+    .fetch_all(st.orch.pool())
+    .await
+    .unwrap_or_default()
+}
+
+/// A repository's short name (`repo` of `owner/repo`), or the whole name when two share the short one.
+fn short_repo<'a>(name: &'a str, all: &[(i64, String, i64)]) -> &'a str {
+    let short = |n: &'a str| n.rsplit('/').next().unwrap_or(n);
+    let mine = short(name);
+    if all
+        .iter()
+        .filter(|(_, n, _)| n.rsplit('/').next() == Some(mine))
+        .count()
+        > 1
+    {
+        name
+    } else {
+        mine
+    }
+}
 
 pub async fn list(
     State(st): State<Arc<AppState>>,
@@ -819,13 +850,22 @@ pub async fn list(
             .filter(|s| !s.is_empty())
             .map(|s| format!("%{}%", like_literal(s)));
     let states_v = states.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let repos = repos_with_tickets(&st, &states_v).await;
+    // a repository that has no tickets (or does not exist) is the same as no choice
+    let repo = q
+        .repo
+        .as_deref()
+        .and_then(|r| r.parse::<i64>().ok())
+        .filter(|id| repos.iter().any(|(r, _, _)| r == id));
     let total: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM tickets t JOIN services s ON s.id = t.service_id
          WHERE NOT s.archived AND (cardinality($1::text[]) = 0 OR t.state = ANY($1))
-           AND ($2::text IS NULL OR t.title ILIKE $2 OR t.external_ref ILIKE $2 OR s.external_id ILIKE $2)",
+           AND ($2::text IS NULL OR t.title ILIKE $2 OR t.external_ref ILIKE $2 OR s.external_id ILIKE $2)
+           AND ($3::bigint IS NULL OR s.id = $3)",
     )
     .bind(&states_v)
     .bind(needle.as_deref())
+    .bind(repo)
     .fetch_one(st.orch.pool())
     .await
     .unwrap_or(0);
@@ -836,24 +876,32 @@ pub async fn list(
          FROM tickets t JOIN services s ON s.id = t.service_id
          WHERE NOT s.archived AND (cardinality($1::text[]) = 0 OR t.state = ANY($1))
            AND ($2::text IS NULL OR t.title ILIKE $2 OR t.external_ref ILIKE $2 OR s.external_id ILIKE $2)
+           AND ($5::bigint IS NULL OR s.id = $5)
          ORDER BY t.updated_at DESC, t.id DESC LIMIT $3 OFFSET $4",
     )
     .bind(&states_v)
     .bind(needle.as_deref())
     .bind(i64::from(PER_PAGE))
     .bind(i64::from(page - 1) * i64::from(PER_PAGE))
+    .bind(repo)
     .fetch_all(st.orch.pool())
     .await
     .unwrap_or_default();
+    // the chosen repository stays chosen across the tabs and the pages
+    let repo_arg = repo.map(|id| format!("&repo={id}")).unwrap_or_default();
     let tab = |key: &str, label: &str| {
         format!(
-            "<a class=\"btn small{}\" href=\"/tickets?view={key}\">{label}</a>",
+            "<a class=\"btn small{}\" href=\"/tickets?view={key}{repo_arg}\">{label}</a>",
             if key == view { " primary" } else { "" }
         )
     };
+    let chosen = repo.and_then(|id| repos.iter().find(|(r, _, _)| *r == id));
     let mut b = head(
         "Tickets",
-        "Every issue tasklane picked up.",
+        &match chosen {
+            Some((_, name, _)) => format!("The issues of {}.", esc(name)),
+            None => "Every issue tasklane picked up.".to_string(),
+        },
         &format!(
             "{}{}{}{}{}",
             tab("all", "All"),
@@ -863,10 +911,28 @@ pub async fn list(
             tab("failed", "Failed")
         ),
     );
+    // The choice of repository is offered once there is more than one to choose from. It applies as
+    // soon as it is made; without the script, the Search button applies it.
+    let mut pick = String::new();
+    if repos.len() > 1 {
+        pick.push_str(&format!(
+            "<select name=\"repo\" aria-label=\"Repository\" data-submit-on-change><option value=\"\">All repositories ({})</option>",
+            repos.iter().map(|(_, _, n)| n).sum::<i64>()
+        ));
+        for (id, name, n) in &repos {
+            pick.push_str(&format!(
+                "<option value=\"{id}\"{}>{} ({n})</option>",
+                if repo == Some(*id) { " selected" } else { "" },
+                esc(short_repo(name, &repos))
+            ));
+        }
+        pick.push_str("</select>");
+    }
     b.push_str(&format!(
-        "<form method=\"get\" action=\"/tickets\" class=\"row\" style=\"margin-bottom:1rem\"><input type=\"hidden\" name=\"view\" value=\"{}\"><input type=\"text\" name=\"q\" value=\"{}\" placeholder=\"Search by title, number or repository\" aria-label=\"Search\"><div class=\"row tight\"><button class=\"btn\">{} Search</button></div></form>",
+        "<form method=\"get\" action=\"/tickets\" class=\"row\" style=\"margin-bottom:1rem\"><input type=\"hidden\" name=\"view\" value=\"{}\">{pick}<input type=\"text\" name=\"q\" value=\"{}\" placeholder=\"{}\" aria-label=\"Search\"><div class=\"row tight\"><button class=\"btn\">{} Search</button></div></form>",
         esc(view),
         esc(q.q.as_deref().unwrap_or("")),
+        if chosen.is_some() { "Search by title or number" } else { "Search by title, number or repository" },
         icon("search")
     ));
     if rows.is_empty() {
@@ -875,16 +941,25 @@ pub async fn list(
             empty("list", "No tickets match.")
         ));
     } else {
-        b.push_str("<div class=\"card flush\"><div class=\"scroll\"><table><thead><tr><th>Ticket</th><th>Repository</th><th>State</th><th>Level</th><th>Updated</th></tr></thead><tbody>");
+        // with one repository chosen, its name on every row says nothing
+        b.push_str(&format!(
+            "<div class=\"card flush\"><div class=\"scroll\"><table><thead><tr><th>Ticket</th>{}<th>State</th><th>Level</th><th>Updated</th></tr></thead><tbody>",
+            if chosen.is_some() { "" } else { "<th>Repository</th>" }
+        ));
         for r in rows {
             let id: i64 = r.get("id");
             let title: String = r.get("title");
             let ext: String = r.get("external_ref");
+            let repo_cell = if chosen.is_some() {
+                String::new()
+            } else {
+                let name: String = r.get("external_id");
+                format!("<td class=\"nw\">{}</td>", esc(short_repo(&name, &repos)))
+            };
             b.push_str(&format!(
-                "<tr><td><a href=\"/tickets/{id}\"><strong>{}</strong></a> <span class=\"muted\">#{}</span></td><td class=\"nw\">{}</td><td>{}</td><td>{}</td><td class=\"muted nw\">{}</td></tr>",
+                "<tr><td><a href=\"/tickets/{id}\"><strong>{}</strong></a> <span class=\"muted\">#{}</span></td>{repo_cell}<td>{}</td><td>{}</td><td class=\"muted nw\">{}</td></tr>",
                 if title.is_empty() { "(no title)".to_string() } else { esc(&title) },
                 esc(&ext),
-                esc(&r.get::<String, _>("external_id")),
                 state_pill(&r.get::<String, _>("state")),
                 level_pill(r.get("level")),
                 ago(r.get("secs"))
@@ -894,7 +969,7 @@ pub async fn list(
         let search = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
         b.push_str(&pager(
             &format!(
-                "/tickets?view={}{}",
+                "/tickets?view={}{repo_arg}{}",
                 url_encode(view),
                 search
                     .map(|s| format!("&q={}", url_encode(s)))
