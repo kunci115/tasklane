@@ -95,6 +95,25 @@ fn push_deps(w: &World, requirements: &str) {
     );
 }
 
+/// A new commit on the remote's `main` that makes it a PHP project: a manifest, a lock file that needs the gd
+/// extension, a PHPStan configuration, and a CI definition that pins the PHPStan version.
+fn push_php(w: &World) {
+    let dir = w.dir.path();
+    let _ = std::fs::remove_dir_all(dir.join("phpwork"));
+    sh(
+        dir,
+        &format!(
+            "git clone -q {r} phpwork && cd phpwork && git config user.email a@b.c && git config user.name t && \
+             echo '{{\"require\":{{\"php\":\"^8.2\"}}}}' > composer.json && \
+             echo '{{\"packages\":[{{\"name\":\"a/b\",\"require\":{{\"ext-gd\":\"*\",\"ext-mbstring\":\"*\"}}}}]}}' > composer.lock && \
+             echo 'parameters: {{level: 1}}' > phpstan.neon && \
+             printf 'env:\\n  PHPSTAN_VERSION: 1.12.32\\n' > .github/workflows/ci.yml && \
+             git add -A && git commit -q -m php && git push -q origin main",
+            r = w.remote().display()
+        ),
+    );
+}
+
 async fn turn_on(w: &World) {
     sqlx::query("INSERT INTO repo_envs (service_id, enabled, state) SELECT id, true, 'queued' FROM services WHERE external_id = 'org/repo'")
         .execute(&w.pool)
@@ -336,4 +355,101 @@ async fn the_developer_runs_in_the_environment_and_with_its_test_command_unless_
     assert!(others
         .iter()
         .all(|v| v["env_image"].is_null() || v["role"] == "dev"));
+}
+
+#[tokio::test]
+async fn a_php_repository_gets_an_environment_whose_vendor_is_copied_into_the_checkout_and_never_committed(
+) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    push_php(&w);
+    turn_on(&w).await;
+    w.orch.envs_tick().await;
+    let (env_state, image, test_command, error) = row(&w).await;
+    assert_eq!(env_state, "ready", "{error:?}");
+    let image = image.unwrap();
+    assert_eq!(test_command.as_deref(), Some("/opt/env/bin/php-check"));
+    let (language, links): (String, serde_json::Value) =
+        sqlx::query_as("SELECT language, links FROM repo_envs")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(language, "php");
+    assert_eq!(
+        links,
+        serde_json::json!([{"src": "/opt/env/vendor", "dst": "vendor"}])
+    );
+    // the builder got the manifest and the lock, the same flags as for Python, and the PHP image has no ENV changes
+    let runs = d.lines("run");
+    assert_eq!(runs.len(), 1, "{}", d.log());
+    for needle in [
+        "--network net",
+        "--cap-drop ALL",
+        ":/deps:ro",
+        "/deps/build.sh http://p:3128",
+    ] {
+        assert!(runs[0].contains(needle), "{needle}: {}", runs[0]);
+    }
+    let commit = &d.lines("commit")[0];
+    assert!(!commit.contains("--change ENV"), "{commit}");
+    assert!(
+        commit.contains("--change USER agent") && commit.ends_with(&image),
+        "{commit}"
+    );
+
+    // a developer run is told to copy the vendor in, and what is copied is kept out of the change
+    let t = ticket(&w, "T-plain").await;
+    let _ = drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let dev: Vec<serde_json::Value> = w
+        .read_state("profile.log")
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &serde_json::Value| v["role"] == "dev")
+        .collect();
+    assert!(!dev.is_empty());
+    assert_eq!(dev[0]["env_image"], image);
+    assert_eq!(
+        dev[0]["env_links"],
+        serde_json::json!([{"src": "/opt/env/vendor", "dst": "vendor"}])
+    );
+    assert_eq!(dev[0]["test_command"], "/opt/env/bin/php-check");
+    let mirrors = w.dir.path().join("data/mirrors");
+    let excluded = std::fs::read_dir(&mirrors)
+        .unwrap()
+        .filter_map(|e| std::fs::read_to_string(e.unwrap().path().join("info/exclude")).ok())
+        .any(|t| t.lines().any(|l| l == "/vendor/"));
+    assert!(excluded, "the checkout never stages the copied vendor");
+    // the other roles are not given links
+    assert!(w
+        .read_state("profile.log")
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["role"] != "dev")
+        .all(|v| v["env_links"].is_null() || v["env_links"] == serde_json::json!([])));
+}
+
+#[tokio::test]
+async fn a_php_repository_that_needs_something_the_environment_cannot_have_says_so_and_nothing_is_built(
+) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    push_php(&w);
+    // a package needs an extension this environment cannot install
+    sh(
+        &w.dir.path().join("phpwork"),
+        r#"echo '{"packages":[{"name":"a/b","require":{"ext-swoole":"*"}}]}' > composer.lock && git add -A && git commit -q -m x && git push -q origin main"#,
+    );
+    turn_on(&w).await;
+    w.orch.envs_tick().await;
+    let (state, _, _, error) = row(&w).await;
+    assert_eq!(state, "unsupported");
+    assert!(error.unwrap().contains("swoole"));
+    assert!(d.lines("run").is_empty());
 }

@@ -614,6 +614,35 @@ class Docker(unittest.TestCase):
         self.assertIn("did not find", text)
         self.assertNotIn("Before you plan or change anything", m.build_system("triage", {}))
 
+    def test_what_the_environment_holds_is_copied_into_the_checkout_before_the_agent_starts(self):
+        m = self.load()
+        img = "tasklane-env/acme-one:0123456789abcdef"
+        links = m.env_links_of({"env_links": [{"src": "/opt/env/vendor", "dst": "vendor"}]}, "dev")
+        self.assertEqual(links, [("/opt/env/vendor", "vendor")])
+        argv = m.docker_command("dev", ["-p", "x"], "/srv/ws", "n", self.ENV, image=img, links=links)
+        i = argv.index("--entrypoint")
+        self.assertEqual(argv[i + 1], "sh")
+        self.assertEqual(argv[i + 2], img)
+        self.assertEqual(argv[i + 3], "-c")
+        self.assertIn('[ -e "/work/vendor" ] || cp -a "/opt/env/vendor" "/work/vendor";', argv[i + 4])
+        self.assertTrue(argv[i + 4].endswith('exec "$0" "$@"'))
+        self.assertEqual(argv[i + 5:], ["claude", "-p", "x"], "the agent starts as before, after the copy")
+        # without links the entrypoint is the agent itself, as before
+        plain = m.docker_command("dev", ["-p"], "/srv/ws", "n", self.ENV, image=img)
+        self.assertEqual(plain[plain.index("--entrypoint") + 1], "claude")
+        # with a preview the preview wrapper still comes first
+        pv = m.docker_command("dev", ["-p"], "/srv/ws", "n", self.ENV, preview=("python3 -m http.server 3000", 3000), image=img, links=links)
+        self.assertEqual(pv[pv.index("-c") + 2:pv.index("-c") + 4], ["tl-agent", "claude"])
+        self.assertIn("TASKLANE_PREVIEW_PORT=3000", pv)
+        # only the developer, and only paths of the shape the daemon makes
+        self.assertEqual(m.env_links_of({"env_links": [{"src": "/opt/env/vendor", "dst": "vendor"}]}, "reviewer"), [])
+        self.assertEqual(m.env_links_of({}, "dev"), [])
+        for bad in ([{"src": "/etc/passwd", "dst": "vendor"}], [{"src": "/opt/env/vendor", "dst": "/abs"}], [{"src": "/opt/env/vendor", "dst": "../x"}],
+                    [{"src": "/opt/env/../etc", "dst": "v"}], [{"src": "/opt/env/vendor", "dst": ".git/hooks"}], [{"src": "/opt/env/v", "dst": 'a"; rm -rf /; "'}],
+                    [{"src": "/opt/env/v", "dst": "a b"}], "vendor", [{"src": "/opt/env/v"}], [{"src": "/opt/env/v", "dst": "v"}] * 5):
+            with self.assertRaises(m.EngineError, msg=str(bad)):
+                m.env_links_of({"env_links": bad}, "dev")
+
     def test_the_prompt_says_what_is_installed_and_which_command_checks_the_work(self):
         m = self.load()
         text = m.build_system("dev", {"test_command": "python -m pytest -q"}, env_image="tasklane-env/a:0123456789abcdef")

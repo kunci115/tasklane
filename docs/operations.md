@@ -497,7 +497,7 @@ Anything less certain keeps waiting: a repository that has workflows but no chec
 
 The developer agent runs in one sandbox image with no network. Without help it cannot run the tests of a repository that is not a Node project: there is no Python in the image and nothing can be installed. A **prepared environment** is an image of its own for one repository, with the runtime and the dependencies its tests need, so the developer can run them. Design and limits: `docs/design/09-repository-environments.md`.
 
-What is supported now: **Python with a `requirements.txt` and a tests folder** (the image gets Debian's Python 3 and `pytest`). Other kinds of repository say so on their card and keep working as before.
+What is supported now: **Python with a `requirements.txt` and a tests folder** (the image gets Debian's Python 3 and `pytest`) and **PHP with a `composer.json` and a `composer.lock`** (see "PHP" below). Other kinds of repository say so on their card and keep working as before.
 
 ### Set it up once
 
@@ -507,7 +507,7 @@ The build runs in a container on an internal network, next to a second instance 
 docker network create --internal tasklane-build
 docker run -d --name tasklane-build-egress --network bridge --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --pids-limit 128 \
-  -e ALLOW=pypi.org,files.pythonhosted.org,deb.debian.org,security.debian.org \
+  -e ALLOW=pypi.org,files.pythonhosted.org,deb.debian.org,security.debian.org,repo.packagist.org,packagist.org,api.github.com,codeload.github.com,github.com \
   -v $PWD/docker/egress-proxy/proxy.py:/proxy.py:ro python:3.12-slim python3 /proxy.py
 docker network connect tasklane-build tasklane-build-egress
 ```
@@ -519,7 +519,7 @@ TASKLANE_ENV_NETWORK=tasklane-build
 TASKLANE_ENV_PROXY=http://tasklane-build-egress:3128
 ```
 
-The sandbox image (`TASKLANE_SANDBOX_IMAGE`, or the one set in the console) must be Debian-based, because the build uses `apt`. The proxy accepts only HTTPS to the hosts above, so apt is switched to `https` mirrors. Add hosts to `ALLOW` only for what the build needs.
+The sandbox image (`TASKLANE_SANDBOX_IMAGE`, or the one set in the console) must be Debian-based, because the build uses `apt`. The proxy accepts only HTTPS to the hosts above, so apt is switched to `https` mirrors. Add hosts to `ALLOW` only for what the build needs: the last five are for PHP (Packagist, and GitHub where Composer fetches the packages' archives); leave them out if no repository is PHP.
 
 ### Turn it on for a repository
 
@@ -534,11 +534,21 @@ Nothing is built until a person opens **Repositories > Settings** and presses **
 - A change to `requirements.txt` in a ticket does not change the environment of that ticket. It takes effect after the change is merged and the environment is rebuilt.
 - If the image is gone (the disk cleaner or a person removed it) the repository goes back to the queue and the run uses the shared image. If a build fails the repository keeps its last good environment or the shared image; nothing is blocked.
 
+### PHP
+
+A PHP repository's tests usually need a database, which the sandbox does not have, so its environment's test command is **`/opt/env/bin/php-check`**: the syntax of every PHP file (`php -l`, four at a time), then PHPStan with the repository's own `phpstan.neon` and, if its CI pins one (`PHPSTAN_VERSION: 1.12.32` in `.github/workflows/ci.yml`), that version. It is what CI says after a pull request, found before the pull request is opened, so a red CI is one round shorter. A test that needs a database or a running server (for example an end-to-end suite) still cannot run in the sandbox.
+
+What the build does: Debian's PHP 8.2 with the extensions the packages in `composer.lock` ask for (a fixed list; an extension that is not on it makes the repository "not possible" with its name), then `composer install --no-scripts --no-plugins` from the lock file, so **nothing a package carries runs during the build**; then PHPStan from Packagist. Composer is removed again afterwards. It refuses a repository with no `composer.lock` or one that needs a PHP newer than 8.2.
+
+The `vendor` directory lives in the image. Because the project's own code requires it by a path under its root, a developer run **copies it into the checkout** when it starts (once; 25 to 50 MB for a small project) and the copy is kept out of every commit through the mirror's `info/exclude`, even in a repository that does not ignore `vendor`. The reviewer and triage do not get it.
+
+Limits: Composer fetches the packages' archives through GitHub's API, which allows 60 requests an hour to an anonymous address, so a project with a very large dependency set can fail to build until the hour has passed (the card says why, and **Check again** retries). **Verified here** on a PHP application: the build (78 seconds, 44 MB more than the sandbox image), `php -l` over 288 files, and PHPStan level 1 with its baseline, all offline in the sandbox with the same result as CI ("No errors"), and failures reported for syntax errors. **Not verified here:** a project with `require-dev` tools that must run, a custom `vendor-dir`, or a PHP version other than 8.2.
+
 ### Disk and trust
 
 Each environment is about 50 MB more than the sandbox image for a small project. They are tagged by repository, so the cleaner's rule (newest five tags of an image repository, never an image a container uses) applies to them.
 
 Installing dependencies runs code from the package ecosystem during the build (an `sdist` can run a build script). The builder has no secret and can reach only the package hosts, which is the same trust a repository already gives its own CI. That is why it is off until a person turns it on for a repository.
 
-**Verified here:** the build, the network limits (direct connections fail, the proxy allows `pypi.org` and refuses `example.com` and `github.com`) and a full test run of a real repository in the image with the sandbox's flags. **Not verified here:** Debian versions other than bookworm, repositories whose dependencies need system libraries, and PHP, Node, Rust or Go.
+**Verified here:** the build, the network limits (direct connections fail, the proxy allows `pypi.org` and refuses `example.com` and `github.com`) and a full test run of a real repository in the image with the sandbox's flags. **Not verified here:** Debian versions other than bookworm, repositories whose dependencies need system libraries, and Node, Rust or Go.
 

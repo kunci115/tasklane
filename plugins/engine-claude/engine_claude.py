@@ -421,7 +421,33 @@ def env_image_of(params, role):
     return img
 
 
-def docker_command(role, claude_argv, workspace, name, env=None, preview=None, mounts=(), image=None):
+ENV_LINK_SRC = re.compile(r"^/opt/env/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,6}$")
+ENV_LINK_DST = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,6}$")
+
+
+def env_links_of(params, role):
+    """What the daemon says must be copied from the environment image into the checkout before the developer starts
+    (a PHP project's `vendor`): [(src in the image, dst below the checkout)]. Only paths of the shapes the daemon
+    makes: the source under /opt/env/, the destination a plain relative path that is not `.git` and never climbs.
+    Cost: O(L * |path|) for L <= 4 links."""
+    links = params.get("env_links")
+    if role != "dev" or not links:
+        return []
+    if not isinstance(links, list) or len(links) > 4:
+        raise EngineError("permanent", "env_links is not a short list")
+    out = []
+    for link in links:
+        src = link.get("src") if isinstance(link, dict) else None
+        dst = link.get("dst") if isinstance(link, dict) else None
+        ok = (isinstance(src, str) and isinstance(dst, str) and ENV_LINK_SRC.match(src) and ENV_LINK_DST.match(dst)
+              and ".." not in src.split("/") and ".." not in dst.split("/") and not dst.startswith(".git"))
+        if not ok:
+            raise EngineError("permanent", "env_links is not a path of this daemon's environment")
+        out.append((src, dst))
+    return out
+
+
+def docker_command(role, claude_argv, workspace, name, env=None, preview=None, mounts=(), image=None, links=()):
     """Build the `docker run` argv. Credentials are passed by NAME only (docker
     reads the value from its own environment), never in argv."""
     env = os.environ if env is None else env
@@ -463,6 +489,14 @@ def docker_command(role, claude_argv, workspace, name, env=None, preview=None, m
     for src, dst in mounts:
         argv += ["-v", "%s:%s:ro" % (src, dst)]
     claude = env.get("TASKLANE_SANDBOX_CLAUDE_BIN", "claude")
+    if links and workspace and image:
+        # copy what the environment holds into the checkout (once: not if it is already there), then start the agent as
+        # before. The paths were validated by env_links_of, so they hold nothing a shell would treat specially.
+        script = "set -e; " + "".join('[ -e "/work/%s" ] || cp -a "%s" "/work/%s"; ' % (dst, src, dst) for src, dst in links) + 'exec "$0" "$@"'
+        entry = ["tl-agent", claude] if (preview and role == "dev") else [claude]
+        if preview and role == "dev":
+            argv += ["-e", "TASKLANE_PREVIEW_CMD=" + preview[0], "-e", "TASKLANE_PREVIEW_PORT=%d" % preview[1]]
+        return argv + ["--entrypoint", "sh", image, "-c", script] + entry + list(claude_argv)
     if preview and role == "dev":
         # start the operator's preview server first (tl-agent in the sandbox image), then the agent
         argv += ["-e", "TASKLANE_PREVIEW_CMD=" + preview[0], "-e", "TASKLANE_PREVIEW_PORT=%d" % preview[1],
@@ -1165,7 +1199,8 @@ def _run_once(params, role, workspace, max_secs, cred, broker, live=None):
             argv = docker_command(role, cargs, workspace, container, env=base_env,
                                   preview=preview_of(params.get("profile")) if role == "dev" else None,
                                   mounts=(mcp["mounts"] if mcp else []) + ([attach_mount] if attach_mount else []),
-                                  image=env_image_of(params, role))
+                                  image=env_image_of(params, role),
+                                  links=env_links_of(params, role) if env_image_of(params, role) else ())
             cwd = None
             env = {"PATH": base_env.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": home}
             for v in CRED_VARS + ("DOCKER_HOST",):

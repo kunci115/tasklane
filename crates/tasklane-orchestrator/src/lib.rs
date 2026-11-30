@@ -21,6 +21,7 @@ mod ctx;
 mod deps;
 mod duplicates;
 pub mod envs;
+mod envs_php;
 mod feedback;
 pub mod gc;
 pub mod host;

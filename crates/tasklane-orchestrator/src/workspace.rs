@@ -466,6 +466,41 @@ impl Workspaces {
         Ok((sha, names, files))
     }
 
+    /// Keep `pattern` (one line of gitignore syntax) out of what `git add -A` stages in this repository's checkouts,
+    /// without touching the repository's own `.gitignore`: what the environment copies in (a PHP `vendor`) must never
+    /// become part of a pull request, even in a repository that does not ignore it. The line goes in the mirror's
+    /// `info/exclude`, which every checkout of the mirror reads.
+    /// Cost: O(size of the exclude file), a few lines; an existing line is not added again.
+    pub async fn exclude(&self, p: &Prepared, pattern: &str) -> Result<(), Error> {
+        if pattern.is_empty() || pattern.contains(['\n', '\r', '\0']) {
+            return Err(Error::Git("not a pattern".into()));
+        }
+        let dir = p.mirror.join("info");
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| Error::Git(e.to_string()))?;
+        let file = dir.join("exclude");
+        let have = tokio::fs::read_to_string(&file).await.unwrap_or_default();
+        if have.lines().any(|l| l == pattern) {
+            return Ok(());
+        }
+        use tokio::io::AsyncWriteExt;
+        let mut f = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)
+            .await
+            .map_err(|e| Error::Git(e.to_string()))?;
+        let lead = if have.is_empty() || have.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        f.write_all(format!("{lead}{pattern}\n").as_bytes())
+            .await
+            .map_err(|e| Error::Git(e.to_string()))
+    }
+
     /// A read-only checkout of one exact commit already in the mirror (the head a reviewer looks at), detached so it
     /// cannot move any branch. Nothing is fetched.
     pub async fn prepare_readonly_at(

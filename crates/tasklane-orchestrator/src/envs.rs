@@ -139,21 +139,40 @@ fn proxy_ok(p: &str) -> bool {
         && port.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Something the sandbox must find inside the checkout that lives in the image: a PHP project's `vendor`, which its
+/// own code requires by a path under its root. Copied in when a developer run starts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EnvLink {
+    /// Where it is in the image: always under `/opt/env/`.
+    pub src: String,
+    /// Where it goes in the checkout, relative to the repository root.
+    pub dst: String,
+}
+
 /// What a repository needs, worked out from the files of its base branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipe {
     pub language: &'static str,
-    /// The dependency files as the base branch has them: (name, text).
+    /// The dependency files as the base branch has them: (name, text). They are what the build is made from.
     pub files: Vec<(String, String)>,
     pub test_command: String,
+    /// The script the builder runs as root (`$1` is the proxy).
+    pub script: String,
+    /// `KEY=VALUE` lines the committed image gets as `ENV`.
+    pub env: Vec<String>,
+    pub links: Vec<EnvLink>,
 }
 
-/// The files read to work out a recipe.
-pub const RECIPE_FILES: &[&str] = &["requirements.txt"];
+/// The files read to work out a recipe, by language.
+pub fn recipe_files() -> Vec<&'static str> {
+    let mut v = vec!["requirements.txt"];
+    v.extend(crate::envs_php::FILES);
+    v
+}
 
 /// The recipe for a repository, or the plain reason there is none. `names` are the entries at the root.
-/// Cost: O(n) in the dependency file (one pass, see `check_requirements`) plus O(F) membership tests over the F root
-/// entries, a constant number of them.
+/// Cost: O(n) in the dependency files (one pass each, see `check_requirements` and `envs_php::detect`) plus O(F)
+/// membership tests over the F root entries, a constant number of them.
 pub fn detect(names: &[String], files: &BTreeMap<String, String>) -> Result<Recipe, String> {
     let has = |n: &str| names.iter().any(|x| x == n);
     if let Some(req) = files.get("requirements.txt") {
@@ -168,23 +187,31 @@ pub fn detect(names: &[String], files: &BTreeMap<String, String>) -> Result<Reci
             language: "python",
             files: vec![("requirements.txt".into(), req.clone())],
             test_command: "python -m pytest -q".into(),
+            script: BUILD_SCRIPT.to_string(),
+            env: vec![
+                format!("PATH={PATH_WITH_ENV}"),
+                "PYTHONDONTWRITEBYTECODE=1".into(),
+            ],
+            links: vec![],
         });
+    }
+    if files.contains_key("composer.json") {
+        return crate::envs_php::detect(names, files);
     }
     for (file, what) in [
         ("pyproject.toml", "a pyproject.toml project"),
         ("Pipfile", "a Pipfile project"),
         ("package.json", "a Node project"),
-        ("composer.json", "a PHP project"),
         ("Cargo.toml", "a Rust project"),
         ("go.mod", "a Go project"),
     ] {
         if has(file) {
             return Err(format!(
-                "this is {what}; only Python with a requirements.txt is supported so far"
+                "this is {what}; only Python with a requirements.txt and PHP with a composer.json are supported so far"
             ));
         }
     }
-    Err("no dependency file found; only Python with a requirements.txt is supported so far".into())
+    Err("no dependency file found; only Python with a requirements.txt and PHP with a composer.json are supported so far".into())
 }
 
 /// A requirements file the build can use: only names from the package index. Cost: O(n) in its size, one pass over
@@ -222,15 +249,21 @@ pub fn check_requirements(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The tag suffix: the same recipe, base image and files always give the same one. Cost: O(total bytes of the files),
-/// one SHA-256 pass.
+/// The tag suffix: the same recipe, base image and files always give the same one. Cost: O(total bytes of the files
+/// and the script), one SHA-256 pass.
 pub fn dep_hash(recipe: &Recipe, base_id: &str) -> String {
     let mut h = Sha256::new();
     h.update(format!(
         "tasklane-env {RECIPE_VERSION}\n{}\n{base_id}\n",
         recipe.language
     ));
-    h.update(BUILD_SCRIPT.as_bytes());
+    h.update(recipe.script.as_bytes());
+    for e in &recipe.env {
+        h.update(format!("\nenv {e}"));
+    }
+    for l in &recipe.links {
+        h.update(format!("\nlink {} {}", l.src, l.dst));
+    }
     for (n, t) in &recipe.files {
         h.update(format!("\n{n}\n{}\n", t.len()));
         h.update(t.as_bytes());
@@ -302,7 +335,13 @@ async fn image_size(bin: &str, tag: &str) -> Option<u64> {
     .and_then(|s| s.trim().parse().ok())
 }
 
-async fn build_in(cfg: &EnvConfig, dir: &Path, name: &str, tag: &str) -> Result<u64, String> {
+async fn build_in(
+    cfg: &EnvConfig,
+    dir: &Path,
+    name: &str,
+    tag: &str,
+    recipe: &Recipe,
+) -> Result<u64, String> {
     let bin = cfg.docker_bin.as_str();
     let inspect = docker(
         bin,
@@ -374,8 +413,9 @@ async fn build_in(cfg: &EnvConfig, dir: &Path, name: &str, tag: &str) -> Result<
         commit.push("--change".into());
         commit.push(c);
     };
-    change(format!("ENV PATH={PATH_WITH_ENV}"));
-    change("ENV PYTHONDONTWRITEBYTECODE=1".into());
+    for e in &recipe.env {
+        change(format!("ENV {e}"));
+    }
     if !user.is_empty() {
         change(format!("USER {user}"));
     }
@@ -423,10 +463,10 @@ async fn build(
         for (n, t) in &recipe.files {
             std::fs::write(dir.join(n), t)?;
         }
-        std::fs::write(dir.join("build.sh"), BUILD_SCRIPT)
+        std::fs::write(dir.join("build.sh"), &recipe.script)
     })();
     let result = match written {
-        Ok(()) => build_in(cfg, &dir, &name, tag).await,
+        Ok(()) => build_in(cfg, &dir, &name, tag, recipe).await,
         Err(e) => Err(format!("cannot write the build files: {e}")),
     };
     let _ = docker(&cfg.docker_bin, &["rm", "-f", &name], QUICK).await;
@@ -439,6 +479,8 @@ async fn build(
 pub struct EnvRun {
     pub image: String,
     pub test_command: String,
+    /// What the sandbox copies from the image into the checkout before the agent starts.
+    pub links: Vec<EnvLink>,
 }
 
 impl Orchestrator {
@@ -450,8 +492,8 @@ impl Orchestrator {
         if !self.cfg.envs.enabled() {
             return None;
         }
-        let row: Option<(i64, String, String)> = sqlx::query_as(
-            "SELECT e.service_id, e.image, e.test_command FROM repo_envs e JOIN services s ON s.id = e.service_id
+        let row: Option<(i64, String, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT e.service_id, e.image, e.test_command, e.links FROM repo_envs e JOIN services s ON s.id = e.service_id
              WHERE s.source = $1 AND s.external_id = $2 AND e.enabled AND e.state = 'ready'
                AND e.image IS NOT NULL AND e.test_command IS NOT NULL",
         )
@@ -461,7 +503,7 @@ impl Orchestrator {
         .await
         .ok()
         .flatten();
-        let (id, image, test_command) = row?;
+        let (id, image, test_command, links) = row?;
         if image_size(&self.cfg.envs.docker_bin, &image)
             .await
             .is_none()
@@ -477,6 +519,7 @@ impl Orchestrator {
         Some(EnvRun {
             image,
             test_command,
+            links: serde_json::from_value(links).unwrap_or_default(),
         })
     }
 
@@ -581,7 +624,7 @@ impl Orchestrator {
         let base = crate::branch::wanted_base(profile, facts);
         let (sha, names, files) = self
             .ws
-            .read_root(service, &url, &base, RECIPE_FILES)
+            .read_root(service, &url, &base, &recipe_files())
             .await?;
 
         let recipe = match detect(&names, &files) {
@@ -662,22 +705,23 @@ impl Orchestrator {
         sha: &str,
         just_built: Option<bool>,
     ) -> Result<(), Error> {
-        let (language, test_command, hash, image, size) = match built {
+        let (language, test_command, hash, image, size, links) = match built {
             Some((r, h, t, s)) => (
                 Some(r.language),
                 Some(r.test_command.as_str()),
                 Some(h),
                 Some(t),
                 Some(s as i64),
+                Some(serde_json::to_value(&r.links).unwrap_or_default()),
             ),
-            None => (None, None, None, None, None),
+            None => (None, None, None, None, None, None),
         };
         sqlx::query(
             "UPDATE repo_envs SET state = $2,
                     language = coalesce($3, language), test_command = coalesce($4, test_command),
                     dep_hash = coalesce($5, dep_hash), image = coalesce($6, image),
                     size_bytes = coalesce($7, size_bytes), base_sha = $8, error = left($9, 1500),
-                    built_at = CASE WHEN $10 THEN now() ELSE built_at END,
+                    built_at = CASE WHEN $10 THEN now() ELSE built_at END, links = coalesce($11, links),
                     checked_at = now(), updated_at = now()
              WHERE service_id = $1",
         )
@@ -691,6 +735,7 @@ impl Orchestrator {
         .bind(sha)
         .bind(error)
         .bind(just_built.unwrap_or(false))
+        .bind(links)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -759,7 +804,6 @@ mod tests {
         let none = BTreeMap::new();
         for (file, word) in [
             ("package.json", "Node"),
-            ("composer.json", "PHP"),
             ("Cargo.toml", "Rust"),
             ("go.mod", "Go"),
             ("pyproject.toml", "pyproject"),
@@ -770,6 +814,64 @@ mod tests {
         assert!(detect(&names(&["README.md"]), &none)
             .unwrap_err()
             .contains("no dependency file"));
+    }
+
+    #[test]
+    fn composer_routes_to_the_php_recipe_and_python_wins_when_both_exist() {
+        let php = BTreeMap::from([
+            ("composer.json".to_string(), r#"{"require":{}}"#.to_string()),
+            (
+                "composer.lock".to_string(),
+                r#"{"packages":[]}"#.to_string(),
+            ),
+        ]);
+        let r = detect(&names(&["composer.json", "composer.lock"]), &php).unwrap();
+        assert_eq!(
+            (r.language, r.test_command.as_str()),
+            ("php", "/opt/env/bin/php-check")
+        );
+        let mut both = php.clone();
+        both.insert("requirements.txt".into(), "a\n".into());
+        let r = detect(
+            &names(&[
+                "composer.json",
+                "composer.lock",
+                "requirements.txt",
+                "tests",
+            ]),
+            &both,
+        )
+        .unwrap();
+        assert_eq!(r.language, "python");
+        // the files read include the PHP ones
+        let wanted = recipe_files();
+        assert!(
+            wanted.contains(&"requirements.txt")
+                && wanted.contains(&"composer.lock")
+                && wanted.contains(&".github/workflows/ci.yml")
+        );
+        // a different language, script or link is a different environment
+        let p = detect(&names(&["composer.json", "composer.lock"]), &php).unwrap();
+        assert_ne!(
+            dep_hash(&p, "base"),
+            dep_hash(
+                &Recipe {
+                    links: vec![],
+                    ..p.clone()
+                },
+                "base"
+            )
+        );
+        assert_ne!(
+            dep_hash(&p, "base"),
+            dep_hash(
+                &Recipe {
+                    script: format!("{}\n# x", p.script),
+                    ..p.clone()
+                },
+                "base"
+            )
+        );
     }
 
     #[test]

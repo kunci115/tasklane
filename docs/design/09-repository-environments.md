@@ -139,8 +139,9 @@ A new job kind, `env_build`, runs one build with a lease and a heartbeat like an
 
 0. **Spike. Done**, see the table above. The 3 GB and 10 minute caps are far above what this repository needs; they stay as ceilings.
 1. **Python slice. Done.** Recipe detection, table `repo_envs` (migration 0038), a loop in the daemon instead of a queue job (builds are per repository, not per ticket, and a row is claimed with an update so two daemons cannot build the same one), per-run image selection with the name check in the engine, the repository card with the opt-in switch and state, the default test command, documentation and tests (detection, requirements checks, a build with a recording fake Docker, the engine's name check, the fallback to the shared image, the card). Not done: a protected pattern for the cleaner (its keep-five rule was enough so far).
-2. **Node.**
-3. **Rust and Go.**
+2. **PHP (composer). Done**, see "PHP" in the operations guide: the same builder, with `composer install --no-scripts --no-plugins` (no package code runs), a `php-check` command (syntax and PHPStan, offline) as the test command, and `links` (migration 0041) to copy the image's `vendor` into the checkout when a run starts.
+3. **Node.**
+4. **Rust and Go.**
 
 ## Open questions
 
