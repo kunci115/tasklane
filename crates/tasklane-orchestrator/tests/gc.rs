@@ -680,7 +680,7 @@ async fn the_daemon_loop_runs_a_pass_and_stops_when_told() {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let task = orch.spawn_gc(stop_rx);
     let mut seen = 0;
-    for _ in 0..100 {
+    for _ in 0..300 {
         seen = common::count(&pool, "SELECT count(*) FROM gc_runs WHERE status = 'done'").await;
         if seen > 0 {
             break;

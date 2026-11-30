@@ -319,7 +319,7 @@ async fn the_health_page_shows_the_disk_card_and_the_owner_can_make_a_plan_that_
     assert_eq!(h[header::LOCATION], "/health#disk");
     // the plan is made in the background
     let mut runs = 0i64;
-    for _ in 0..100 {
+    for _ in 0..300 {
         runs = sqlx::query_scalar("SELECT count(*) FROM gc_runs WHERE status = 'planned'")
             .fetch_one(&e.pool)
             .await

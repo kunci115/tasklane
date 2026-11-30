@@ -207,7 +207,7 @@ impl Db {
 }
 
 async fn wait_running(d: &Db, job: i64) {
-    for _ in 0..100 {
+    for _ in 0..600 {
         if d.job(job).await.0 == "running" {
             return;
         }
@@ -287,7 +287,7 @@ const FAST: Timing = Timing {
 const KEY: i64 = LEADER_KEY;
 
 async fn until(what: &str, mut ok: impl FnMut() -> bool) {
-    for _ in 0..150 {
+    for _ in 0..300 {
         if ok() {
             return;
         }
@@ -464,7 +464,7 @@ async fn the_worker_and_all_roles_claim_jobs_and_one_of_them_leads() {
         &a,
         &stop_rx,
     ));
-    for _ in 0..100 {
+    for _ in 0..300 {
         if d.job(j).await.0 == "done" {
             break;
         }

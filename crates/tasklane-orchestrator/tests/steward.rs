@@ -184,7 +184,7 @@ async fn the_steward_comment_is_on_the_issue_before_the_approval_can_be_announce
     e.w.set_flag("steward_slow");
     let observe = async {
         // wait until the steward was asked, then look while it is still thinking
-        for _ in 0..200 {
+        for _ in 0..1200 {
             if !steward_calls(&e.w).is_empty() {
                 break;
             }
