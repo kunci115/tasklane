@@ -21,6 +21,7 @@ use crate::AppState;
 pub use token::Caller;
 
 pub(crate) mod installer;
+pub(crate) mod knowledge;
 pub mod token;
 mod tools;
 
@@ -44,6 +45,19 @@ pub(crate) struct Ctx<'a> {
     /// Where the console is, for the links in an answer: the operator's public address, or the address this request
     /// came to.
     pub base: String,
+}
+
+/// The line added to what the model is told when the knowledge tools are offered (`TASKLANE_MCP_KNOWLEDGE_URL`).
+const KNOWLEDGE_INSTRUCTIONS: &str = "knowledge_search, knowledge_recall and knowledge_page read what the team has written down in GBrain (decisions, rules, habits, past mistakes); look there before asking a person for context.";
+
+/// What the model is told about this server when it connects: the base text, and the knowledge tools' line when they exist.
+/// Cost: O(len).
+fn instructions(st: &AppState) -> String {
+    if st.mcp_knowledge_url.is_some() {
+        format!("{INSTRUCTIONS} {KNOWLEDGE_INSTRUCTIONS}")
+    } else {
+        INSTRUCTIONS.to_string()
+    }
 }
 
 struct RpcError {
@@ -254,10 +268,10 @@ async fn dispatch(ctx: &Ctx<'_>, method: &str, params: Value) -> Result<Value, R
                 "title": "tasklane",
                 "version": env!("CARGO_PKG_VERSION"),
             },
-            "instructions": INSTRUCTIONS,
+            "instructions": instructions(ctx.st),
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tools::definitions()})),
+        "tools/list" => Ok(json!({"tools": tools::definitions_for(ctx.st)})),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Err(RpcError::new(-32602, "tools/call needs the name of a tool"));

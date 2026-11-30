@@ -49,6 +49,8 @@ pub struct AppState {
     pub alert_secret: Option<String>,
     /// The audit log can be read by a SIEM only when this is set, as a bearer token.
     pub siem_token: Option<String>,
+    /// The context gateway the MCP knowledge tools read through (`TASKLANE_MCP_KNOWLEDGE_URL`); `None`: they are not offered.
+    pub mcp_knowledge_url: Option<String>,
 }
 
 pub fn now_unix() -> i64 {

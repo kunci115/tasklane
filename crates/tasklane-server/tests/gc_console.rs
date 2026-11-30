@@ -179,6 +179,7 @@ async fn env_cfg(
         metrics_open: false,
         alert_secret: None,
         siem_token: None,
+        mcp_knowledge_url: None,
     });
     let app = api::routes()
         .merge(console::routes(state.clone()))

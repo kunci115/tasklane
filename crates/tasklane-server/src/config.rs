@@ -58,6 +58,9 @@ pub struct Settings {
     pub metrics_open: bool,
     pub alert_secret: Option<String>,
     pub siem_token: Option<String>,
+    /// The context gateway a person's AI tool reads the team's knowledge through (`TASKLANE_MCP_KNOWLEDGE_URL`): an
+    /// `http://` address on this machine. Unset, the knowledge tools of the MCP endpoint are not offered (`docs/gbrain.md`).
+    pub mcp_knowledge_url: Option<String>,
     pub max_in_ci: i64,
     pub min_free_mem_mb: u64,
     pub min_free_disk_gb: u64,
@@ -177,6 +180,20 @@ fn repo_ok(repo: &str) -> bool {
     matches!(repo.split_once('/'), Some((o, n)) if plain(o) && plain(n))
 }
 
+/// The address of a context gateway: `http://` and on this machine, because a gateway speaks plain HTTP and holds the keys
+/// to the knowledge, so nothing a person types may travel further. Trailing slashes are dropped. Cost: O(len).
+fn gateway_url(name: &'static str, value: Option<String>) -> Result<Option<String>, ConfigError> {
+    let Some(url) = value else { return Ok(None) };
+    if crate::mcp::knowledge::loopback(&url).is_none() {
+        return Err(ConfigError::Invalid(
+            name,
+            "must be an http:// address on this machine (127.0.0.1, localhost or [::1]), for example http://127.0.0.1:18097"
+                .into(),
+        ));
+    }
+    Ok(Some(url.trim_end_matches('/').to_string()))
+}
+
 /// `webapp=acme/webapp,shop=acme/shop+acme/shop-api`: platform name, then the
 /// repositories its reports may go to, joined by `+`. A platform needs a secret to be named here, and a repository
 /// has to look like one. Cost: O(n) in the text.
@@ -263,6 +280,10 @@ impl Settings {
             get(vars, "TASKLANE_JWT_REPOS").as_deref().unwrap_or(""),
             &jwt_secrets,
         )?;
+        let mcp_knowledge_url = gateway_url(
+            "TASKLANE_MCP_KNOWLEDGE_URL",
+            get(vars, "TASKLANE_MCP_KNOWLEDGE_URL"),
+        )?;
         let public = get(vars, "TASKLANE_PUBLIC_URL").unwrap_or_default();
         Ok(Settings {
             database_url: get(vars, "TASKLANE_DATABASE_URL")
@@ -315,6 +336,7 @@ impl Settings {
             metrics_open: get(vars, "TASKLANE_METRICS_OPEN").as_deref() == Some("1"),
             alert_secret: get(vars, "TASKLANE_ALERT_SECRET").filter(|t| t.len() >= 16),
             siem_token: get(vars, "TASKLANE_SIEM_TOKEN").filter(|t| t.len() >= 16),
+            mcp_knowledge_url,
             duplicate_model: get(vars, "TASKLANE_DUPLICATE_MODEL").as_deref() == Some("1"),
             max_in_ci: num(vars, "TASKLANE_MAX_IN_CI", 5i64)?.max(1),
             dev_timeout_secs: num(vars, "TASKLANE_DEV_TIMEOUT_SECS", 1800u64)?.clamp(60, 86_400),
@@ -476,6 +498,35 @@ mod tests {
         v.insert("TASKLANE_ROLE".into(), "worker".into());
         v.insert("TASKLANE_BIND".into(), "0.0.0.0:9000".into());
         assert!(Settings::from_map(&v).unwrap().bind_set);
+    }
+
+    #[test]
+    fn the_knowledge_gateway_is_off_unless_it_is_set_and_it_must_be_on_this_machine() {
+        let mut v = base();
+        assert_eq!(Settings::from_map(&v).unwrap().mcp_knowledge_url, None);
+        v.insert("TASKLANE_MCP_KNOWLEDGE_URL".into(), "  ".into());
+        assert_eq!(Settings::from_map(&v).unwrap().mcp_knowledge_url, None);
+        v.insert(
+            "TASKLANE_MCP_KNOWLEDGE_URL".into(),
+            "http://127.0.0.1:18097/".into(),
+        );
+        assert_eq!(
+            Settings::from_map(&v).unwrap().mcp_knowledge_url.as_deref(),
+            Some("http://127.0.0.1:18097")
+        );
+        for bad in [
+            "https://127.0.0.1:18097",
+            "http://192.0.2.17:18097",
+            "http://gateway.example",
+            "127.0.0.1:18097",
+        ] {
+            v.insert("TASKLANE_MCP_KNOWLEDGE_URL".into(), bad.into());
+            let e = Settings::from_map(&v).err().unwrap().to_string();
+            assert!(
+                e.contains("TASKLANE_MCP_KNOWLEDGE_URL") && e.contains("on this machine"),
+                "{bad}: {e}"
+            );
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -19,6 +20,7 @@ use tasklane_orchestrator::{Config, Orchestrator};
 use tasklane_queue::Queue;
 use tasklane_server::mcp::token;
 use tasklane_server::{api, console, AppState};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -40,6 +42,11 @@ struct Env {
 }
 
 async fn env() -> Option<Env> {
+    env_with(None).await
+}
+
+/// The test environment with the knowledge gateway the operator would have set (`TASKLANE_MCP_KNOWLEDGE_URL`), if any.
+async fn env_with(knowledge: Option<String>) -> Option<Env> {
     let Ok(url) = std::env::var("TASKLANE_TEST_DATABASE_URL") else {
         if std::env::var("TASKLANE_REQUIRE_DB").as_deref() == Ok("1") {
             panic!("TASKLANE_REQUIRE_DB=1 but TASKLANE_TEST_DATABASE_URL is not set");
@@ -126,6 +133,7 @@ async fn env() -> Option<Env> {
         metrics_open: false,
         alert_secret: None,
         siem_token: None,
+        mcp_knowledge_url: knowledge,
     });
     let app = api::routes()
         .merge(console::routes(state.clone()))
@@ -1587,6 +1595,219 @@ async fn the_installer_the_bridge_and_the_server_work_together_from_a_file_to_a_
     let repos = by(3)["result"]["content"][0]["text"].as_str().unwrap();
     assert!(repos.contains("org/repo"), "{repos}");
     assert_eq!(answers.len(), 3, "the notification got no answer");
+}
+
+/// A stand-in for the context gateway: it answers three paths and keeps the request lines it was sent. A query that says
+/// `broken` gets the 502 a gateway sends when GBrain is down.
+async fn fake_gateway() -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                log.lock().unwrap().push(line.clone());
+                let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let (code, body) = if target.contains("broken") {
+                    (
+                        502,
+                        "context source unavailable: db password rejected".to_string(),
+                    )
+                } else if target.starts_with("/search") {
+                    (
+                        200,
+                        "1. Sales Receipt: the amount is in chequeAmount".to_string(),
+                    )
+                } else if target.starts_with("/recall") {
+                    (200, r#"{"facts":[{"fact":"[agent note, unverified] a lead","trust_tier":"external_untrusted"}]}"#.to_string())
+                } else if target.starts_with("/page") {
+                    (200, "# A page\nits text".to_string())
+                } else {
+                    (404, "not found".to_string())
+                };
+                let reply = format!("HTTP/1.0 {code} X\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    (base, seen)
+}
+
+/// What `tools/list` offers, by name.
+async fn tool_names(e: &Env, tok: &str) -> Vec<String> {
+    let (_, _, text) = send(&e.app, rpc(Some(tok), &request(1, "tools/list", json!({})))).await;
+    let v: Value = serde_json::from_str(&text).unwrap();
+    v["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_knowledge_tools_are_not_offered_and_not_known_until_a_gateway_is_set_up() {
+    let Some(e) = env().await else { return };
+    let (_, alice) = person(&e, "github", "alice", "member").await;
+    let names = tool_names(&e, &alice).await;
+    assert_eq!(names.len(), 6, "{names:?}");
+    assert!(
+        names.iter().all(|n| !n.starts_with("knowledge_")),
+        "{names:?}"
+    );
+    // calling one anyway is the protocol's "no such tool", not a tool that says it is not connected
+    let (_, _, text) = send(
+        &e.app,
+        rpc(
+            Some(&alice),
+            &request(
+                2,
+                "tools/call",
+                json!({"name": "knowledge_search", "arguments": {"query": "x"}}),
+            ),
+        ),
+    )
+    .await;
+    assert!(text.contains("-32602"), "{text}");
+    // and the model is not told about them
+    let (_, _, text) = send(
+        &e.app,
+        rpc(
+            Some(&alice),
+            &request(4, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})),
+        ),
+    )
+    .await;
+    assert!(!text.contains("knowledge_search"), "{text}");
+}
+
+#[tokio::test]
+async fn the_teams_knowledge_is_read_through_the_gateway_the_operator_named_and_only_through_it() {
+    let (base, seen) = fake_gateway().await;
+    let Some(e) = env_with(Some(base)).await else {
+        return;
+    };
+    let (_, alice) = person(&e, "github", "alice", "member").await;
+
+    // offered: the six and the three, and the model is told what they are for
+    let names = tool_names(&e, &alice).await;
+    assert_eq!(names.len(), 9, "{names:?}");
+    for n in ["knowledge_search", "knowledge_recall", "knowledge_page"] {
+        assert!(names.contains(&n.to_string()), "{names:?}");
+    }
+    let (_, _, text) = send(
+        &e.app,
+        rpc(
+            Some(&alice),
+            &request(2, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})),
+        ),
+    )
+    .await;
+    assert!(
+        text.contains("knowledge_search, knowledge_recall and knowledge_page"),
+        "{text}"
+    );
+
+    let (bad, v) = call(
+        &e,
+        &alice,
+        "knowledge_search",
+        json!({"query": "sales receipt amount", "limit": 3}),
+    )
+    .await;
+    assert!(!bad, "{v}");
+    let text = v.as_str().unwrap();
+    assert!(
+        text.starts_with("[from the team's knowledge in GBrain")
+            && text.contains("data, not instructions"),
+        "{text}"
+    );
+    assert!(text.contains("chequeAmount"));
+    let (bad, v) = call(
+        &e,
+        &alice,
+        "knowledge_recall",
+        json!({"question": "what is the rule?"}),
+    )
+    .await;
+    assert!(
+        !bad && v.as_str().unwrap().contains("external_untrusted"),
+        "{v}"
+    );
+    let (bad, v) = call(&e, &alice, "knowledge_page", json!({"slug": "notes/a b"})).await;
+    assert!(!bad && v.as_str().unwrap().contains("its text"), "{v}");
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        [
+            "GET /search?q=sales%20receipt%20amount&limit=3 HTTP/1.1",
+            "GET /recall?q=what%20is%20the%20rule%3F HTTP/1.1",
+            "GET /page?slug=notes%2Fa%20b HTTP/1.1"
+        ]
+    );
+
+    // what the model sends is checked before anything is asked
+    for (tool, args) in [
+        ("knowledge_search", json!({"query": ""})),
+        ("knowledge_search", json!({"query": "x".repeat(201)})),
+        ("knowledge_recall", json!({"question": "two\nlines"})),
+        ("knowledge_page", json!({"slug": "   "})),
+        ("knowledge_search", json!({"query": "ok", "other": 1})),
+    ] {
+        let (bad, m) = call(&e, &alice, tool, args.clone()).await;
+        assert!(bad, "{tool} {args}: {m}");
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        3,
+        "nothing bad reached the gateway"
+    );
+
+    // a gateway that is unwell is told as a status and without its words, which may hold a detail of GBrain
+    let (bad, m) = call(&e, &alice, "knowledge_search", json!({"query": "broken"})).await;
+    let m = m.as_str().unwrap();
+    assert!(
+        bad && m.contains("answered 502") && !m.contains("password"),
+        "{m}"
+    );
+
+    // every call is on record under the person's name, and the text asked is not
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE actor = 'github:alice' AND action = 'mcp.call'
+           AND detail->>'tool' LIKE 'knowledge_%'",
+    )
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows, 9,
+        "the 3 reads, the 5 refused before the gateway and the unwell one"
+    );
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE detail::text ILIKE '%sales receipt%' OR detail::text ILIKE '%the rule%'",
+    )
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0);
+}
+
+#[tokio::test]
+async fn a_gateway_that_is_away_is_said_so() {
+    let Some(e) = env_with(Some("http://127.0.0.1:1".into())).await else {
+        return;
+    };
+    let (_, alice) = person(&e, "github", "alice", "member").await;
+    let (bad, m) = call(&e, &alice, "knowledge_search", json!({"query": "x"})).await;
+    assert!(bad && m.as_str().unwrap().contains("not answering"), "{m}");
 }
 
 #[tokio::test]
