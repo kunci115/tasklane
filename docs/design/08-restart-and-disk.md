@@ -104,3 +104,28 @@ B1 collectors and the inventory page (read only, no delete). B2 policy plus plan
 
 ## Part C. Telling the owner (shared)
 Both parts need to reach a person without the console open. The existing Telegram bridge announces approvals but sends nothing for a failed ticket on a GitHub-origin ticket, uses a column compare instead of an outbox, retries without backoff, and is untested against the real API **[read]** `chat.rs`. A notification outbox (per event and destination, claimed with `SKIP LOCKED`, attempts, backoff, dead letter) is the shared piece; it is specified separately before it is built.
+
+## Part D. A destructive action starts as an issue, and one agent answers for operations
+
+Added 2026-11-20 at the owner's request: deleting things should not just happen. It is opened as an issue first, a person approves it by the same rules as code, and one agent is responsible for what runs.
+
+### The flow
+1. **Plan becomes an issue.** When a pass finds anything to delete, it opens an issue in the operations repository (`TASKLANE_OPS_REPO`, default none = today's behaviour) titled "Disk cleanup <date>: N items, X GB". The body is the plan: free space before, counts and bytes per class, the largest items, what was kept and why (in use, young, newest five, protected), and the plan hash. The same plan is stored in `gc_runs` and linked to the ticket.
+2. **Level from risk, approval bound to the plan.** The ticket enters `awaiting_approval` at a level derived from what is in the plan: **L1** (automatic, issue is a record) for rebuildable classes under the pass budget (default 20 GB) — superseded staging images, build cache; **L2** (team approver) for any volume, or a plan over the budget; **L3** (owner) for a plan over 100 GB, any item outside policy, or critical disk state with a protected item in the way. The approval is the existing one: bound to the plan hash, so a changed plan needs a new approval.
+3. **Execution only of what was approved.** The executor runs the items of the approved hash, re-checks protection before each one, and skips what became protected. It never adds items.
+4. **Result on the issue.** The pass comments the result (deleted, skipped, failed, free space before and after) and closes the issue. A failure fails the ticket, so it shows under Needs you.
+5. **Emergency.** At the critical watermark the executor may run the L1 class without waiting, and says so on the issue afterwards. Nothing above L1 ever runs unapproved.
+
+### The steward
+One standing, read-only agent role (`steward`) answers for everything that runs on the host, with no write access of its own.
+- **Reviews every plan before a person sees it**: checks the protected set against live Docker state, compares the size with the last passes, flags what is odd (a volume that is not empty, an image used by a ticket in the last days, a plan three times the usual) and comments a recommendation (approve, hold, change) in plain language. A person still decides.
+- **Daily operations report** as one issue: disk and the cleaner's last passes, restarts and their drain results, leader status, jobs waiting and the oldest one, failed or given-up runs, and anything stuck. Each problem it finds that has no ticket gets one, with the evidence.
+- **Does not act.** It opens issues and comments; execution stays with the executor and the approval path.
+
+### Build order
+D1 ops repository setting, plan-to-issue and result-to-issue with the L1/L2/L3 rule and plan-hash approval. D2 executor runs only an approved hash. D3 steward role (engine role with a schema, evaluation cases under `evals/`). D4 daily report. Until D1 and D2 ship, `TASKLANE_GC=on` deletes only what the owner reviewed in the first plan, and anything new is `dry` by hand.
+
+### Done when
+- A plan with a volume cannot execute until a person with the right role approves that exact plan; a test changes the plan after approval and sees it refused.
+- Every deletion on the host can be traced from an issue to `gc_items` rows to an audit event.
+- The steward's comment appears on the issue before the approval prompt reaches anyone.
