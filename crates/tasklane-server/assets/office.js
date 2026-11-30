@@ -14,7 +14,8 @@
     review: { color: "#b36bff", title: "Reviewer" },
     runner: { color: "#4d7cff", title: "Release" }
   };
-  var NAMES = { triage: ["Tika", "Tomi"], develop: ["Dina", "Dimas", "Dewi"], review: ["Rani", "Raka"], runner: ["Pita", "Pandu"] };
+  // who sits at each desk, by role and desk; the office has at most two developer desks (`layoutFor`)
+  var NAMES = { triage: ["Nolan", "Asahi"], develop: ["Nadia", "Max"], review: ["Alice", "Leo"], runner: ["Stella", "Newton"] };
   var LEVEL_COLOR = { 1: "#38bdf8", 2: "#ffb800", 3: "#ff3b6b" };
   var STATE_LABEL = { new: "New", needs_info: "Waiting for the reporter", duplicate_proposed: "Possible duplicate", triaged: "Planned", awaiting_approval: "Needs you",
     queued: "Queued", developing: "Developing", rescoring: "Checking the change", pr_open: "Pull request opened", ci_running: "CI running", reviewing: "In review",
