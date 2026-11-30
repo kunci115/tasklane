@@ -869,13 +869,18 @@ async fn a_request_says_what_it_is_where_it_is_and_why_a_person_is_needed() {
     e.bridge.announce_approvals().await;
     let text = e.last_text();
     assert!(
-        text.starts_with("Needs your approval\norg/repo #8\nRotate keys"),
+        text.starts_with("🔔 Needs your approval\n\norg/repo #8\nRotate keys"),
         "{text}"
     );
-    assert!(text.contains("Level 2: touches secrets."), "{text}");
     assert!(
-        text.contains("Plan: Rotate the keys and restart the worker"),
-        "the plan is one tidy line: {text}"
+        text.contains(
+            "\n\n🟡 Level 2 · team approver or owner\nWhy: touches secrets\nFrom: GitHub issue\n\n"
+        ),
+        "the level, who may decide it, why and where from: {text}"
+    );
+    assert!(
+        text.contains("\n\nRotate the keys and restart the worker"),
+        "the plan is one tidy sentence: {text}"
     );
     assert!(
         text.contains(&format!("Details: https://tasklane.example/tickets/{id}")),
@@ -885,6 +890,27 @@ async fn a_request_says_what_it_is_where_it_is_and_why_a_person_is_needed() {
         !text.contains(&hash[..8]) && !text.contains(&format!("Ticket {id}")),
         "no hash or internal id: {text}"
     );
+    // the same message in Telegram's HTML, with buttons a person can tell apart
+    let sent = e.sent();
+    let html = sent.last().unwrap()["html"].as_str().unwrap();
+    assert!(
+        html.starts_with("<b>🔔 Needs your approval</b>\n\n<b>org/repo #8</b>\nRotate keys"),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(
+            "<a href=\"https://tasklane.example/tickets/{id}\">Open the ticket</a>"
+        )),
+        "{html}"
+    );
+    assert!(!html.contains(&hash[..8]), "{html}");
+    let labels: Vec<&str> = sent.last().unwrap()["buttons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["✅ Approve", "❌ Reject"]);
     // a repository that asks before changing anything says that, instead of a risk
     sqlx::query("UPDATE tickets SET level_reasons = '[]', approval_notified_hash = NULL")
         .execute(&e.pool)
@@ -897,9 +923,79 @@ async fn a_request_says_what_it_is_where_it_is_and_why_a_person_is_needed() {
     e.bridge.announce_approvals().await;
     assert!(
         e.last_text()
-            .contains("This repository asks before it changes anything."),
+            .contains("Why: this repository asks before it changes anything\n"),
         "{}",
         e.last_text()
+    );
+}
+
+#[tokio::test]
+async fn a_request_tells_where_the_ticket_came_from() {
+    let Some(e) = env().await else { return };
+    awaiting(&e).await;
+    for (reporter, platform, says) in [
+        (
+            Some("mcp:console:admin"),
+            None,
+            "From: AI tool (MCP) · admin",
+        ),
+        (Some("alert:wazuh"), None, "From: security alert · wazuh"),
+        (Some("telegram:555"), None, "From: Telegram chat"),
+        (Some("console:admin"), None, "From: console · admin"),
+        (
+            Some("webapp:42"),
+            Some("webapp"),
+            "From: app report · webapp",
+        ),
+        (None, None, "From: GitHub issue"),
+    ] {
+        sqlx::query("UPDATE tickets SET reporter_ref = $1, reporter_platform = $2, approval_notified_hash = NULL")
+            .bind(reporter)
+            .bind(platform)
+            .execute(&e.pool)
+            .await
+            .unwrap();
+        e.bridge.announce_approvals().await;
+        assert!(e.last_text().contains(says), "{says}: {}", e.last_text());
+    }
+}
+
+#[tokio::test]
+async fn every_chat_gets_the_html_and_the_plain_text_and_what_a_person_wrote_cannot_become_markup()
+{
+    let Some(e) = env().await else { return };
+    people(&e, &[("888", "owner"), ("889", "team_approver")]).await;
+    awaiting(&e).await;
+    sqlx::query("UPDATE tickets SET title = 'Fix <b>x</b> & y', plan_text = 'Read docs/status.md. Steps: (1) Run `<script>` and <i>wait</i> (2) Stop'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    e.bridge.announce_approvals().await;
+    let sent = e.sent();
+    assert_eq!(destinations(&e), ["-100", "888", "889"], "{sent:?}");
+    for m in &sent {
+        let (text, html) = (m["text"].as_str().unwrap(), m["html"].as_str().unwrap());
+        assert!(
+            text.contains("Fix <b>x</b> & y"),
+            "the plain text is as written: {text}"
+        );
+        assert!(
+            html.contains("Fix &lt;b&gt;x&lt;/b&gt; &amp; y")
+                && html.contains("<code>&lt;script&gt;</code>")
+                && html.contains("and &lt;i&gt;wait&lt;/i&gt;"),
+            "{html}"
+        );
+        assert!(html.contains("<code>docs/status.md</code>"), "{html}");
+        assert!(
+            !html.contains("<script>") && !html.contains("<b>x</b>") && !html.contains("<i>wait"),
+            "{html}"
+        );
+        assert_eq!(m["buttons"].as_array().unwrap().len(), 2);
+    }
+    assert!(
+        sent.windows(2)
+            .all(|w| w[0]["html"] == w[1]["html"] && w[0]["text"] == w[1]["text"]),
+        "one message, made once, goes to everyone"
     );
 }
 
@@ -920,12 +1016,21 @@ async fn a_button_is_answered_on_the_message_it_was_pressed_on_and_nothing_new_i
     assert_eq!(edits[0]["message_id"], "55");
     let text = edits[0]["text"].as_str().unwrap();
     assert!(
-        text.starts_with("✅ Approved by pat\norg/repo #8\nRotate keys"),
+        text.starts_with("✅ Approved by pat\n\norg/repo #8\nRotate keys"),
         "{text}"
     );
     assert!(
         text.ends_with("I will write here again when it is merged or when it needs you."),
         "{text}"
+    );
+    // the edit carries the HTML too, so the message keeps its looks when it is answered
+    let html = edits[0]["html"].as_str().unwrap();
+    assert!(
+        html.starts_with("<b>✅ Approved by pat</b>\n\n<b>org/repo #8</b>")
+            && html.ends_with(
+                "<i>I will write here again when it is merged or when it needs you.</i>"
+            ),
+        "{html}"
     );
     assert!(edits[0].get("buttons").is_none(), "the buttons are gone");
     assert_eq!(
@@ -942,7 +1047,7 @@ async fn a_button_is_answered_on_the_message_it_was_pressed_on_and_nothing_new_i
         edited(&e)[1]["text"]
             .as_str()
             .unwrap()
-            .starts_with("Already answered\norg/repo #8"),
+            .starts_with("Already answered\n\norg/repo #8"),
         "{:?}",
         edited(&e)
     );
@@ -959,7 +1064,7 @@ async fn a_rejection_and_an_approval_in_a_group_do_not_promise_a_message_later()
         .await;
     let text = edited(&e)[0]["text"].as_str().unwrap().to_string();
     assert!(
-        text.starts_with("❌ Rejected by pat\norg/repo #8"),
+        text.starts_with("❌ Rejected by pat\n\norg/repo #8"),
         "{text}"
     );
     assert!(!text.contains("write here again"), "{text}");

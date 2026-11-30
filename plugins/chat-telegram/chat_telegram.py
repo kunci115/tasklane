@@ -5,6 +5,10 @@ Protocol: one JSON object per line on stdin; one response per line on stdout.
 Role: chat_channel (receive, send, edit, leave). `send` also answers the notifier
 shape {recipient_ref, text, link?} when recipient_ref is a numeric chat id.
 
+`send` and `edit` may carry `html` next to `text`: the same message in Telegram's HTML (bold, monospace, a
+quote that folds up, named links). It is sent with parse mode HTML; when Telegram will not parse it, or it does not
+fit in one message, `text` is sent instead, so a message is never lost to its looks. Without `html`, plain text.
+
 `receive` is a long poll (up to 50 s) and runs on a thread of its own, in order among themselves; every other op
 is served at once and answered by its id, so a reply to a button or to /start never waits for the end of a poll.
 
@@ -261,6 +265,25 @@ def split_text(text):
     return chunks
 
 
+def note(message):
+    """A line for the journal: the daemon passes a plug-in's stderr on. The text is scrubbed, so it never holds the token."""
+    print(scrub(message), file=sys.stderr, flush=True)
+
+
+def rich(html):
+    """The HTML of a message when there is some and it fits in one message, else None: the plain text is sent (and
+    split) instead. Cost: O(len)."""
+    if isinstance(html, str) and html.strip() and utf16_len(html) <= MAX_TEXT:
+        return html
+    return None
+
+
+def refused_html(e):
+    """Whether Telegram refused a message because it could not parse the HTML, and for no other reason: only then is
+    the plain text sent in its place. A refusal about the chat, the token or the buttons is not about the looks."""
+    return e.kind == "permanent" and "can't parse entities" in e.message.lower()
+
+
 def keyboard(buttons):
     rows = []
     for b in buttons:
@@ -273,10 +296,23 @@ def keyboard(buttons):
     return {"inline_keyboard": rows}
 
 
-def send_text(chat_id, text, buttons=None):
+def send_text(chat_id, text, buttons=None, html=None):
     if not isinstance(text, str) or not text:
         raise PluginError("permanent", "text must be a non-empty string")
     markup = keyboard(buttons) if buttons else None
+    body = rich(html)
+    if body is not None:
+        req = {"chat_id": chat_id, "text": body, "parse_mode": "HTML", "disable_web_page_preview": True}
+        if markup:
+            req["reply_markup"] = markup
+        try:
+            return (api("sendMessage", req) or {}).get("message_id")
+        except PluginError as e:
+            if not refused_html(e):
+                raise
+            # Telegram would not parse it: the plain text says the same, without the looks. Said in the journal, or
+            # the looks would be lost with nobody knowing why.
+            note(f"telegram: html refused, plain text sent instead: {e.message}")
     chunks = split_text(text)
     first = None
     for i, chunk in enumerate(chunks):
@@ -298,7 +334,7 @@ def chat_id_of(value):
 
 def op_send(params):
     if "group" in params:
-        mid = send_text(chat_id_of(params["group"]), params.get("text"), params.get("buttons"))
+        mid = send_text(chat_id_of(params["group"]), params.get("text"), params.get("buttons"), params.get("html"))
         return {"message_id": str(mid)}
     if "recipient_ref" in params:
         text = params.get("text")
@@ -322,12 +358,20 @@ def op_edit(params):
     text = params.get("text")
     if not isinstance(text, str) or not text:
         raise PluginError("permanent", "text must be a non-empty string")
-    req = {"chat_id": chat, "message_id": mid, "text": split_text(text)[0], "disable_web_page_preview": True,
+    req = {"chat_id": chat, "message_id": mid, "disable_web_page_preview": True,
            "reply_markup": keyboard(params["buttons"]) if params.get("buttons") else {"inline_keyboard": []}}
-    try:
-        api("editMessageText", req)
-    except PluginError as e:
-        if "not modified" not in e.message:
+    body = rich(params.get("html"))
+    attempts = ([{"text": body, "parse_mode": "HTML"}] if body is not None else []) + [{"text": split_text(text)[0]}]
+    for i, extra in enumerate(attempts):
+        try:
+            api("editMessageText", {**req, **extra})
+            return {}
+        except PluginError as e:
+            if "not modified" in e.message:
+                return {}
+            if i + 1 < len(attempts) and refused_html(e):
+                note(f"telegram: html refused, plain text edited in instead: {e.message}")
+                continue
             raise
     return {}
 

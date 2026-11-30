@@ -53,9 +53,18 @@ every five seconds.
 
 ## Telegram
 
-* A request says what it is: `org/repo #3`, the title, the level and why (the risk, or "this repository asks before it
-  changes anything"), the plan in one line, a link to the ticket when `TASKLANE_PUBLIC_URL` is set. Never a hash, never
-  the internal id.
+* A request says what it is: `org/repo #3`, the title, then the three facts a person decides on, a line each: the level
+  and who may decide it (`approval::role_allows`: a team approver up to level 2, the owner at any), why (the risk, or
+  "this repository asks before it changes anything"), and where the ticket came from (read from how it was made:
+  `mcp:`, `alert:`, `telegram:`, `console:`, an app's platform, or nothing for a GitHub issue). Then the plan, laid out
+  and not summarised: a lead of at most two sentences, then lists under the labels the model wrote (Scope, Steps,
+  Assumption, ...; bullets and "(1) ... (2) ..." are read too), in a quote that folds up until it is tapped, and a link
+  to the ticket when `TASKLANE_PUBLIC_URL` is set. Never a hash, never the internal id.
+* It is drawn twice from one outline (`chat/card.rs`): as Telegram's HTML (bold labels, file names in monospace, which
+  also stops Telegram turning `status.md` into a link, the folded quote, a named link) and as plain text. Both go to
+  the plug-in; the plug-in sends the HTML and, when Telegram will not parse it or it does not fit in one message, the
+  plain text. Everything a person wrote is escaped, and a test checks the HTML against Telegram's rules for tags and nesting
+  (a plan that was a wall of text is one of its inputs). A long plan is cut at a sentence ("+8 more in the ticket"), never in the middle of one.
 * A press edits the message it was made on ("✅ Approved by pat"). A request that is out of date (answered already, or
   the plan changed) loses its buttons the same way. A press that is simply not allowed leaves the message alone, for
   whoever may press it.
@@ -81,7 +90,8 @@ of a loop, C tickets that changed since the last sweep, G chat groups, P approve
 | One render | n/a | 3 statements (ticket, plan, newest 60 events through `(ticket_id, id DESC)`) + 1 to record: O(log n + W) |
 | Telegram messages per request per approver | 1 request + 1 bare reply per press, buttons stay live | 1 request (edited when answered) + 1 for the end: O(1) |
 | Telegram, finding who to tell about an end | n/a | O(K) per round of the bridge: one read of the audit log after a cursor, not a scan of tickets |
-| `announce_approvals`, per round | O(T (G + P)) | unchanged: T tickets to announce (at most 20), one send per destination |
+| `announce_approvals`, per round | O(T (G + P)): the plan was cut once for every destination | O(T (L + G + P)): T tickets to announce (at most 20); each message is made once from at most L = 6000 characters of its plan and sent once per destination |
+| One approval request, made | the plan flattened and cut at 600 characters: O(L) | O(L), L at most 6000, in passes that only move forward: one for the labels (the start of the sentence a colon ends is kept as the pass goes), one for the numbered markers (looked for only where a word starts), one for sentence ends, one to draw. The result is under about 3400 characters whatever the plan (Telegram allows 4096): labels and items share one budget of 1800 characters and 14 items, and an item that is not drawn is not read |
 | `announce_questions`, per round | n/a (nobody was told) | O(log n) when nothing waits; for K tickets still to be told (at most 20): the newest triage event of each through the audit index, one read of the owners, one send per owner, one write per ticket: O(log n + K (log m + owners)). A refusal holds the next try back five minutes |
 | Reply latency of the Telegram plug-in | up to the poll timeout (20 s) | one HTTP call |
 

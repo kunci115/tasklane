@@ -85,9 +85,11 @@ The engine must run `triage`, `reviewer` and `ask` read-only (no write tools, no
 | Op | Params | Result |
 |---|---|---|
 | `receive` | `{timeout_secs}` | `{events: [{kind: "message"\|"command"\|"button"\|"joined"\|"left", group, user, text?, command?, args?, data?}]}` (long poll; empty on timeout) |
-| `send` | `{group, text, buttons?: [{label, data}]}` | `{message_id}` |
-| `edit` | `{group, message_id, text, buttons?: [{label, data}]}` | `{}`. Optional. Changes the text of a message `send` made; without `buttons` the message loses its buttons. An edit that changes nothing is not an error. The core uses it to show an answer where the question was; without it, the answer is sent as a new message. |
+| `send` | `{group, text, html?, buttons?: [{label, data}]}` | `{message_id}` |
+| `edit` | `{group, message_id, text, html?, buttons?: [{label, data}]}` | `{}`. Optional. Changes the text of a message `send` made; without `buttons` the message loses its buttons. An edit that changes nothing is not an error. The core uses it to show an answer where the question was; without it, the answer is sent as a new message. |
 | `leave` | `{group}` | `{}` |
+
+`html` is the same message as `text` in Telegram's HTML (bold, monospace, a quote that folds up, named links). `text` is always required and always says everything: a plug-in that cannot show `html` ignores it, and the Telegram plug-in sends `text` instead when Telegram will not parse the HTML or it does not fit in one message.
 
 A chat plug-in may serve requests at the same time and answer each by its `id` in any order (the Telegram plug-in does: `receive` is a long poll, and a reply must not wait for it).
 

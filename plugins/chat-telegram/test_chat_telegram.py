@@ -23,11 +23,13 @@ class Fake(ThreadingHTTPServer):
         self.next_id = 100
         self.hold_polls = False             # a getUpdates waits, like a long poll with nothing new
         self.release = threading.Event()    # ... until this is set (or 8 s)
+        self.reject_html = False            # a message sent with parse mode HTML is refused, as when its tags are wrong
 
     def reset(self):
         self.updates, self.calls, self.forced = [], [], {}
         self.next_id = 100
         self.hold_polls = False
+        self.reject_html = False
         self.release.clear()
 
 
@@ -45,6 +47,9 @@ class Handler(BaseHTTPRequestHandler):
         srv.calls.append((method, params))
         if method in srv.forced:
             return self.reply(*srv.forced[method])
+        if srv.reject_html and params.get("parse_mode") == "HTML" and method in ("sendMessage", "editMessageText"):
+            return self.reply(400, {"ok": False, "error_code": 400, "description":
+                                    "Bad Request: can't parse entities: Unsupported start tag \"x\" at byte offset 3"})
         if method == "getMe":
             return self.reply(200, {"ok": True, "result": BOT})
         if method == "getUpdates":
@@ -99,6 +104,7 @@ class Telegram(unittest.TestCase):
         p = subprocess.run([sys.executable, "-I", str(SCRIPT)], input=stdin, env=env,
                            capture_output=True, text=True, timeout=20)
         self.assertNotIn("SECRET-TOKEN", p.stdout + p.stderr)
+        self.stderr = p.stderr
         return [json.loads(l) for l in p.stdout.splitlines()]
 
     def recv(self, *extra_env_pairs, n=1):
@@ -232,6 +238,56 @@ class Telegram(unittest.TestCase):
             [{"text": "Approve", "callback_data": "ok:1"}],
             [{"text": "Reject", "callback_data": "no:1"}]]})
 
+    def test_send_with_html_uses_the_html_parse_mode_and_keeps_the_buttons(self):
+        btns = [{"label": "Approve", "data": "ok:1"}]
+        (r,) = self.run_plugin({"id": 1, "op": "send", "params": {
+            "group": "-100", "text": "Level 1", "html": "<b>Level 1</b>", "buttons": btns}})
+        self.assertEqual(r["result"], {"message_id": "101"})
+        calls = [p for m, p in self.srv.calls if m == "sendMessage"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((calls[0]["text"], calls[0]["parse_mode"]), ("<b>Level 1</b>", "HTML"))
+        self.assertEqual(calls[0]["reply_markup"], {"inline_keyboard": [[{"text": "Approve", "callback_data": "ok:1"}]]})
+        self.assertTrue(calls[0]["disable_web_page_preview"])
+
+    def test_html_telegram_cannot_parse_is_sent_again_as_the_plain_text(self):
+        self.srv.reject_html = True
+        btns = [{"label": "Approve", "data": "ok:1"}]
+        (r,) = self.run_plugin({"id": 1, "op": "send", "params": {
+            "group": "-100", "text": "plain words", "html": "<x>bad</x>", "buttons": btns}})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["result"], {"message_id": "101"}, "the id of the message that was delivered")
+        calls = [p for m, p in self.srv.calls if m == "sendMessage"]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["parse_mode"], "HTML")
+        self.assertEqual(calls[1]["text"], "plain words")
+        self.assertNotIn("parse_mode", calls[1])
+        self.assertEqual(calls[1]["reply_markup"], {"inline_keyboard": [[{"text": "Approve", "callback_data": "ok:1"}]]})
+        # the journal says it, so the lost looks are not a mystery
+        self.assertIn("html refused, plain text sent instead: telegram http 400: Bad Request: can't parse entities", self.stderr)
+
+    def test_a_refusal_that_is_not_about_the_html_is_not_answered_with_the_plain_text(self):
+        # the chat does not exist: sending the plain text would be refused the same way, and must not be tried
+        self.srv.forced["sendMessage"] = (400, {"ok": False, "error_code": 400, "description": "Bad Request: chat not found"})
+        (r,) = self.run_plugin({"id": 1, "op": "send", "params": {"group": "-100", "text": "t", "html": "<b>t</b>"}})
+        self.assertEqual((r["ok"], r["error"]["kind"]), (False, "permanent"))
+        self.assertIn("chat not found", r["error"]["message"])
+        self.assertEqual(len([1 for m, _ in self.srv.calls if m == "sendMessage"]), 1)
+        self.assertNotIn("html refused", self.stderr, "a refusal that is not about the looks is not reported as one")
+
+    def test_html_that_does_not_fit_in_one_message_or_is_not_text_is_left_out(self):
+        for bad in ("<b>x</b>" + "a" * 5000, "   ", 5, None, ["<b>x</b>"]):
+            self.srv.reset()
+            (r,) = self.run_plugin({"id": 1, "op": "send", "params": {"group": "5", "text": "plain", "html": bad}})
+            self.assertTrue(r["ok"], r)
+            calls = [p for m, p in self.srv.calls if m == "sendMessage"]
+            self.assertEqual([c["text"] for c in calls], ["plain"], bad if not isinstance(bad, str) else bad[:12])
+            self.assertNotIn("parse_mode", calls[0])
+
+    def test_html_never_replaces_the_text_that_is_required(self):
+        (r,) = self.run_plugin({"id": 1, "op": "send", "params": {"group": "5", "html": "<b>x</b>"}})
+        self.assertEqual((r["ok"], r["error"]["kind"]), (False, "permanent"))
+        self.assertFalse([c for c in self.srv.calls if c[0] == "sendMessage"])
+
     def test_oversize_callback_data_rejected(self):
         (r,) = self.run_plugin({"id": 1, "op": "send", "params": {
             "group": "-100", "text": "x", "buttons": [{"label": "L", "data": "d" * 65}]}})
@@ -256,6 +312,30 @@ class Telegram(unittest.TestCase):
         btns = [{"label": "Approve", "data": "ok:1"}]
         self.run_plugin({"id": 1, "op": "edit", "params": {"group": "42", "message_id": 101, "text": "again?", "buttons": btns}})
         self.assertEqual(self.srv.calls[-1][1]["reply_markup"], {"inline_keyboard": [[{"text": "Approve", "callback_data": "ok:1"}]]})
+
+    def test_an_edit_with_html_uses_it_and_falls_back_to_the_plain_text(self):
+        self.run_plugin({"id": 1, "op": "edit", "params": {
+            "group": "42", "message_id": "101", "text": "Approved by sam.", "html": "<b>Approved by sam.</b>"}})
+        m, p = self.srv.calls[-1]
+        self.assertEqual((m, p["text"], p["parse_mode"]), ("editMessageText", "<b>Approved by sam.</b>", "HTML"))
+        self.assertEqual(p["reply_markup"], {"inline_keyboard": []}, "the buttons are taken away")
+        self.srv.reset()
+        self.srv.reject_html = True
+        (r,) = self.run_plugin({"id": 1, "op": "edit", "params": {
+            "group": "42", "message_id": "101", "text": "Approved by sam.", "html": "<x>"}})
+        self.assertTrue(r["ok"], r)
+        edits = [p for m, p in self.srv.calls if m == "editMessageText"]
+        self.assertEqual([("parse_mode" in e, e["text"]) for e in edits], [(True, "<x>"), (False, "Approved by sam.")])
+        self.assertEqual(edits[1]["reply_markup"], {"inline_keyboard": []})
+        self.assertIn("html refused, plain text edited in instead", self.stderr)
+
+    def test_an_edit_with_html_that_changes_nothing_is_not_an_error_and_not_retried(self):
+        self.srv.forced["editMessageText"] = (400, {"ok": False, "error_code": 400,
+            "description": "Bad Request: message is not modified: specified new message content and reply markup are exactly the same"})
+        (r,) = self.run_plugin({"id": 1, "op": "edit", "params": {
+            "group": "42", "message_id": "101", "text": "same", "html": "<b>same</b>"}})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(len([1 for m, _ in self.srv.calls if m == "editMessageText"]), 1)
 
     def test_an_edit_that_changes_nothing_is_not_an_error_but_a_missing_message_is(self):
         self.srv.forced["editMessageText"] = (400, {"ok": False, "error_code": 400,

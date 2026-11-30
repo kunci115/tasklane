@@ -1403,6 +1403,49 @@ async fn a_ticket_made_from_an_apps_report_waits_for_a_person_at_any_level_and_s
 }
 
 #[tokio::test]
+async fn a_ticket_made_through_an_ai_tool_waits_for_a_person_and_says_it_was_not_a_security_alert()
+{
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    let t = ticket(&w, "T-mcp").await;
+    sqlx::query(
+        "UPDATE tickets SET require_approval = true, reporter_ref = 'mcp:console:admin' WHERE id = $1",
+    )
+    .bind(t)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "awaiting_approval");
+    let why: serde_json::Value =
+        sqlx::query_scalar("SELECT level_reasons FROM tickets WHERE id = $1")
+            .bind(t)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    let why = why.to_string();
+    assert!(why.contains("made through an AI tool (MCP)"), "{why}");
+    assert!(!why.contains("security alert"), "{why}");
+    // a ticket whose reporter is a person in the console is not one that always asks: only the level and the mode decide
+    let t2 = ticket(&w, "T-console").await;
+    sqlx::query("UPDATE tickets SET reporter_ref = 'console:admin' WHERE id = $1")
+        .bind(t2)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    drive(&w).await;
+    let why: serde_json::Value =
+        sqlx::query_scalar("SELECT level_reasons FROM tickets WHERE id = $1")
+            .bind(t2)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(!why.to_string().contains("AI tool"), "{why}");
+}
+
+#[tokio::test]
 async fn a_message_reaches_the_next_run_once_and_a_stopped_run_starts_again_without_using_an_attempt(
 ) {
     let Some(pool) = test_pool().await else {

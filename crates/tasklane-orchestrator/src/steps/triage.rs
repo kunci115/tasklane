@@ -98,21 +98,25 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     if always_ask {
         why.push("this repository asks for approval on every ticket");
     }
-    // A ticket made from a security alert (its severity is a floor) or from a report an app's user wrote: a person
-    // always decides.
-    let (alert_floor, alert_asks, from_app): (i16, bool, Option<String>) = sqlx::query_as(
-        "SELECT min_level, require_approval, reporter_platform FROM tickets WHERE id = $1",
-    )
-    .bind(t.id)
-    .fetch_one(&o.pool)
-    .await
-    .unwrap_or((1, false, None));
+    // A ticket made from a security alert (its severity is a floor), from a report an app's user wrote, or through a
+    // person's AI tool (MCP): a person always decides, and the reason says which of the three it was, because the
+    // approver needs to tell them apart (the reporter of an MCP ticket is `mcp:<who>`).
+    let (alert_floor, alert_asks, from_app, reporter): (i16, bool, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT min_level, require_approval, reporter_platform, reporter_ref FROM tickets WHERE id = $1",
+        )
+        .bind(t.id)
+        .fetch_one(&o.pool)
+        .await
+        .unwrap_or((1, false, None, None));
     let floor = Level::try_from(u8::try_from(alert_floor).unwrap_or(1))
         .map(|f| f.max(floor))
         .unwrap_or(floor);
     if alert_asks {
         why.push(if from_app.is_some() {
             "a report from an app's user: a person decides"
+        } else if reporter.as_deref().is_some_and(|r| r.starts_with("mcp:")) {
+            "made through an AI tool (MCP): a person decides"
         } else {
             "made from a security alert: a person decides"
         });

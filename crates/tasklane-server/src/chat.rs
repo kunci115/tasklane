@@ -31,6 +31,10 @@ use tokio::sync::watch;
 use crate::outcomes;
 use crate::tickets::{create_ticket, CreateError, Created};
 
+mod card;
+
+use card::{request, Msg};
+
 pub struct ChatBridge {
     pub orch: Arc<Orchestrator>,
     pub chat: PluginClient,
@@ -42,7 +46,6 @@ pub struct ChatBridge {
 
 const SHORT: Duration = Duration::from_secs(30);
 const MAX_ANSWER_CHARS: usize = 3500;
-const PLAN_CHARS: usize = 600;
 /// Requests re-sent when an approver writes to the bot.
 const RESEND: i64 = 5;
 /// Ended tickets told about in one round.
@@ -114,11 +117,15 @@ struct Req {
     reasons: Vec<String>,
     plan: Option<String>,
     mode: String,
+    /// How the ticket was made (`mcp:<who>`, `alert:<source>`, `console:<who>`, `telegram:<id>`; none for a GitHub
+    /// issue) and the app's platform when it came from a report: what `card` tells a person it came from.
+    reporter: Option<String>,
+    platform: Option<String>,
 }
 
 impl Req {
     /// From a ticket query that selected `external_id`, `external_ref`, `title`, `level`, `level_reasons`,
-    /// `plan_text` and `mode`. Cost: O(number of reasons).
+    /// `plan_text`, `mode`, `reporter_ref` and `reporter_platform`. Cost: O(number of reasons).
     fn of(r: &sqlx::postgres::PgRow) -> Req {
         let reasons: Value = r.get("level_reasons");
         Req {
@@ -137,53 +144,25 @@ impl Req {
                 .unwrap_or_default(),
             plan: r.get("plan_text"),
             mode: r.get("mode"),
+            reporter: r.get("reporter_ref"),
+            platform: r.get("reporter_platform"),
         }
     }
 }
 
-/// What an approver is asked, in words they can answer: where it is (the number on the repository, never an internal
-/// id that would mean nothing to them), what it is, why a person is needed, what is planned, and where to read more.
-/// Cost: O(1): the title and the plan are cut.
-fn request_text(r: &Req, head: &str, link: Option<&str>, foot: Option<&str>) -> String {
-    // a ticket with no level yet (it should not be waiting) is not shown as "level 0"
-    let level = r.level.map_or(String::new(), |l| format!("Level {l}"));
-    let sep = if level.is_empty() { "" } else { ": " };
-    let why = if !r.reasons.is_empty() {
-        format!("{level}{sep}{}.", clip(&r.reasons.join(", "), 200))
-    } else if r.mode != "full" {
-        format!(
-            "{level}{}This repository asks before it changes anything.",
-            if level.is_empty() { "" } else { ". " }
-        )
-    } else if level.is_empty() {
-        "A person is needed.".to_string()
-    } else {
-        format!("{level}.")
-    };
-    let mut t = format!("{head}\n{} #{}", r.service, r.ext);
-    if let Some(title) = r.title.as_deref().filter(|s| !s.is_empty()) {
-        t += &format!("\n{}", clip(title, 120));
-    }
-    t += &format!("\n\n{why}");
-    if let Some(plan) = r.plan.as_deref().filter(|p| !p.trim().is_empty()) {
-        let flat = clip(plan, PLAN_CHARS * 3)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        t += &format!("\nPlan: {}", clip(&flat, PLAN_CHARS));
-    }
-    if let Some(l) = link {
-        t += &format!("\n\nDetails: {l}");
-    }
-    if let Some(f) = foot {
-        t += &format!("\n\n{f}");
-    }
-    t
-}
-
 impl ChatBridge {
+    /// A plain message. Cost: one send.
     async fn say(&self, group: &str, text: &str, buttons: Option<Value>) -> bool {
-        let mut p = json!({"group": group, "text": text});
+        self.say_msg(group, &Msg::plain(text), buttons).await
+    }
+
+    /// A message with the text every channel can show and, when there is one, the same in Telegram's HTML (the
+    /// plug-in sends the HTML, and the text when Telegram will not parse it). Cost: one send.
+    async fn say_msg(&self, group: &str, msg: &Msg, buttons: Option<Value>) -> bool {
+        let mut p = json!({"group": group, "text": msg.text});
+        if let Some(h) = &msg.html {
+            p["html"] = json!(h);
+        }
         if let Some(b) = buttons {
             p["buttons"] = b;
         }
@@ -268,7 +247,8 @@ impl ChatBridge {
     /// What a request for approval says, for a ticket. Cost: one statement.
     async fn row_of(&self, id: i64) -> Option<Req> {
         sqlx::query(
-            "SELECT s.external_id, t.external_ref, t.title, t.level, t.level_reasons, t.plan_text, s.mode
+            "SELECT s.external_id, t.external_ref, t.title, t.level, t.level_reasons, t.plan_text, s.mode,
+                    t.reporter_ref, t.reporter_platform
              FROM tickets t JOIN services s ON s.id = t.service_id WHERE t.id = $1",
         )
         .bind(id)
@@ -279,28 +259,29 @@ impl ChatBridge {
         .map(|r| Req::of(&r))
     }
 
+    /// The message that asks for approval of a ticket. It is made once and sent to every destination, so a ticket
+    /// costs one reading of its plan however many chats it goes to. Cost: O(P), see `card::request`.
+    fn request_msg(&self, id: i64, r: &Req) -> Msg {
+        request(r, "🔔 Needs your approval", self.link(id).as_deref(), None)
+    }
+
     /// Send one approval request, with its buttons, to a chat. True when it was delivered. Cost: one send.
-    async fn send_request(&self, dest: &str, id: i64, hash: &str, r: &Req) -> bool {
+    async fn send_request(&self, dest: &str, id: i64, hash: &str, msg: &Msg) -> bool {
         let p16 = &hash[..16.min(hash.len())];
-        let buttons = json!([{"label": "Approve", "data": format!("a:{id}:{p16}")}, {"label": "Reject", "data": format!("r:{id}:{p16}")}]);
-        let text = request_text(r, "Needs your approval", self.link(id).as_deref(), None);
-        self.say(dest, &text, Some(buttons)).await
+        let buttons = json!([{"label": "✅ Approve", "data": format!("a:{id}:{p16}")}, {"label": "❌ Reject", "data": format!("r:{id}:{p16}")}]);
+        self.say_msg(dest, msg, Some(buttons)).await
     }
 
     /// Show an answer where the question was: edit the message the button was on, so that its buttons go away and
     /// nothing new buzzes the phone. When the press carried no message, or the message cannot be edited, `fallback`
     /// is sent as a new message instead. Cost: one call, and one more when it falls back.
-    async fn update(&self, group: &str, message_id: &str, edited: &str, fallback: &str) {
+    async fn update(&self, group: &str, message_id: &str, edited: &Msg, fallback: &str) {
         if !message_id.is_empty() {
-            match self
-                .chat
-                .call(
-                    "edit",
-                    json!({"group": group, "message_id": message_id, "text": edited}),
-                    SHORT,
-                )
-                .await
-            {
+            let mut p = json!({"group": group, "message_id": message_id, "text": edited.text});
+            if let Some(h) = &edited.html {
+                p["html"] = json!(h);
+            }
+            match self.chat.call("edit", p, SHORT).await {
                 Ok(_) => return,
                 Err(e) => eprintln!("chat: edit {group}/{message_id}: {e}"),
             }
@@ -350,6 +331,7 @@ impl ChatBridge {
         let pending = tasklane_orchestrator::steward::pending_sql();
         let rows = sqlx::query(&format!(
             "SELECT t.id, t.external_ref, t.title, t.level, t.level_reasons, t.plan_hash, t.plan_text, s.external_id, s.mode,
+                    t.reporter_ref, t.reporter_platform,
                     count(*) OVER () AS total
              FROM tickets t JOIN services s ON s.id = t.service_id
              WHERE t.state = 'awaiting_approval' AND t.plan_hash IS NOT NULL AND NOT ({pending})
@@ -380,7 +362,8 @@ impl ChatBridge {
         for r in rows.iter().rev() {
             // the newest last, so it is the one at the bottom of the chat
             let (id, hash): (i64, String) = (r.get("id"), r.get("plan_hash"));
-            self.send_request(user, id, &hash, &Req::of(r)).await;
+            let msg = self.request_msg(id, &Req::of(r));
+            self.send_request(user, id, &hash, &msg).await;
         }
     }
 
@@ -521,7 +504,7 @@ impl ChatBridge {
             self.update(
                 group,
                 message_id,
-                "This request is out of date. If the ticket still needs a person, a new request is sent.",
+                &Msg::plain("This request is out of date. If the ticket still needs a person, a new request is sent."),
                 "That button is out of date.",
             )
             .await;
@@ -551,8 +534,8 @@ impl ChatBridge {
             .unwrap_or_else(|| format!("Ticket {ticket_id}"));
         let show = |head: &str, foot: Option<&str>| {
             row.as_ref()
-                .map(|r| request_text(r, head, link.as_deref(), foot))
-                .unwrap_or_else(|| format!("{head}\n{label}"))
+                .map(|r| request(r, head, link.as_deref(), foot))
+                .unwrap_or_else(|| Msg::plain(format!("{head}\n{label}")))
         };
         let private = group == field(ev, "user");
         match decide(self.orch.pool(), ticket_id, &who, "chat", decision, &hash).await {
@@ -597,13 +580,15 @@ impl ChatBridge {
     /// (once per plan). An owner gets every request; a team approver those up to level 2, which is what they may
     /// approve. A request that reached nobody is tried again, but not more often than every five minutes: a person who
     /// never started the bot cannot be written to, and that must not be retried at every round of the loop.
-    /// Cost: one query for the approvers and one for the tickets (at most 20), then one send per ticket and
-    /// destination: O(T * (G + A)) for T tickets, G groups and A approvers, a handful of each.
+    /// Cost: one query for the approvers and one for the tickets (at most 20), then each ticket's message is made
+    /// once, O(P), and sent once per destination: O(T * (P + G + A)) for T tickets with plans of P characters (at most
+    /// 6000 are read), G groups and A approvers, a handful of each.
     pub async fn announce_approvals(&self) {
         // a cleanup plan the steward is still reading is announced after its comment is on the issue
         let pending = tasklane_orchestrator::steward::pending_sql();
         let rows = sqlx::query(&format!(
             "SELECT t.id, t.external_ref, t.title, t.level, t.level_reasons, t.plan_hash, t.plan_text, s.external_id, s.mode,
+                    t.reporter_ref, t.reporter_platform,
                     coalesce((SELECT array_agg(g.group_ref) FROM chat_groups g WHERE g.service_id = s.id AND g.channel = $1), '{{}}') AS groups
              FROM tickets t JOIN services s ON s.id = t.service_id
              WHERE t.state = 'awaiting_approval' AND t.plan_hash IS NOT NULL AND t.approval_notified_hash IS DISTINCT FROM t.plan_hash
@@ -643,8 +628,12 @@ impl ChatBridge {
                     .map(|(user, _)| user.clone()),
             );
             let mut reached = false;
-            for dest in &to {
-                reached |= self.send_request(dest, id, &hash, &row).await;
+            if !to.is_empty() {
+                // made once, however many chats it goes to, and not at all when it goes to none
+                let msg = self.request_msg(id, &row);
+                for dest in &to {
+                    reached |= self.send_request(dest, id, &hash, &msg).await;
+                }
             }
             if reached {
                 done.push((id, hash));

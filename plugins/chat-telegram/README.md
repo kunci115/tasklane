@@ -20,9 +20,9 @@ Chat channel plug-in for Telegram (role `chat_channel`). Python 3.10+, standard 
 
 - `describe` -> `{name: "telegram", role: "chat_channel", protocol_major: 1, version}`
 - `receive {timeout_secs}` -> `{events: [...]}`. Long poll (`getUpdates`, max 50 s). The offset is kept in memory and advanced when updates are returned, so an update is delivered once per process.
-- `send {group, text, buttons?: [{label, data}]}` -> `{message_id}` (first message). Plain text, no parse mode. Text over 4096 characters is split; buttons go on the last part. `data` over 64 bytes is a permanent error.
+- `send {group, text, html?, buttons?: [{label, data}]}` -> `{message_id}` (first message). Plain text, no parse mode, unless `html` is given: then the message is sent with parse mode HTML (bold, `<code>`, `<blockquote expandable>`, named links), and when Telegram answers "can't parse entities" the plain `text` is sent instead, so a message is not lost to its looks, and one line on stderr (the daemon's journal) says that it happened. A refusal for any other reason (the chat, the token) is not retried. `html` that is not a string, is empty or does not fit in 4096 characters is left out. Text over 4096 characters is split; buttons go on the last part. `data` over 64 bytes is a permanent error.
 - `send {recipient_ref, text, link?}` (notifier shape, numeric chat id) -> `{delivered: true}`.
-- `edit {group, message_id, text, buttons?}` -> `{}`. Changes the text of a message the bot sent and, unless `buttons` are given again, takes its buttons away. Text over 4096 characters is cut. Telegram's "message is not modified" is not an error.
+- `edit {group, message_id, text, html?, buttons?}` -> `{}`. Changes the text of a message the bot sent (with `html`, in the same way as `send`) and, unless `buttons` are given again, takes its buttons away. Text over 4096 characters is cut. Telegram's "message is not modified" is not an error.
 - `leave {group}` -> `{}`.
 
 `receive` runs on a thread of its own, in the order asked; every other op is served at once and answered by its `id`, so a reply to a button or to `/start` never waits for the end of a poll (it used to wait up to the poll timeout).
