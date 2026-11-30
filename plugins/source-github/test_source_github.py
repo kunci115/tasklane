@@ -318,6 +318,23 @@ class Reading(Base):
         self.assertEqual((r["head_sha"], r["state"]), ("abc", "pending"))
         self.assertEqual(r["checks"], [{"name": "ci", "state": "success"}, {"name": "lint", "state": "pending"}])
 
+    def no_checks_routes(self, workflows):
+        self.fake.routes[("GET", "/repos/acme/one/pulls/3")] = (200, {}, {"head": {"sha": "abc"}})
+        self.fake.routes[("GET", "/repos/acme/one/commits/abc/check-runs")] = (200, {}, {"check_runs": []})
+        self.fake.routes[("GET", "/repos/acme/one/commits/abc/status")] = (200, {}, {"statuses": []})
+        self.fake.routes[("GET", "/repos/acme/one/actions/workflows")] = workflows
+
+    def test_get_checks_says_so_when_the_repository_has_no_workflow_at_all(self):
+        self.no_checks_routes((200, {}, {"total_count": 0, "workflows": []}))
+        r = self.ok("get_checks", {"service": "acme/one", "pr": "3"})
+        self.assertTrue(r["no_ci"])
+
+    def test_get_checks_keeps_waiting_when_a_workflow_exists_or_the_question_fails(self):
+        self.no_checks_routes((200, {}, {"total_count": 2, "workflows": [{}]}))
+        self.assertNotIn("no_ci", self.ok("get_checks", {"service": "acme/one", "pr": "3"}))
+        self.no_checks_routes((403, {}, {"message": "Resource not accessible by integration"}))
+        self.assertNotIn("no_ci", self.ok("get_checks", {"service": "acme/one", "pr": "3"}))
+
     def test_get_checks_counts_only_the_newest_run_of_each_check(self):
         # the same commit was run three times: two failures, then a pass (workflow run again by a person)
         run = lambda i, when, conclusion, name="tests", app="github-actions": {

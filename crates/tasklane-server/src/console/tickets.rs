@@ -185,6 +185,12 @@ pub fn describe_event_full(
             "merge",
             String::new(),
         ),
+        "ticket.ci_green" if d.get("no_ci").and_then(Value::as_bool) == Some(true) => (
+            "No CI in this repository: nothing ran the tests".into(),
+            "warn",
+            "alert",
+            String::new(),
+        ),
         "ticket.ci_green" => ("CI passed".into(), "ok", "check", String::new()),
         "ticket.ci_red" => (
             format!(

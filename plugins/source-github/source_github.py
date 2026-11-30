@@ -1097,6 +1097,16 @@ def latest_runs(runs):
     return [newest[k] for k in order]
 
 
+def repo_has_no_workflows(svc):
+    """True only when GitHub says the repository has no Actions workflow at all. Any doubt (an error,
+    a missing permission) answers False, so a pull request that may still get checks keeps waiting."""
+    try:
+        d = app_api("GET", f"/repos/{svc}/actions/workflows?per_page=1").data or {}
+    except PluginError:
+        return False
+    return d.get("total_count") == 0
+
+
 def op_get_checks(params):
     svc, pr = p_service(params), p_num(params, "pr")
     sha = ((app_api("GET", f"/repos/{svc}/pulls/{pr}").data or {}).get("head") or {}).get("sha")
@@ -1134,6 +1144,8 @@ def op_get_checks(params):
     states = {c["state"] for c in checks}
     state = "failure" if "failure" in states else "pending" if "pending" in states else "success"
     out = {"head_sha": sha, "state": state, "checks": checks}
+    if not checks and repo_has_no_workflows(svc):
+        out["no_ci"] = True  # nothing will ever report on this pull request: waiting would only time out
     if logs_refused:
         out["logs_refused"] = True  # the App may not read job logs (needs the Actions: read permission)
     return out

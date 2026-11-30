@@ -47,7 +47,10 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         .get("checks")
         .and_then(Value::as_array)
         .is_none_or(|a| a.is_empty());
-    if state == "success" && no_checks && !o.cfg.allow_no_checks {
+    // The source says the repository has no CI at all: nothing will ever report, so waiting would only
+    // end in a timeout. Anything less certain (a workflow exists, the question failed) keeps waiting.
+    let no_ci = r.get("no_ci").and_then(Value::as_bool) == Some(true);
+    if state == "success" && no_checks && !o.cfg.allow_no_checks && !no_ci {
         state = "pending";
     }
     let head = r
@@ -105,7 +108,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
                 &mut tx,
                 t.id,
                 "ticket.ci_green",
-                json!({"head": head, "reviewed": to == State::MergeReady}),
+                json!({"head": head, "reviewed": to == State::MergeReady, "no_ci": no_ci && no_checks}),
             )
             .await?;
             o.enqueue(&mut tx, t.id, next, 0.0).await?;

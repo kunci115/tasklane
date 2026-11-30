@@ -270,6 +270,49 @@ async fn ci_that_keeps_failing_ends_with_a_person_not_an_endless_loop() {
 }
 
 #[tokio::test]
+async fn a_repository_with_no_ci_does_not_wait_and_the_ticket_says_so() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    w.set_flag("no_ci");
+    let t = ticket(&w, "T-plain").await;
+    let results = drive(&w).await;
+    assert!(!results.contains(&RunResult::Waiting), "{results:?}");
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let n = count(
+        &w.pool,
+        "SELECT count(*) FROM audit_events WHERE action = 'ticket.ci_green' AND detail->>'no_ci' = 'true'",
+    )
+    .await;
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn no_checks_yet_on_a_repository_that_may_have_ci_still_waits() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    w.set_flag("no_checks_yet");
+    let t = ticket(&w, "T-plain").await;
+    // drive until the ticket reaches CI, then it must be deferred, not green
+    let mut waiting = false;
+    for _ in 0..40 {
+        match w.orch.run_one().await.unwrap() {
+            RunResult::Waiting => {
+                waiting = true;
+                break;
+            }
+            RunResult::Idle => break,
+            _ => {}
+        }
+    }
+    assert!(waiting, "no checks and no proof of no CI must keep waiting");
+    assert_eq!(state(&w.pool, t).await, "ci_running");
+}
+
+#[tokio::test]
 async fn pending_ci_is_polled_without_using_up_attempts() {
     let Some(pool) = test_pool().await else {
         return;

@@ -421,6 +421,10 @@ def handle(op, params):
                     "checks": [{"name": "The branch name declares its base", "state": "failure"}]}
         if once("ci_red") or flag("ci_always_red"):
             return {"head_sha": head, "state": "failure", "checks": [{"name": "tests", "state": "failure", "output": "FAILED test_login: expected 200, got 500"}]}
+        if flag("no_ci"):
+            return {"head_sha": head, "state": "success", "checks": [], "no_ci": True}
+        if flag("no_checks_yet"):
+            return {"head_sha": head, "state": "success", "checks": []}
         return {"head_sha": head, "state": "success", "checks": [{"name": "tests", "state": "success"}]}
     if op == "merge_pr":
         if not os.path.exists(os.path.join(STATE, "pr_branch")):

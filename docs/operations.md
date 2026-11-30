@@ -238,7 +238,7 @@ The console covers everything a normal install needs. Environment variables are 
 | `TASKLANE_SYNC_SECS` | no | Polling interval for the sync backstop, default 60, minimum 5. |
 | `TASKLANE_SOURCE_NAME` | no | Registry name of the source, default `github`. |
 | `TASKLANE_RETENTION_DAYS` | no | Audit rows older than this are deleted (default 365, minimum 7). Finished jobs are deleted after 30 days. |
-| `TASKLANE_ALLOW_NO_CHECKS` | no | `1` treats a pull request with no CI checks as green. Default off. |
+| `TASKLANE_ALLOW_NO_CHECKS` | no | `1` treats a pull request with no CI checks as green, even in a repository that has workflows. Default off. A repository with no workflow at all needs no setting: see "A repository with no CI". |
 | `TASKLANE_ATTRIBUTION` | no | `off` stops naming who requested and approved a change (commit trailers, pull request line, credit). Default on. See "Who gets the credit". |
 | `TASKLANE_GC` | no | The disk cleaner: `off`, `dry` (default: plan and store the plan, delete nothing) or `on`. See "Disk space and the cleaner". |
 | `TASKLANE_GC_KEEP_TAGS`, `TASKLANE_GC_MIN_AGE_DAYS` | no | Newest tags kept per image repository (default 5) and the age under which an image is never deleted (default 7 days). |
@@ -455,3 +455,10 @@ Press **Plan it with the AI first** instead of creating straight away: the AI as
 **New project** in the console creates a repository, registers it in triage mode and opens a first ticket from your brief, so a project can start from an idea instead of an existing repository.
 
 GitHub only lets an App create repositories in an organization, and only with the **Administration** permission (write). tasklane does not ask for that when it creates the App, to keep the App's rights small. To use this page: open the App's settings on GitHub, under Permissions add Repository permissions, Administration, Read and write, and accept the change in the organization. Install the App with **All repositories** so the new repository is included by itself; with selected repositories the new one has to be added to the installation by hand. The seeded `.tasklane.yml` keeps `.github/` (workflows) behind a person, because the App cannot change workflow files anyway.
+
+## A repository with no CI
+
+If GitHub says a repository has no Actions workflow at all, and the pull request has no checks or statuses, nothing will ever report on it. The orchestrator does not wait for the hour of the CI timeout: it treats CI as passed, the ticket history says **No CI in this repository: nothing ran the tests**, and the ticket goes on to review and merge by the usual rules (level, approval of the exact diff, review). Nothing has run the tests, so for such a repository a person should run them, or a test command should be set under Repositories > Settings so the developer runs them in the sandbox.
+
+Anything less certain keeps waiting: a repository that has workflows but no check yet, or a question GitHub did not answer (for example the App lacks `Actions: read`). A pull request that adds the very first workflow is judged by the workflows on the default branch, so it may pass as "no CI" before its own workflow starts.
+
