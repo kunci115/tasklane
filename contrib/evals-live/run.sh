@@ -3,11 +3,12 @@
 # with the model credential the daemon uses. Start it yourself (`! contrib/evals-live/run.sh`): the credential
 # goes into the environment of this one run and is never printed or written anywhere.
 # usage: contrib/evals-live/run.sh [options of evals/run_evals.py]   (default: --repeat 3 --write-baseline)
-# Environment: TASKLANE_ENV_FILE (default ~/.tasklane-live/env) and TASKLANE_DATA_DIR (default ~/.tasklane-live/data).
+# Environment: TASKLANE_ENV_FILE (default ~/.config/tasklane/env) and TASKLANE_DATA_DIR (default ./data of this checkout):
+# set both to the ones the daemon uses.
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-ENVF="${TASKLANE_ENV_FILE:-$HOME/.tasklane-live/env}"
-KF="${TASKLANE_DATA_DIR:-$HOME/.tasklane-live/data}/secrets/anthropic_key"
+ENVF="${TASKLANE_ENV_FILE:-$HOME/.config/tasklane/env}"
+KF="${TASKLANE_DATA_DIR:-$ROOT/data}/secrets/anthropic_key"
 [ -r "$KF" ] || { echo "no readable key file at $KF" >&2; exit 1; }
 # the four sandbox settings of the daemon, and nothing else of its environment (it holds other secrets)
 for k in TASKLANE_SANDBOX TASKLANE_SANDBOX_IMAGE TASKLANE_SANDBOX_NETWORK TASKLANE_SANDBOX_PROXY; do
