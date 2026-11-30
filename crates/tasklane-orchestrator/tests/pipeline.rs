@@ -551,7 +551,7 @@ async fn the_person_who_approved_is_the_author_and_the_requester_is_a_co_author(
     };
     let w = world(pool, |_| {}).await;
     credit_person(&w.pool, "console", "boss", "rino", true).await;
-    credit_person(&w.pool, "github", "nabil", "", true).await;
+    credit_person(&w.pool, "github", "alice", "", true).await;
     let t = ticket(&w, "T-l3-credit").await;
     drive(&w).await;
     assert_eq!(state(&w.pool, t).await, "awaiting_approval");
@@ -575,9 +575,9 @@ async fn the_person_who_approved_is_the_author_and_the_requester_is_a_co_author(
     );
     assert_eq!(cn, "tasklane", "tasklane stays the committer");
     for line in [
-        "Requested-by: nabil",
+        "Requested-by: alice",
         "Approved-by: rino",
-        "Co-authored-by: nabil <4242+nabil@users.noreply.github.com>",
+        "Co-authored-by: alice <4242+alice@users.noreply.github.com>",
     ] {
         assert!(msg.contains(line), "{line} missing in {msg}");
     }
@@ -589,7 +589,7 @@ async fn the_person_who_approved_is_the_author_and_the_requester_is_a_co_author(
     assert_eq!(id, Some(777), "the id is looked up once and remembered");
     let body = w.read_state("pr_body");
     assert!(
-        body.contains("Requested by nabil. Approved by rino. Credited to rino"),
+        body.contains("Requested by alice. Approved by rino. Credited to rino"),
         "{body}"
     );
 }
@@ -600,13 +600,13 @@ async fn nobody_is_credited_as_an_author_unless_they_turned_it_on() {
         return;
     };
     let w = world(pool, |_| {}).await;
-    credit_person(&w.pool, "github", "nabil", "", false).await;
+    credit_person(&w.pool, "github", "alice", "", false).await;
     let t = ticket(&w, "T-credit").await;
     drive(&w).await;
     assert_eq!(state(&w.pool, t).await, "merged");
     let (an, _, _, msg) = pushed_commit(&w, t);
     assert_eq!(an, "tasklane");
-    assert!(msg.contains("Requested-by: nabil"), "{msg}");
+    assert!(msg.contains("Requested-by: alice"), "{msg}");
     assert!(!msg.contains("Co-authored-by"), "{msg}");
     assert!(!w.read_state("pr_body").contains("Credited to"));
 }
@@ -617,13 +617,13 @@ async fn a_requester_who_opted_in_is_the_author_when_nobody_had_to_approve() {
         return;
     };
     let w = world(pool, |_| {}).await;
-    credit_person(&w.pool, "github", "nabil", "", true).await;
+    credit_person(&w.pool, "github", "alice", "", true).await;
     let t = ticket(&w, "T-credit").await;
     drive(&w).await;
     let (an, ae, cn, msg) = pushed_commit(&w, t);
     assert_eq!(
         (an.as_str(), ae.as_str(), cn.as_str()),
-        ("nabil", "4242+nabil@users.noreply.github.com", "tasklane")
+        ("alice", "4242+alice@users.noreply.github.com", "tasklane")
     );
     assert!(
         !msg.contains("Co-authored-by"),
@@ -637,7 +637,7 @@ async fn attribution_can_be_switched_off_and_a_missing_id_only_costs_the_credit(
         return;
     };
     let w = world(pool, |c| c.attribution = false).await;
-    credit_person(&w.pool, "github", "nabil", "", true).await;
+    credit_person(&w.pool, "github", "alice", "", true).await;
     let t = ticket(&w, "T-credit").await;
     drive(&w).await;
     let (an, _, _, msg) = pushed_commit(&w, t);
@@ -647,13 +647,13 @@ async fn attribution_can_be_switched_off_and_a_missing_id_only_costs_the_credit(
     // the source cannot look the person up: the ticket still goes through, without credit
     let w = world(test_pool().await.unwrap(), |_| {}).await;
     w.set_flag("no_user_lookup");
-    credit_person(&w.pool, "github", "nabil", "", true).await;
+    credit_person(&w.pool, "github", "alice", "", true).await;
     let t = ticket(&w, "T-credit").await;
     drive(&w).await;
     assert_eq!(state(&w.pool, t).await, "merged");
     let (an, _, _, msg) = pushed_commit(&w, t);
     assert_eq!(an, "tasklane");
-    assert!(msg.contains("Requested-by: nabil"), "{msg}");
+    assert!(msg.contains("Requested-by: alice"), "{msg}");
 }
 
 #[tokio::test]
@@ -1007,8 +1007,8 @@ async fn before_anyone_approves_the_work_of_a_known_issue_author_uses_their_acco
         return;
     };
     let w = world(pool, |_| {}).await;
-    // the fake source says "nabil" opened any issue whose ref contains "credit"
-    sqlx::query("INSERT INTO principals (channel, ref, role) VALUES ('github', 'nabil', 'member')")
+    // the fake source says "alice" opened any issue whose ref contains "credit"
+    sqlx::query("INSERT INTO principals (channel, ref, role) VALUES ('github', 'alice', 'member')")
         .execute(&w.pool)
         .await
         .unwrap();
@@ -1021,7 +1021,7 @@ async fn before_anyone_approves_the_work_of_a_known_issue_author_uses_their_acco
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .find(|o| o["role"] == "triage")
         .unwrap();
-    assert_eq!(first_triage["owner"], "github:nabil");
+    assert_eq!(first_triage["owner"], "github:alice");
 }
 
 #[tokio::test]

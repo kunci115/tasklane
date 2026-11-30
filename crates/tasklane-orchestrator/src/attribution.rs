@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn logins_follow_githubs_rules_and_nothing_else_gets_through() {
-        for ok in ["rino", "Nabil-1", "a", "a1-b2"] {
+        for ok in ["rino", "Alice-1", "a", "a1-b2"] {
             assert!(valid_login(ok), "{ok}");
         }
         for bad in [
@@ -293,14 +293,14 @@ mod tests {
     #[test]
     fn trailers_and_the_pull_request_line() {
         let c = Credit {
-            requested_by: Some("nabil".into()),
+            requested_by: Some("alice".into()),
             approved_by: vec!["rino".into()],
             author: Some(("rino".into(), 7)),
-            coauthors: vec![("nabil".into(), 42)],
+            coauthors: vec![("alice".into(), 42)],
         };
         assert_eq!(
             c.trailers(),
-            "Requested-by: nabil\nApproved-by: rino\nCo-authored-by: nabil <42+nabil@users.noreply.github.com>"
+            "Requested-by: alice\nApproved-by: rino\nCo-authored-by: alice <42+alice@users.noreply.github.com>"
         );
         assert_eq!(
             c.author_arg().as_deref(),
@@ -308,7 +308,7 @@ mod tests {
         );
         assert_eq!(
             c.pr_line(),
-            "Requested by nabil. Approved by rino. Credited to rino, who this change was made for."
+            "Requested by alice. Approved by rino. Credited to rino, who this change was made for."
         );
         assert_eq!(Credit::default().trailers(), "");
         assert_eq!(Credit::default().pr_line(), "");
@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn a_title_cannot_add_trailers_or_lines() {
         let c = Credit {
-            requested_by: Some("nabil".into()),
+            requested_by: Some("alice".into()),
             ..Default::default()
         };
         let m = commit_message(
@@ -328,7 +328,7 @@ mod tests {
         );
         let (head, trailers) = m.split_once("\n\n").unwrap();
         assert!(!head.contains('\n'), "{head:?}");
-        assert_eq!(trailers, "Requested-by: nabil");
+        assert_eq!(trailers, "Requested-by: alice");
         assert_eq!(
             commit_message("plain", "7", &Credit::default()),
             "tasklane: plain (7)"
