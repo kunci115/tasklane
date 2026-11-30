@@ -452,6 +452,22 @@ class Reading(Base):
         R[("GET", "/repos/acme/one/branches/gone")] = (404, {}, {"message": "Branch not found"})
         self.assertFalse(self.ok("branch_exists", {"service": "acme/one", "branch": "gone"})["exists"])
 
+    def test_dispatch_workflow_starts_a_workflow_and_explains_the_refusals(self):
+        R = self.fake.routes
+        key = ("POST", "/repos/acme/one/actions/workflows/promote-to-production.yml/dispatches")
+        R[key] = (204, {}, None)
+        params = {"service": "acme/one", "workflow": "promote-to-production.yml", "ref": "main", "inputs": {"bump": "minor"}, "token": "tok-x"}
+        self.assertEqual(self.ok("dispatch_workflow", params), {"dispatched": True})
+        sent = self.fake.seen("POST", key[1])[-1]
+        self.assertEqual(sent["body"], {"ref": "main", "inputs": {"bump": "minor"}})
+        self.assertEqual(sent["headers"]["authorization"], "Bearer tok-x")
+        R[key] = (403, {}, {"message": "Resource not accessible by integration"})
+        self.assertIn("Actions permission", self.err("dispatch_workflow", params)["message"])
+        R[key] = (404, {}, {"message": "Not Found"})
+        self.assertIn("workflow_dispatch", self.err("dispatch_workflow", params)["message"])
+        for bad in ({"workflow": "../x.yml"}, {"ref": "a b"}, {"inputs": {"bump": 1}}):
+            self.assertEqual(self.err("dispatch_workflow", {**params, **bad})["kind"], "permanent")
+
     def test_close_item_closes_the_issue_as_completed(self):
         self.fake.routes[("PATCH", "/repos/acme/one/issues/4")] = (200, {}, {"state": "closed"})
         self.assertTrue(self.ok("close_item", {"service": "acme/one", "ref": "4"})["closed"])

@@ -1335,6 +1335,34 @@ def op_release_of(params):
     return {"tag": tags[lo]}
 
 
+WORKFLOW_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+
+
+def op_dispatch_workflow(params):
+    """Start a repository workflow by hand (the same as "Run workflow" on the source), on one branch, with
+    text inputs. Needs a token with actions:write. A repository's own promote workflow is what this is for."""
+    svc, tok = p_service(params), need_token(params)
+    wf, ref = p_str(params, "workflow"), p_str(params, "ref")
+    if not WORKFLOW_RE.fullmatch(wf):
+        raise permanent("invalid workflow file name")
+    if not BRANCH_RE.fullmatch(ref):
+        raise permanent("invalid ref")
+    inputs = params.get("inputs") or {}
+    if not isinstance(inputs, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in inputs.items()):
+        raise permanent("inputs must be text values")
+    try:
+        api("POST", f"/repos/{svc}/actions/workflows/{q(wf)}/dispatches", auth=tok, body={"ref": ref, "inputs": inputs})
+    except PluginError as e:
+        if e.status == 403:
+            raise permanent("the GitHub App may not run workflows: give it the Actions permission 'Read and write' and accept it on the installation")
+        if e.status == 404:
+            raise permanent(f"{wf} was not found on {ref}, or it has no workflow_dispatch trigger")
+        if e.status == 422:
+            raise permanent(f"GitHub refused to start {wf}: {e.message}")
+        raise
+    return {"dispatched": True}
+
+
 def op_branch_exists(params):
     svc, branch = p_service(params), p_str(params, "branch")
     if not BRANCH_RE.fullmatch(branch):
@@ -1408,7 +1436,7 @@ def op_verify_webhook(params):
 
 OPS = {
     "describe": op_describe, "list_services": op_list_services,
-    "list_changes": op_list_changes, "list_open_issues": op_list_open_issues, "in_branch": op_in_branch, "release_of": op_release_of, "branch_exists": op_branch_exists, "close_item": op_close_item, "get_item": op_get_item, "fetch_attachments": op_fetch_attachments,
+    "list_changes": op_list_changes, "list_open_issues": op_list_open_issues, "in_branch": op_in_branch, "release_of": op_release_of, "branch_exists": op_branch_exists, "dispatch_workflow": op_dispatch_workflow, "close_item": op_close_item, "get_item": op_get_item, "fetch_attachments": op_fetch_attachments,
     "create_item": op_create_item, "comment": op_comment,
     "set_labels": op_set_labels, "detect_facts": op_detect_facts, "read_overrides": op_read_overrides,
     "repo_url": op_repo_url, "mint_run_token": op_mint_run_token,

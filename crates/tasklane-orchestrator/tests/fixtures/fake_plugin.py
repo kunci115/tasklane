@@ -324,6 +324,12 @@ def handle(op, params):
     if op == "in_branch":
         listed = read_json("in_main.json", None)
         return {"in_branch": flag("in_branch") if listed is None else params["sha"] in listed}
+    if op == "dispatch_workflow":
+        if flag("dispatch_fail"):
+            raise ValueError("the GitHub App may not run workflows")
+        with open(os.path.join(STATE, "dispatch.log"), "a") as f:
+            f.write(json.dumps({"workflow": params["workflow"], "ref": params["ref"], "inputs": params["inputs"], "token": params["token"]}) + "\n")
+        return {"dispatched": True}
     if op == "release_of":
         with open(os.path.join(STATE, "release_calls.log"), "a") as f:
             f.write(params["sha"] + "\n")

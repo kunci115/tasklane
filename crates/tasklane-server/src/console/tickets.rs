@@ -724,7 +724,7 @@ pub async fn detail(
         b.push_str(&order_card(&st, id, &sess.csrf, &sess.role).await);
         b.push_str(&message_card(&st, id, &d.state, &sess.csrf).await);
     }
-    b.push_str(&delivery_card(&st, id, &d.state, &d.service, &source).await);
+    b.push_str(&delivery_card(&st, id, &d.state, &d.service, &source, &sess.csrf).await);
     // layout
     b.push_str("<div class=\"grid\" style=\"grid-template-columns:minmax(0,2fr) minmax(0,1fr);align-items:start\"><div>");
     if let Some(plan) = &d.plan {
@@ -975,6 +975,80 @@ pub struct RetryIn {
     action: String,
 }
 
+#[derive(Deserialize)]
+pub struct PromoteIn {
+    csrf: String,
+    bump: String,
+}
+
+/// Start the repository's promote workflow for a merged ticket: the same press as "Run workflow" on
+/// the source. Only an owner or an approver may do it, because it ends in a production release.
+pub async fn promote_form(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<PromoteIn>,
+) -> Response {
+    if !csrf_ok(&st, &headers, &f.csrf).await {
+        return forbidden();
+    }
+    let sess = match guard(&st, &headers).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let back = format!("/tickets/{id}");
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT s.external_id, t.state FROM tickets t JOIN services s ON s.id = t.service_id WHERE t.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(st.orch.pool())
+    .await
+    .ok()
+    .flatten();
+    let outcome = match row {
+        _ if !matches!(sess.role.as_str(), "owner" | "team_approver") => {
+            Err("you are not registered as an approver".to_string())
+        }
+        None => Err("this ticket was not found".to_string()),
+        Some((_, state)) if state != "merged" => {
+            Err("only a merged change can be released from here".to_string())
+        }
+        Some((service, _)) => st
+            .orch
+            .promote_release(
+                &service,
+                &f.bump,
+                &format!("{}:{}", sess.channel, sess.reference),
+            )
+            .await
+            .map_err(|e| e.to_string()),
+    };
+    match outcome {
+        Ok(()) => {
+            message(
+                &st,
+                &f.csrf,
+                StatusCode::OK,
+                "The release has started",
+                "The promote workflow is running on GitHub. It checks the branch, makes the version tag and starts the production deploy. Watch it under Actions on the repository.",
+                &back,
+            )
+            .await
+        }
+        Err(e) => {
+            message(
+                &st,
+                &f.csrf,
+                StatusCode::CONFLICT,
+                "The release did not start",
+                &e,
+                &back,
+            )
+            .await
+        }
+    }
+}
+
 pub async fn duplicate_form(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1067,6 +1141,31 @@ mod tests {
     use super::*;
 
     const DIFF: &str = "diff --git a/src/a.py b/src/a.py\nindex 1..2 100644\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1,3 +1,4 @@\n keep\n-old <b>\n+new <b>\n+added\n keep2\ndiff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+hello\n";
+
+    #[test]
+    fn the_release_button_is_offered_only_when_a_promote_workflow_is_set() {
+        let with = deploy_steps(
+            "o/r",
+            "dev",
+            "main",
+            Some("promote.yml"),
+            false,
+            (7, "tok<1>"),
+        );
+        assert!(with.contains("action=\"/tickets/7/promote\""), "{with}");
+        assert!(
+            with.contains("Release to production") && with.contains("value=\"minor\" selected")
+        );
+        assert!(
+            with.contains("value=\"tok&lt;1&gt;\""),
+            "the token is escaped"
+        );
+        let without = deploy_steps("o/r", "dev", "main", None, false, (7, "tok"));
+        assert!(!without.contains("/promote\""), "{without}");
+        // a name that is not a file name is no workflow, so no button either
+        let odd = deploy_steps("o/r", "dev", "main", Some("../x"), false, (7, "tok"));
+        assert!(!odd.contains("/promote\""), "{odd}");
+    }
 
     #[test]
     fn a_diff_becomes_collapsible_files_with_counts_and_escaped_text() {
@@ -1181,7 +1280,14 @@ type DeliveryRow = (
 
 /// Where the change goes and how far it has come: the branch it merges into, whether it reached
 /// the default branch (the repository's release line), and the release tag that holds it.
-async fn delivery_card(st: &AppState, id: i64, state: &str, repo: &str, source: &str) -> String {
+async fn delivery_card(
+    st: &AppState,
+    id: i64,
+    state: &str,
+    repo: &str,
+    source: &str,
+    csrf: &str,
+) -> String {
     let row: Option<DeliveryRow> =
         sqlx::query_as(
             "SELECT t.base_branch, t.released_in, s.agent_profile->>'target_branch', s.facts->>'default_branch', s.agent_profile->>'promote_workflow'
@@ -1273,6 +1379,7 @@ async fn delivery_card(st: &AppState, id: i64, state: &str, repo: &str, source: 
             &default,
             promote.as_deref(),
             released.is_some(),
+            (id, csrf),
         ));
     }
     h.push_str("</div>");
@@ -1288,6 +1395,7 @@ fn deploy_steps(
     default: &str,
     workflow: Option<&str>,
     tagged: bool,
+    (id, csrf): (i64, &str),
 ) -> String {
     let repo = esc(repo);
     let link = |path: &str, text: &str| {
@@ -1295,7 +1403,7 @@ fn deploy_steps(
     };
     let (base, default) = (esc(base), esc(default));
     let mut h = String::from(
-        "<h3 style=\"margin:.8rem 0 .3rem\">To put it live</h3><p class=\"small muted\">Tasklane stops at the merge. These steps are yours.</p><ol style=\"margin:.3rem 0;padding-left:1.3rem\">"
+        "<h3 style=\"margin:.8rem 0 .3rem\">To put it live</h3><p class=\"small muted\">Tasklane stops at the merge. Putting it live is your decision.</p>"
     );
     let wf = workflow
         .filter(|w| {
@@ -1304,6 +1412,13 @@ fn deploy_steps(
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         })
         .map(|w| format!("actions/workflows/{}", esc(w)));
+    if wf.is_some() {
+        h.push_str(&format!(
+            "<form method=\"post\" action=\"/tickets/{id}/promote\" class=\"row tight\" style=\"align-items:center;gap:.6rem;margin:.4rem 0\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label for=\"bump{id}\">Version bump</label><select id=\"bump{id}\" name=\"bump\"><option value=\"minor\" selected>minor (a feature)</option><option value=\"patch\">patch (a fix)</option><option value=\"major\">major</option></select><button class=\"btn primary\" data-confirm=\"Start the production release? The workflow refuses by itself if the branch is not green or staging is not current.\">Release to production</button></form><p class=\"small muted\">This presses <em>Run workflow</em> for you. It needs the GitHub App to have the Actions permission <em>Read and write</em>; if it is refused, do the same by hand:</p>",
+            esc(csrf)
+        ));
+    }
+    h.push_str("<ol style=\"margin:.3rem 0;padding-left:1.3rem\">");
     match wf {
         Some(path) => {
             h.push_str(&format!(

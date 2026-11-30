@@ -53,6 +53,7 @@ pub fn routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/tickets/{id}/message", post(tickets::send_message))
         .route("/tickets/{id}/priority", post(tickets::set_priority))
         .route("/tickets/{id}/retry", post(tickets::retry_form))
+        .route("/tickets/{id}/promote", post(tickets::promote_form))
         .route("/tickets/{id}/duplicate", post(tickets::duplicate_form))
         .route("/services", get(repos::page))
         .route("/services/{id}/mode", post(repos::set_mode))

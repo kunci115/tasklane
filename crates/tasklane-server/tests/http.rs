@@ -2737,6 +2737,77 @@ async fn the_promote_workflow_is_saved_checked_and_kept_on_the_card() {
 }
 
 #[tokio::test]
+async fn a_merged_change_can_be_released_from_its_ticket_page() {
+    let Some(e) = env().await else { return };
+    sqlx::query("UPDATE services SET facts = facts || '{\"default_branch\":\"main\"}'::jsonb WHERE external_id = 'org/repo'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (t,): (i64,) = sqlx::query_as("INSERT INTO tickets (service_id, external_ref, state, base_branch) SELECT id, '41', 'merged', 'dev' FROM services WHERE external_id = 'org/repo' RETURNING id")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let url = format!("/tickets/{t}/promote");
+    let log = e.dir.path().join("state/dispatch.log");
+    let press = |bump: &str| {
+        form(
+            &url,
+            format!("csrf={}&bump={bump}", e.csrf),
+            Some(e.cookie.clone()),
+        )
+    };
+    // no promote workflow on the card yet: nothing is started and the page says why
+    let (st, _, msg) = send(&e.app, press("minor")).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(msg.contains("no promote workflow"), "{msg}");
+    assert!(!log.exists());
+    sqlx::query("UPDATE services SET agent_profile = agent_profile || '{\"promote_workflow\":\"promote-to-production.yml\"}'::jsonb WHERE external_id = 'org/repo'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    // a bump that is not one of the three is refused
+    let (st, _, _) = send(&e.app, press("huge")).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    // without the form's token nothing happens
+    let (st, _, _) = send(
+        &e.app,
+        form(&url, "csrf=nope&bump=minor".into(), Some(e.cookie.clone())),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(!log.exists());
+    // the real press starts the workflow on the default branch with the bump, using a token that may run workflows
+    let (st, _, msg) = send(&e.app, press("minor")).await;
+    assert_eq!(st, StatusCode::OK, "{msg}");
+    assert!(msg.contains("release has started"), "{msg}");
+    let sent = std::fs::read_to_string(&log).unwrap();
+    let sent: serde_json::Value = serde_json::from_str(sent.lines().next().unwrap()).unwrap();
+    assert_eq!(sent["workflow"], "promote-to-production.yml");
+    assert_eq!(sent["ref"], "main");
+    assert_eq!(sent["inputs"]["bump"], "minor");
+    assert_eq!(sent["token"], "tok-actions:write");
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'release.promote_started' AND detail->>'bump' = 'minor'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    // a second press right away is held back so the same tag is not made twice
+    let (st, _, msg) = send(&e.app, press("minor")).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(msg.contains("a moment ago"), "{msg}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    // a ticket that is not merged yet cannot be released from here
+    sqlx::query("UPDATE tickets SET state = 'in_review' WHERE id = $1")
+        .bind(t)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (st, _, msg) = send(&e.app, press("patch")).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(msg.contains("only a merged change"), "{msg}");
+}
+
+#[tokio::test]
 async fn a_ticket_that_stopped_with_nothing_to_change_can_be_closed_as_done() {
     let Some(e) = env().await else { return };
     let (t,): (i64,) = sqlx::query_as("INSERT INTO tickets (service_id, external_ref, state, last_error) SELECT id, '31', 'failed', 'Nothing to change: the development agent made no edit. The agent said: it exists' FROM services WHERE external_id = 'org/repo' RETURNING id")

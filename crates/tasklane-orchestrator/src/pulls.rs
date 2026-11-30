@@ -311,4 +311,79 @@ impl Orchestrator {
             )))
         }
     }
+
+    /// Start the repository's own promote workflow (the one set on its card) from the console: it
+    /// moves the release branch forward, makes the version tag and starts the release. Tasklane
+    /// only presses the button the owner would press on the source; the workflow keeps its own checks.
+    pub async fn promote_release(&self, service: &str, bump: &str, by: &str) -> Result<(), Error> {
+        if !matches!(bump, "patch" | "minor" | "major") {
+            return Err(Error::Fatal("the bump is patch, minor or major".into()));
+        }
+        let row: Option<(Value, Value, i64)> = sqlx::query_as(
+            "SELECT facts, agent_profile, id FROM services WHERE source = $1 AND external_id = $2 AND NOT archived",
+        )
+        .bind(&self.cfg.source_name)
+        .bind(service)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((facts, profile, service_id)) = row else {
+            return Err(Error::Fatal(format!("unknown repository {service}")));
+        };
+        let workflow = profile
+            .get("promote_workflow")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if workflow.is_empty() {
+            return Err(Error::Fatal(
+                "no promote workflow is set for this repository (set it on the Repositories page)"
+                    .into(),
+            ));
+        }
+        self.own_or_refuse(service_id, service).await?;
+        let default = facts
+            .get("default_branch")
+            .and_then(Value::as_str)
+            .unwrap_or("main");
+        // One press per minute and repository: a second press while the first run is still
+        // starting would try to make the same tag twice.
+        let recent: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM audit_events WHERE action = 'release.promote_started' AND detail->>'service' = $1 AND at > now() - interval '1 minute' LIMIT 1",
+        )
+        .bind(service)
+        .fetch_optional(&self.pool)
+        .await?;
+        if recent.is_some() {
+            return Err(Error::Fatal(
+                "the promote workflow was started a moment ago: open its runs on the source and wait for it".into(),
+            ));
+        }
+        let call = self.cfg.call_timeout;
+        let token = self
+            .source
+            .call(
+                "mint_run_token",
+                json!({"service": service, "permissions": ["actions:write"], "ttl_secs": self.cfg.token_ttl_secs}),
+                call,
+            )
+            .await?;
+        let token = token
+            .get("token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::BadOutput("mint_run_token without token".into()))?
+            .to_string();
+        self.source
+            .call(
+                "dispatch_workflow",
+                json!({"service": service, "workflow": workflow, "ref": default, "inputs": {"bump": bump}, "token": token}),
+                call,
+            )
+            .await?;
+        sqlx::query("INSERT INTO audit_events (actor, action, detail) VALUES ($1, $2, $3)")
+            .bind(by)
+            .bind("release.promote_started")
+            .bind(json!({"service": service, "workflow": workflow, "ref": default, "bump": bump}))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
