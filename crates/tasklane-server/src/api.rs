@@ -170,6 +170,9 @@ async fn outcome_metrics(pool: &sqlx::PgPool) -> String {
 }
 
 async fn ready(State(st): State<Arc<AppState>>) -> Response {
+    if st.orch.is_draining() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "draining").into_response();
+    }
     match sqlx::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(st.orch.pool())
         .await

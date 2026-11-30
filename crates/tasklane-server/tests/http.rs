@@ -194,6 +194,18 @@ async fn health_and_readiness() {
 }
 
 #[tokio::test]
+async fn readiness_says_draining_while_the_daemon_shuts_down_and_health_stays_up() {
+    let Some(e) = env().await else { return };
+    e.orch.begin_drain();
+    let (st, _, body) = send(&e.app, get("/readyz", None)).await;
+    assert_eq!(
+        (st, body.as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, "draining")
+    );
+    assert_eq!(send(&e.app, get("/healthz", None)).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn a_signed_report_creates_one_ticket_and_a_triage_job() {
     let Some(e) = env().await else { return };
     let (st, _, body) = send(&e.app, report(&good("u1", "org/repo"), "Printing fails")).await;

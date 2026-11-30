@@ -70,4 +70,8 @@ pub enum Error {
     /// A step reached a dead end that retrying will not fix; the ticket goes to `failed`.
     #[error("{0}")]
     Fatal(String),
+    /// The daemon is shutting down and its drain time ran out while this step was running.
+    /// The job goes back to the queue without using an attempt.
+    #[error("interrupted: the daemon is shutting down")]
+    Interrupted,
 }

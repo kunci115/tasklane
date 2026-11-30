@@ -20,6 +20,9 @@ services:
   tasklane:
     build: .
     restart: unless-stopped
+    # On stop the daemon waits up to TASKLANE_DRAIN_SECS (default 120) for running jobs, hands the rest back
+    # to the queue, then closes the console. Keep this above TASKLANE_DRAIN_SECS, or Docker kills it mid-drain.
+    stop_grace_period: 200s
     depends_on:
       db:
         condition: service_healthy

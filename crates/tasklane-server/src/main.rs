@@ -40,6 +40,13 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    // Bind first: a second daemon on the same address stops here, before it has claimed a job, and the
+    // address is held from now on so a request that arrives while the rest starts waits instead of failing.
+    let listener = if cmd == "migrate" {
+        None
+    } else {
+        Some(tokio::net::TcpListener::bind(&s.bind).await?)
+    };
     std::fs::create_dir_all(&s.data_dir)?;
     let secrets = Secrets::new(&s.data_dir)?;
     let (admin_token, fresh) = connections::admin_token(s.admin_token.clone(), &secrets)?;
@@ -58,10 +65,7 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let queue = Queue::new(pool.clone(), 3);
-    let mut cfg = Config::new(
-        format!("tasklane-{}", std::process::id()),
-        s.data_dir.clone(),
-    );
+    let mut cfg = Config::new(runtime::instance_id(), s.data_dir.clone());
     cfg.source_name = s.source_name.clone();
     cfg.max_dev_parallel = s.max_dev_parallel;
     cfg.min_free_mem_mb = s.min_free_mem_mb;
@@ -121,28 +125,38 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     let app = api::routes()
         .merge(console::routes(state.clone()))
         .with_state(state);
-    let listener = tokio::net::TcpListener::bind(&s.bind).await?;
+    let listener = listener.expect("bound above");
     eprintln!(
         "tasklane listening on {} with {} workers",
         s.bind, s.workers
     );
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    // SIGTERM or Ctrl-C: drain the workers first, close HTTP last (the console keeps answering
+    // meanwhile, and /readyz says "draining").
+    let (http_stop_tx, http_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let grace = std::time::Duration::from_secs(s.drain_secs);
+    let drainer = tokio::spawn(async move {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("SIGTERM handler");
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {}
         }
-        eprintln!("shutting down");
-        let _ = stop_tx.send(true);
+        eprintln!(
+            "shutting down: no new jobs; waiting up to {}s for running ones",
+            grace.as_secs()
+        );
+        let report = runtime::drain(&orch, &stop_tx, tasks, grace).await;
+        eprintln!("shutdown: {report:?}; closing the console");
+        let _ = http_stop_tx.send(());
+    });
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = http_stop_rx.await;
     })
     .await?;
-    for t in tasks {
-        let _ = t.await;
-    }
+    let _ = drainer.await;
     Ok(())
 }

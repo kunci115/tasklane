@@ -39,6 +39,8 @@ pub struct Settings {
     pub cleanup_ended: bool,
     pub watch_failed: bool,
     pub retention_days: i64,
+    /// How long a shutdown waits for running jobs before it hands them back to the queue.
+    pub drain_secs: u64,
     pub public_url: Option<String>,
 }
 
@@ -209,6 +211,7 @@ impl Settings {
             cleanup_ended: get(vars, "TASKLANE_CLEANUP").as_deref() != Some("off"),
             watch_failed: get(vars, "TASKLANE_AUTO_RESUME").as_deref() != Some("off"),
             retention_days: num(vars, "TASKLANE_RETENTION_DAYS", 365i64)?.max(7),
+            drain_secs: num(vars, "TASKLANE_DRAIN_SECS", 120u64)?.clamp(5, 3600),
             public_url: get(vars, "TASKLANE_PUBLIC_URL")
                 .map(|u| u.trim_end_matches('/').to_string()),
         })
@@ -320,6 +323,18 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("not a valid number"));
+    }
+
+    #[test]
+    fn the_drain_time_has_a_default_and_is_kept_in_range() {
+        let mut v = base();
+        assert_eq!(Settings::from_map(&v).unwrap().drain_secs, 120);
+        v.insert("TASKLANE_DRAIN_SECS".into(), "1".into());
+        assert_eq!(Settings::from_map(&v).unwrap().drain_secs, 5);
+        v.insert("TASKLANE_DRAIN_SECS".into(), "999999".into());
+        assert_eq!(Settings::from_map(&v).unwrap().drain_secs, 3600);
+        v.insert("TASKLANE_DRAIN_SECS".into(), "300".into());
+        assert_eq!(Settings::from_map(&v).unwrap().drain_secs, 300);
     }
 
     #[test]

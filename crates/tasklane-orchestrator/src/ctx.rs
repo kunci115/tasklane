@@ -166,6 +166,15 @@ pub struct Orchestrator {
     pub(crate) cfg: Config,
     pub(crate) ws: Workspaces,
     pub(crate) instance: tokio::sync::OnceCell<crate::ownership::Instance>,
+    /// Shutdown state of this process only (not the owner's `paused` switch, which is in the database).
+    drain: Drain,
+}
+
+/// What this process is doing about a shutdown: `draining` stops it from claiming jobs and makes
+/// `/readyz` answer 503; `interrupt` makes a job still running cancel itself and go back to the queue.
+struct Drain {
+    draining: std::sync::atomic::AtomicBool,
+    interrupt: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -275,7 +284,30 @@ impl Orchestrator {
             cfg,
             ws,
             instance: tokio::sync::OnceCell::new(),
+            drain: Drain {
+                draining: std::sync::atomic::AtomicBool::new(false),
+                interrupt: tokio::sync::watch::channel(false).0,
+            },
         }
+    }
+
+    /// Stop claiming new jobs. Jobs already running go on. `/readyz` reports "draining".
+    pub fn begin_drain(&self) {
+        self.drain
+            .draining
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.drain
+            .draining
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Cancel every job still running in this process: each is handed back to the queue with
+    /// `defer` (the claim is not counted as an attempt) and its engine run is stopped.
+    pub fn interrupt_running(&self) {
+        self.drain.interrupt.send_replace(true);
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -349,7 +381,7 @@ impl Orchestrator {
 
     /// Claim and run at most one job.
     pub async fn run_one(&self) -> Result<RunResult, Error> {
-        if self.is_paused().await? {
+        if self.is_draining() || self.is_paused().await? {
             return Ok(RunResult::Idle);
         }
         let Some(job) = self
@@ -415,6 +447,22 @@ impl Orchestrator {
                     Err(e) => Err(e.into()),
                 }
             }
+            // The drain time ran out: stop the engine run and give the job back. The fence and the
+            // owner are checked by `defer`, so a job whose lease was lost meanwhile is left alone.
+            Err(Error::Interrupted) => {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(10), self.stop_running(job.ticket_id))
+                        .await;
+                eprintln!(
+                    "job {} ({}): given back to the queue, the daemon is shutting down",
+                    job.id, job.kind
+                );
+                match self.queue.defer(&job, 0.0).await {
+                    Ok(()) => Ok(RunResult::Waiting),
+                    Err(tasklane_queue::Error::LeaseLost) => Ok(RunResult::LeaseLost),
+                    Err(e) => Err(e.into()),
+                }
+            }
             // A person stopped the run to start it again with a message: back to the queue at once,
             // and the attempt does not count.
             Err(Error::Plugin(crate::host::CallError::Plugin(e)))
@@ -448,10 +496,12 @@ impl Orchestrator {
         let mut tick = tokio::time::interval(Duration::from_secs_f64(self.cfg.lease_secs / 3.0));
         tick.tick().await; // the first tick is immediate
         tokio::pin!(work);
+        let mut interrupt = self.drain.interrupt.subscribe();
         loop {
             tokio::select! {
                 r = &mut work => return r,
                 _ = tick.tick() => self.queue.heartbeat(job, self.cfg.lease_secs).await?,
+                _ = async { let _ = interrupt.wait_for(|stop| *stop).await; } => return Err(Error::Interrupted),
             }
         }
     }
