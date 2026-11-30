@@ -1,0 +1,105 @@
+# 08. Restart without downtime, and disk under control
+
+Two operating problems of the live daemon, with the measured facts, the target design and the order to build it. Status: proposed. Labels: **[read]** seen in code, **[measured]** measured on a busy build host on 2026-11-20, **[guess]** not verified.
+
+## Part A. Restart that does not take the console down
+
+### Today
+- `kill` makes the daemon finish every in-flight run before it exits. A develop run can last up to `dev_timeout` (default 1800 s) **[read]** `runtime.rs`, `ctx.rs`. The HTTP listener closes at the same moment the signal arrives, so the console is down until the old process is gone and the new one has started (2 minutes seen).
+- Workers are spawned before the listener is bound (`main.rs:93` vs `:124`) **[read]**. A second daemon on the same address claims jobs, fails to bind and dies. Its jobs stay `running` until the 60 s lease expires.
+- Two daemons on one database are safe for job claims (`FOR UPDATE SKIP LOCKED` plus a fence token, re-checked under lock in `begin()`) and for the reaper. They are **not** safe for `sync_once` settle passes, PR-feedback sync, hourly housekeeping and the chat poller: nothing makes them run once **[read]**. Telegram `getUpdates` from two pollers conflicts.
+- Fencing protects database writes only. A worker whose lease was reaped can still push, comment or open a PR **[guess]**.
+- `/readyz` knows nothing about draining. `drain` must not reuse the owner's `paused` flag.
+
+### Target
+Split what must be always up from what may take its time.
+
+```mermaid
+flowchart LR
+  U[Browser / webhook] --> W[web role<br/>console, API, webhook]
+  W --> PG[(Postgres)]
+  K[worker role<br/>claim, run, reaper] --> PG
+  L{{advisory lock<br/>leader}} --- K
+  K --> S[sync, PR feedback,<br/>housekeeping, chat]
+```
+
+1. **Roles.** `TASKLANE_ROLE=web|worker|all` (default `all`, nothing changes for existing installs). `web` serves the console, API and webhooks and holds no job. It is stateless and restarts in seconds. `worker` claims and runs jobs. Restarting `web` never waits for a run.
+2. **Ordered shutdown.** Bind the listener first, then start workers. On `SIGTERM`: (1) stop claiming, (2) drain workers up to `TASKLANE_DRAIN_SECS`, (3) hand a still-running job back with `queue.defer` (no attempt used) instead of waiting for `dev_timeout`, (4) close HTTP last. `readyz` returns 503 while draining and `healthz` stays 200. Compose gets `stop_grace_period`.
+3. **Leadership for singleton loops.** `pg_try_advisory_lock` on a dedicated connection. Whoever holds it runs sync, PR feedback, housekeeping and the chat poller. The lock is released by Postgres when the connection dies, so a crash never leaves a stale flag. Two workers can then overlap during a handover.
+4. **Handover.** The new worker starts and takes the lock only after the old one has released it; the old one drains and exits. Job claims were already safe in parallel.
+5. **Instance id.** The lease owner is `tasklane-{pid}` today; it becomes `host-pid-random` so two daemons never share it.
+6. **Rule for overlap.** During a handover the old binary may meet a database already migrated by the new one. Migrations are expand-only (add, never drop or rename in the same release).
+7. **Source side effects.** After a lost lease the worker must not push or comment. Each side effect re-checks its fence immediately before acting.
+
+### Build order
+A1 bind first, ordered shutdown, `readyz` draining, instance id. A2 advisory-lock leadership. A3 role split and a `restart.sh` that restarts `web` alone. Each is shippable alone; A1 alone cuts the console outage to the time of the bind.
+
+### Done when
+- Restarting `web` while a develop run is in flight keeps the console answering `/readyz` 200 within 5 s, and the run is not interrupted.
+- A `worker` restart loses no attempt (job deferred, not failed).
+- A test starts two daemons on one database and shows sync, PR feedback and chat each run in only one.
+
+## Part B. Disk
+
+### Measured today **[measured]**
+Root volume 489 GB, 400 GB used, 64 GB free (87%). The built-in brake holds a new dev run at 20 GB free.
+
+| Where | Size | Reclaimable | What it is |
+|---|---|---|---|
+| Docker build cache | 90.3 GB | 88.8 GB | 1,674 entries |
+| Docker images | 156.7 GB | 111 GB | 750 images, 117 of them staging tags of one application (about 1 GB each, one per commit), plus old CI and test images |
+| Docker volumes | 23.6 GB | 22 GB | 60 unused anonymous volumes and many `*_db-data` volumes left by the test lanes of one application (largest 5.1, 3.5, 3.3, 3.2, 2.8, 2.0 GB) |
+| `~/Projects/llm-cpu-membw` | 60 GB | partly | 51 GB models, 8.4 GB Kaggle output |
+| `~/Projects/tasklane/target` | 28 GB | yes | cargo build output |
+| the daemon's own `target` directory | 6.7 GB | yes | cargo build output |
+| `/var/log`, `/tmp` | 1.7 GB, 2.2 GB | little | |
+
+About 220 GB looks reclaimable in Docker alone; some images and volumes are shared or hold data, so the real figure is lower and must be proven by a dry run. Nothing was deleted for this analysis.
+
+Causes: (1) every staging build adds an image and nobody removes the old tags; (2) every build lane leaves a database volume behind; (3) build cache grows without a cap; (4) cargo `target` directories are never swept; (5) the brake only reacts at 20 GB, which is too late to plan around.
+
+### Principles
+- **Classify by what loss costs**, not by size: *rebuildable* (build cache, dangling and superseded images, cargo target, sandbox workspaces), *recoverable* (images that can be pulled again), *irreplaceable* (volumes that may hold data, models, research outputs). Only the first two classes are ever deleted by the daemon. The third is reported, never removed.
+- **A delete is planned, shown, then done.** Every pass first produces a plan (what, how many bytes, why it is allowed), the plan is stored, and only then executed. A dry-run mode is the default for the first release.
+- **Protected set wins.** Anything used by a running container, a running or queued ticket, a pinned name, or newer than its minimum age is untouchable.
+- **Budgets with watermarks**, not one panic threshold.
+
+### Architecture
+
+```mermaid
+flowchart LR
+  C[Collectors<br/>docker, workspaces, cargo, logs] --> I[(inventory)]
+  P[Policy<br/>class, min age, keep N, protected] --> PL[Planner]
+  I --> PL
+  PL --> PLAN[(gc_plan + audit)]
+  PLAN --> X[Executor<br/>rate limited, one class at a time]
+  X --> D[Docker / filesystem]
+  W[Watermarks<br/>soft, hard, critical] --> PL
+  W --> A[Admission<br/>hold dev runs]
+  I --> M[/metrics + Health page/]
+  X --> M
+```
+
+1. **Collectors** read sizes per owner and class (Docker API: images with tags and age, volumes with `UsedBy`, build cache; filesystem: workspaces, cargo `target`, logs). Read only.
+2. **Policy** (a config file, defaults in code):
+   - images: keep the newest N tags per repository (default 5), never delete an image in use or younger than 7 days; drop untagged and superseded.
+   - build cache: keep a cap (default 30 GB), prune oldest first, `filter until=168h`.
+   - volumes: only anonymous volumes unused for more than 7 days and whose name matches a configured throw-away pattern (`*_db-data` from test lanes). Everything else is report-only.
+   - workspaces: sandbox and worktree directories of closed tickets older than 3 days.
+   - cargo `target` of repositories: report-only unless the owner enables it.
+3. **Watermarks** on free space, in order: **soft** (below 100 GB: run a plan for the safest class on the next housekeeping tick), **hard** (below 50 GB: run all deletable classes, and hold new dev runs), **critical** (below 20 GB: the existing brake, no new runs, owner alert). Hysteresis so the state does not flap.
+4. **Planner and executor.** Plan rows are stored in `gc_runs` and `gc_items` (class, ref, bytes, reason, status). The executor takes one lock (advisory) so only one daemon deletes, works one class at a time, throttles itself, re-checks each item's protection right before deleting it, and records success or failure. A failure never aborts the pass.
+5. **Observability.** `/metrics`: free bytes per volume, bytes per class, reclaimed bytes, plan size, deletion errors, time since the last good pass. Console Health page shows a bar per class, the last plan and a button *Run now (dry run)*. Audit events `gc.planned`, `gc.deleted`, `gc.skipped`.
+6. **Alerting.** Owner is told once when the state moves to hard or critical, and once when it returns to normal (uses the notification work in Part C).
+7. **Safety.** Off by default (`TASKLANE_GC=off|dry|on`). The first release ships in `dry` and writes plans only. `on` is the owner's switch. Size and age rules are checked against the plan, not the live state, so a bug in a collector cannot enlarge what is deleted beyond the plan.
+
+### Service levels (what "done" means)
+- Free space stays above 50 GB on 99.9% of days; the hard watermark triggers at most once a week once the backlog is cleared.
+- A plan is produced within 60 s and executes at a bounded rate (no more than one I/O heavy delete at a time).
+- Zero deletions of anything in the protected set, proven by a test with a fake Docker.
+
+### Build order
+B1 collectors and the inventory page (read only, no delete). B2 policy plus planner and the `dry` mode, with `/metrics`. B3 executor for rebuildable classes only. B4 watermark admission (hold dev runs at hard). B5 owner alert. The first one-time cleanup of the existing backlog is done through the planner in `dry`, reviewed by the owner, then executed.
+
+## Part C. Telling the owner (shared)
+Both parts need to reach a person without the console open. The existing Telegram bridge announces approvals but sends nothing for a failed ticket on a GitHub-origin ticket, uses a column compare instead of an outbox, retries without backoff, and is untested against the real API **[read]** `chat.rs`. A notification outbox (per event and destination, claimed with `SKIP LOCKED`, attempts, backoff, dead letter) is the shared piece; it is specified separately before it is built.
