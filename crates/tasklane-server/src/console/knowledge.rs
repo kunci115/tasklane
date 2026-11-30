@@ -483,7 +483,7 @@ async fn tools_html(st: &AppState, csrf: &str) -> String {
             )
         };
         h.push_str(&format!(
-            "<tr><td><code>{}</code>{}{}</td><td class=\"mono small\" style=\"word-break:break-all\">{}{}</td><td>{}</td><td>{}</td><td>{} calls</td><td style=\"text-align:right;white-space:nowrap\"><form method=\"post\" action=\"/knowledge/tools/{id}/test\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"text\" name=\"path\" value=\"{}\" maxlength=\"300\" style=\"width:9rem\" aria-label=\"Path to try\"><button class=\"btn small\">Try</button></form> {}{}</td></tr>",
+            "<tr><td><code>{}</code>{}{}</td><td class=\"mono small\" style=\"word-break:break-all;min-width:14rem\">{}{}</td><td>{}</td><td>{}</td><td>{} calls</td><td style=\"text-align:right;white-space:nowrap\"><form method=\"post\" action=\"/knowledge/tools/{id}/test\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"text\" name=\"path\" value=\"{}\" maxlength=\"300\" style=\"width:9rem\" aria-label=\"Path to try\"><button class=\"btn small\">Try</button></form> {}{}</td></tr>",
             esc(&r.get::<String, _>("name")),
             if enabled { "" } else { " <span class=\"pill\">off</span>" },
             {
