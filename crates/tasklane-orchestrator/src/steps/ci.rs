@@ -72,7 +72,8 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
                 Actor::Orchestrator,
             )
             .await?;
-            sqlx::query("UPDATE tickets SET head_sha = $2 WHERE id = $1")
+            // a green run clears the count of red ones: a return from review gets its own tries
+            sqlx::query("UPDATE tickets SET head_sha = $2, ci_runs = 0 WHERE id = $1")
                 .bind(t.id)
                 .bind(&head)
                 .execute(&mut *tx)
