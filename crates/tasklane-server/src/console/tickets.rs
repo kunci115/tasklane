@@ -1029,7 +1029,7 @@ pub async fn list(
     } else {
         // with one repository chosen, its name on every row says nothing
         b.push_str(&format!(
-            "<div class=\"card flush\"><div class=\"scroll\"><table><thead><tr><th>Ticket</th>{}<th>State</th><th>Level</th><th>Updated</th></tr></thead><tbody>",
+            "<div class=\"card flush\"><div class=\"scroll\"><table class=\"stack\"><thead><tr><th>Ticket</th>{}<th>State</th><th>Level</th><th>Updated</th></tr></thead><tbody>",
             if chosen.is_some() { "" } else { "<th>Repository</th>" }
         ));
         for r in rows {

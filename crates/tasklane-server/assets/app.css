@@ -245,13 +245,19 @@ details>summary{list-style:none} details>summary::-webkit-details-marker{display
 .mapbar .mono{min-width:11rem;color:#c6cdf0}
 
 @media (max-width:980px){
-  .app{grid-template-columns:1fr} .side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;padding:.6rem;border-right:0;border-bottom:1px solid var(--line)}
-  .brand{padding:.2rem .5rem} .nav{display:flex;gap:.2rem;overflow-x:auto;flex:1} .nav a{padding:.45rem .6rem;white-space:nowrap} .nav a[aria-current="page"]:before{display:none}
+  .app{grid-template-columns:minmax(0,1fr)} .side{position:static;height:auto;min-width:0;flex-direction:row;flex-wrap:wrap;align-items:center;padding:.6rem;border-right:0;border-bottom:1px solid var(--line)}
+  .brand{padding:.2rem .5rem} .nav{display:flex;gap:.2rem;overflow-x:auto;flex:1;min-width:0} .nav a{padding:.45rem .6rem;white-space:nowrap} .nav a[aria-current="page"]:before{display:none}
   .side .grow{display:none} .side .foot{flex-direction:row;border:0;padding:0;align-items:center}
   .main{padding:1.2rem 1rem 3rem} .g4,.g3{grid-template-columns:repeat(2,minmax(0,1fr))} .g2{grid-template-columns:1fr}
   .kv{grid-template-columns:7rem 1fr}
 }
 @media (max-width:760px){.mapctl{top:auto;bottom:70px;transform:none;flex-direction:row;flex-wrap:wrap;left:10px}.mapnow{position:static;width:auto;margin:.6rem;display:block}.maplegend{max-width:90%;position:static;margin:.6rem}.mapbar{flex-wrap:wrap}}
+/* a phone: the menu takes its own line and scrolls sideways; a list table shows each row as a block */
+@media (max-width:700px){
+  .side .foot{margin-left:auto} .nav{order:3;flex:1 1 100%} form.row>select{flex-basis:100%}
+  table.stack thead{display:none} table.stack tr{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem .7rem;padding:.8rem 1rem;border-bottom:1px solid var(--line)}
+  table.stack tr:last-child{border-bottom:0} table.stack td{padding:0;border:0} table.stack td:first-child{flex:1 1 100%} table.stack td:empty{display:none}
+}
 @media (max-width:560px){.g4,.g3,.g2{grid-template-columns:1fr} h1{font-size:1.4rem}}
 
 /* HUD corner brackets on the main panels */
