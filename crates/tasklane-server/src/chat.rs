@@ -265,12 +265,15 @@ impl ChatBridge {
 
     /// Tell every group of a service when one of its tickets needs approval (once per plan).
     pub async fn announce_approvals(&self) {
-        let rows = sqlx::query(
+        // a cleanup plan the steward is still reading is announced after its comment is on the issue
+        let pending = tasklane_orchestrator::steward::pending_sql();
+        let rows = sqlx::query(&format!(
             "SELECT t.id, t.external_ref, t.title, t.level, t.plan_hash, s.external_id, g.group_ref
              FROM tickets t JOIN services s ON s.id = t.service_id JOIN chat_groups g ON g.service_id = s.id AND g.channel = $1
              WHERE t.state = 'awaiting_approval' AND t.plan_hash IS NOT NULL AND t.approval_notified_hash IS DISTINCT FROM t.plan_hash
+               AND NOT ({pending})
              ORDER BY t.id LIMIT 20",
-        )
+        ))
         .bind(&self.channel)
         .fetch_all(self.orch.pool())
         .await

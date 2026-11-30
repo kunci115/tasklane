@@ -24,6 +24,7 @@ use super::executor::{
 use super::level::{date_of, gb, level_for, outside_policy, plan_hash, rebuildable, Line};
 use super::planner::{Class, Item, Report};
 use super::GcMode;
+use crate::steward::plan::PlanIn;
 use crate::{Error, Orchestrator, RunResult, MARKER};
 
 /// What a person is shown of one item.
@@ -336,7 +337,7 @@ impl Orchestrator {
         Ok(out)
     }
 
-    async fn gc_audit(&self, action: &str, ticket_id: i64, detail: Value) {
+    pub(crate) async fn gc_audit(&self, action: &str, ticket_id: i64, detail: Value) {
         let _ = sqlx::query(
             "INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('gc', $1, $2, $3)",
         )
@@ -345,6 +346,36 @@ impl Orchestrator {
         .bind(detail)
         .execute(&self.pool)
         .await;
+    }
+
+    /// The operations repository as a service this install may open issues in. `Err` says why not.
+    pub(crate) async fn gc_ops_service(&self, repo: &str) -> Result<i64, String> {
+        let db = |e: sqlx::Error| e.to_string();
+        let (service_id, mode, archived): (i64, String, bool) = sqlx::query_as(
+            "SELECT id, CASE WHEN overrides->>'mode_cap' = 'watch' THEN 'watch' ELSE mode END, archived
+             FROM services WHERE source = $1 AND external_id = $2",
+        )
+        .bind(&self.cfg.source_name)
+        .bind(repo)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| format!("TASKLANE_OPS_REPO {repo} is not a repository this install knows"))?;
+        if archived || mode == "watch" {
+            return Err(format!(
+                "the operations repository {repo} is archived or in watch mode, so no issue can be opened or worked on"
+            ));
+        }
+        if let crate::Owner::Foreign(who) = self
+            .ensure_owner(service_id, repo)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!(
+                "the operations repository {repo} is handled by {who}"
+            ));
+        }
+        Ok(service_id)
     }
 
     // ---- the pass --------------------------------------------------------------------------------------------
@@ -518,30 +549,7 @@ impl Orchestrator {
         }
 
         // the issue
-        let (service_id, mode, archived): (i64, String, bool) = sqlx::query_as(
-            "SELECT id, CASE WHEN overrides->>'mode_cap' = 'watch' THEN 'watch' ELSE mode END, archived
-             FROM services WHERE source = $1 AND external_id = $2",
-        )
-        .bind(&self.cfg.source_name)
-        .bind(&repo)
-        .fetch_optional(pool)
-        .await
-        .map_err(db)?
-        .ok_or_else(|| format!("TASKLANE_OPS_REPO {repo} is not a repository this install knows"))?;
-        if archived || mode == "watch" {
-            return Err(format!(
-                "the operations repository {repo} is archived or in watch mode, so no issue can be opened or worked on"
-            ));
-        }
-        if let crate::Owner::Foreign(who) = self
-            .ensure_owner(service_id, &repo)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            return Err(format!(
-                "the operations repository {repo} is handled by {who}"
-            ));
-        }
+        let service_id = self.gc_ops_service(&repo).await?;
         let title = issue_title(now, items.len(), planned.bytes);
         let body = issue_body(&BodyIn {
             free_before,
@@ -604,14 +612,20 @@ impl Orchestrator {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
+        // a plan that needs a person is read by the steward before anyone is asked: until it has, the
+        // approval stays out of the console's Needs-you list and the chat announcement (`steward::pending_sql`)
+        let review = !auto_all && self.steward_on();
         sqlx::query(
-            "UPDATE gc_runs SET ticket_id = $2, issue_repo = $3, issue_ref = $4, status = $5 WHERE id = $1",
+            "UPDATE gc_runs SET ticket_id = $2, issue_repo = $3, issue_ref = $4, status = $5,
+                    steward_status = CASE WHEN $6 THEN 'pending' END, steward_at = CASE WHEN $6 THEN now() END
+             WHERE id = $1",
         )
         .bind(run_id)
         .bind(ticket_id)
         .bind(&repo)
         .bind(&issue_ref)
         .bind(if auto_all { "executing" } else { "awaiting" })
+        .bind(review)
         .execute(&mut *tx)
         .await
         .map_err(db)?;
@@ -659,6 +673,23 @@ impl Orchestrator {
             if let Err(e) = self.gc_comment(&repo, &issue_ref, &text).await {
                 eprintln!("gc: {e}");
             }
+        }
+        if review {
+            // never fails the pass; a failure or a timeout says so on the issue and the approval goes on
+            self.steward_review_plan(&PlanIn {
+                run_id,
+                ticket_id,
+                repo: &repo,
+                issue: &issue_ref,
+                title: &title,
+                items,
+                report: &planned.plan.report,
+                level,
+                why: &why,
+                free_before,
+                state: &opts.state,
+            })
+            .await;
         }
         self.gc_result(run_id, "awaiting").await.map_err(db)
     }
@@ -798,7 +829,12 @@ impl Orchestrator {
 
     // ---- the issue ------------------------------------------------------------------------------------------
 
-    async fn gc_comment(&self, repo: &str, issue: &str, text: &str) -> Result<(), String> {
+    pub(crate) async fn gc_comment(
+        &self,
+        repo: &str,
+        issue: &str,
+        text: &str,
+    ) -> Result<(), String> {
         self.source
             .call(
                 "comment",

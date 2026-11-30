@@ -29,6 +29,7 @@ mod ownership;
 mod pulls;
 mod references;
 mod steps;
+pub mod steward;
 pub mod sync;
 pub mod workspace;
 

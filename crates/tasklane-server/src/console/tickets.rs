@@ -756,6 +756,75 @@ fn live_log_html(path: &std::path::Path, active: bool) -> String {
     out
 }
 
+/// What the steward said about a cleanup plan, for the box next to the approval buttons. Empty for any
+/// other ticket, and for a plan nobody asked the steward about.
+async fn steward_box(st: &AppState, ticket_id: i64) -> String {
+    let row = sqlx::query(
+        "SELECT steward_status, steward_recommendation, steward_result, steward_note FROM gc_runs
+         WHERE ticket_id = $1 AND steward_status IS NOT NULL ORDER BY id DESC LIMIT 1",
+    )
+    .bind(ticket_id)
+    .fetch_optional(st.orch.pool())
+    .await
+    .ok()
+    .flatten();
+    let Some(row) = row else {
+        return String::new();
+    };
+    let status: Option<String> = row.get("steward_status");
+    let rec: Option<String> = row.get("steward_recommendation");
+    let result: Option<Value> = row.get("steward_result");
+    let note: Option<String> = row.get("steward_note");
+    let list = |v: Option<&Value>| -> String {
+        let items: Vec<String> = v
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|t| format!("<li>{}</li>", esc(t))))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if items.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<ul style=\"margin:.2rem 0 .2rem 1.1rem\">{}</ul>",
+                items.concat()
+            )
+        }
+    };
+    match (status.as_deref(), rec.as_deref()) {
+        (Some("done"), Some(r)) => {
+            let pill = match r {
+                "approve" => "ok",
+                "hold" => "bad",
+                _ => "warn",
+            };
+            let a = result.as_ref().and_then(|x| x.get("answer"));
+            let said = a.and_then(|x| x.get("summary")).and_then(Value::as_str).unwrap_or("");
+            let raised = result
+                .as_ref()
+                .and_then(|x| x.get("raised_by_rule"))
+                .and_then(Value::as_str)
+                .map(|w| format!("<p class=\"small muted\" style=\"margin:.2rem 0\">Raised by a fixed rule: {}.</p>", esc(w)))
+                .unwrap_or_default();
+            format!(
+                "<div class=\"steward\" style=\"margin:.5rem 0\"><p style=\"margin:.2rem 0\"><strong>Steward:</strong> <span class=\"pill {pill}\">{}</span> <span class=\"small muted\">advice only, you decide</span></p><p style=\"margin:.2rem 0\">{}</p>{raised}{}{}</div>",
+                esc(r),
+                esc(said),
+                list(a.and_then(|x| x.get("risks"))),
+                list(a.and_then(|x| x.get("questions")))
+            )
+        }
+        (Some("pending"), _) => "<p class=\"small muted\">The steward is still reading this plan.</p>".into(),
+        (Some("unavailable"), _) => format!(
+            "<p class=\"small muted\" style=\"margin:.5rem 0\">No steward review was available{}.</p>",
+            note.map(|n| format!(" ({})", esc(&n))).unwrap_or_default()
+        ),
+        _ => String::new(),
+    }
+}
+
 pub async fn detail(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -834,9 +903,10 @@ pub async fn detail(
             } else {
                 "this plan"
             };
+            let steward = steward_box(&st, id).await;
             b.push_str(&format!(
                 "<div class=\"decide\"><h2 style=\"margin:0 0 .3rem\">{} Your decision</h2>\
-<p style=\"margin:.2rem 0\">Approving applies to <strong>{what}</strong>{}. If it changes, you will be asked again.</p>{}\
+<p style=\"margin:.2rem 0\">Approving applies to <strong>{what}</strong>{}. If it changes, you will be asked again.</p>{}{steward}\
 <form method=\"post\" action=\"/tickets/{id}/decide\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"plan_hash\" value=\"{}\">\
 <div class=\"btns\"><button class=\"btn ok\" name=\"decision\" value=\"approve\">{} Approve</button><button class=\"btn danger\" name=\"decision\" value=\"reject\" data-confirm=\"Reject this ticket? It will be closed.\">{} Reject</button></div></form>\
 <p class=\"hint\" style=\"margin-bottom:0\">Reference <span class=\"mono\">{}</span></p></div>",
@@ -1080,12 +1150,14 @@ pub async fn list(
         .as_deref()
         .and_then(|r| r.parse::<i64>().ok())
         .filter(|id| repos.iter().any(|(r, _, _)| r == id));
+    // a cleanup plan the steward is still reading is not shown yet (see `steward::pending_sql`)
+    let pending = tasklane_orchestrator::steward::pending_sql();
     let total: i64 = sqlx::query_scalar(&format!(
         "SELECT count(*) FROM tickets t JOIN services s ON s.id = t.service_id
          WHERE NOT s.archived AND (cardinality($1::text[]) = 0 OR {STATE_EXPR} = ANY($1))
            AND ($2::text IS NULL OR t.title ILIKE $2 OR t.external_ref ILIKE $2 OR s.external_id ILIKE $2)
            AND ($3::bigint IS NULL OR s.id = $3)
-           AND NOT (s.hidden OR s.external_id = ANY($4))"
+           AND NOT (s.hidden OR s.external_id = ANY($4)) AND NOT ({pending})"
     ))
     .bind(&states_v)
     .bind(needle.as_deref())
@@ -1102,7 +1174,7 @@ pub async fn list(
          WHERE NOT s.archived AND (cardinality($1::text[]) = 0 OR {STATE_EXPR} = ANY($1))
            AND ($2::text IS NULL OR t.title ILIKE $2 OR t.external_ref ILIKE $2 OR s.external_id ILIKE $2)
            AND ($5::bigint IS NULL OR s.id = $5)
-           AND NOT (s.hidden OR s.external_id = ANY($6))
+           AND NOT (s.hidden OR s.external_id = ANY($6)) AND NOT ({pending})
          ORDER BY t.updated_at DESC, t.id DESC LIMIT $3 OFFSET $4"
     ))
     .bind(&states_v)
@@ -1120,7 +1192,7 @@ pub async fn list(
     let by_state: Vec<(String, i64)> = sqlx::query_as(&format!(
         "SELECT {STATE_EXPR}, count(*) FROM tickets t JOIN services s ON s.id = t.service_id
          WHERE NOT s.archived AND ($1::bigint IS NULL OR s.id = $1)
-           AND NOT (s.hidden OR s.external_id = ANY($2)) GROUP BY {STATE_EXPR}"
+           AND NOT (s.hidden OR s.external_id = ANY($2)) AND NOT ({pending}) GROUP BY {STATE_EXPR}"
     ))
     .bind(repo)
     .bind(super::repos::hidden_repos())

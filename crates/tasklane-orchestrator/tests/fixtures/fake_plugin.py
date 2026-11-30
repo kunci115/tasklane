@@ -98,6 +98,24 @@ def _run(params):
         if "hallucinate" in ref:
             return {"duplicate_of": "999", "reason": "invented"}
         return {"duplicate_of": None, "reason": ""}
+    if role == "steward":
+        with open(os.path.join(STATE, "steward.log"), "a") as f:
+            f.write(json.dumps({"mode": params.get("mode"), "ref": ref, "facts": params.get("facts"), "read_only": params.get("read_only"),
+                                "tools": params.get("tools"), "workspace": params.get("workspace")}) + "\n")
+        if flag("steward_fail"):
+            raise ValueError("model down")
+        if flag("steward_slow"):
+            # holds the answer back until the test releases it (or gives up after 8 s)
+            for _ in range(160):
+                if flag("steward_release"):
+                    break
+                time.sleep(0.05)
+        if flag("steward_sleep"):
+            time.sleep(3)
+        out = read_json("steward_answer_" + str(params.get("mode")) + ".json", None) or read_json("steward_answer.json", {
+            "recommendation": "approve", "summary": "Looks like the usual passes.", "risks": [], "anomalies": [], "questions": []})
+        out = dict(out, usage={"tokens_in": 300, "tokens_out": 100})
+        return out
     if role == "triage":
         ws = params.get("workspace")
         with open(os.path.join(STATE, "triage_ws.log"), "a") as f:

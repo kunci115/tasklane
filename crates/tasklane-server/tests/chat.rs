@@ -448,3 +448,44 @@ async fn drop_dead_test_databases(admin: &mut sqlx::PgConnection) {
         }
     }
 }
+
+#[tokio::test]
+async fn an_approval_the_steward_is_still_reading_is_announced_after_it_has_answered() {
+    let Some(e) = env().await else { return };
+    let (id, _) = awaiting(&e).await;
+    sqlx::query("INSERT INTO gc_runs (mode, scope, trigger, ticket_id, steward_status, steward_at) VALUES ('on', 'all', 'hourly', $1, 'pending', now())")
+        .bind(id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    e.bridge.announce_approvals().await;
+    assert!(
+        e.sent().is_empty(),
+        "not while the steward reads: {:?}",
+        e.sent()
+    );
+    sqlx::query("UPDATE gc_runs SET steward_status = 'done' WHERE ticket_id = $1")
+        .bind(id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    e.bridge.announce_approvals().await;
+    assert_eq!(
+        e.sent().len(),
+        1,
+        "announced once the comment is on the issue"
+    );
+}
+
+#[tokio::test]
+async fn a_review_that_never_finished_does_not_hide_the_approval_for_good() {
+    let Some(e) = env().await else { return };
+    let (id, _) = awaiting(&e).await;
+    sqlx::query("INSERT INTO gc_runs (mode, scope, trigger, ticket_id, steward_status, steward_at) VALUES ('on', 'all', 'hourly', $1, 'pending', now() - interval '6 minutes')")
+        .bind(id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    e.bridge.announce_approvals().await;
+    assert_eq!(e.sent().len(), 1);
+}

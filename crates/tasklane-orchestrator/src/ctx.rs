@@ -72,6 +72,10 @@ pub struct Config {
     pub stale_approval_days: i64,
     /// The disk cleaner (docs/design/08-restart-and-disk.md): off unless the daemon turns it on.
     pub gc: crate::gc::GcConfig,
+    /// The steward role and the daily operations report (`TASKLANE_STEWARD`, off unless the owner turns it on).
+    pub steward: crate::steward::StewardConfig,
+    /// Repositories the console leaves out of every count (its `HIDDEN_REPOS`); the daily report leaves them out too.
+    pub hidden_repos: Vec<String>,
 }
 
 impl Config {
@@ -105,6 +109,8 @@ impl Config {
             stale_needs_info_days: 14,
             stale_approval_days: 30,
             gc: crate::gc::GcConfig::default(),
+            steward: crate::steward::StewardConfig::default(),
+            hidden_repos: vec![],
         }
     }
 }

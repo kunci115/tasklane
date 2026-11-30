@@ -38,14 +38,17 @@ fn tcard(t: &T) -> String {
 }
 
 async fn load(st: &AppState) -> Vec<T> {
-    sqlx::query(
+    // a cleanup plan the steward is still reading is not shown yet (see `steward::pending_sql`)
+    let pending = tasklane_orchestrator::steward::pending_sql();
+    sqlx::query(&format!(
         "SELECT t.id, CASE WHEN t.state = 'merged' AND t.remaining IS NOT NULL THEN 'merged_open' ELSE t.state END AS state, t.level, coalesce(t.title, '#' || t.external_ref) AS title, s.external_id,
                 extract(epoch FROM now() - t.updated_at)::bigint AS secs
          FROM tickets t JOIN services s ON s.id = t.service_id
          WHERE NOT s.archived AND NOT (s.hidden OR s.external_id = ANY($1))
            AND (t.state NOT LIKE 'closed_%' OR t.updated_at > now() - interval '7 days')
+           AND NOT ({pending})
          ORDER BY t.updated_at DESC LIMIT 400",
-    )
+    ))
     .bind(super::repos::hidden_repos())
     .fetch_all(st.orch.pool())
     .await

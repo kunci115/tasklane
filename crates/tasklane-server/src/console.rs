@@ -19,6 +19,11 @@ mod talk;
 mod tickets;
 mod ui;
 
+/// The repositories the console leaves out of its lists and counts (the daily operations report leaves them out too).
+pub fn hidden_repos() -> Vec<String> {
+    repos::hidden_repos()
+}
+
 use std::sync::Arc;
 
 use axum::extract::{Form, Path, State};

@@ -45,6 +45,11 @@ async fn env(mode: GcMode) -> Option<Env> {
 
 /// `ops`: the cleaner opens its plans as issues in `org/ops` (a repository this install knows).
 async fn env_with(mode: GcMode, ops: bool) -> Option<Env> {
+    env_full(mode, ops, false).await
+}
+
+/// `steward`: `TASKLANE_STEWARD=on`.
+async fn env_full(mode: GcMode, ops: bool, steward: bool) -> Option<Env> {
     let Ok(url) = std::env::var("TASKLANE_TEST_DATABASE_URL") else {
         if std::env::var("TASKLANE_REQUIRE_DB").as_deref() == Ok("1") {
             panic!("TASKLANE_REQUIRE_DB=1 but TASKLANE_TEST_DATABASE_URL is not set");
@@ -131,6 +136,7 @@ async fn env_with(mode: GcMode, ops: bool) -> Option<Env> {
     cfg.gc.mode = mode;
     cfg.gc.docker = AnyDocker::Fake(docker.clone());
     cfg.gc.pause = Duration::ZERO;
+    cfg.steward.on = steward;
     if ops {
         cfg.gc.ops_repo = Some("org/ops".into());
         sqlx::query("INSERT INTO services (kind, source, external_id, mode) VALUES ('repo', 'test', 'org/ops', 'triage')")
@@ -464,4 +470,98 @@ async fn the_disk_card_links_the_open_cleanup_ticket_and_shows_its_state() {
         .await
         .unwrap();
     assert!(t.contains(&hash) && t.contains("name=\"decision\""), "{t}");
+}
+
+#[tokio::test]
+async fn the_ticket_page_shows_the_stewards_advice_and_a_plan_it_still_reads_is_not_listed() {
+    let Some(e) = env_full(GcMode::On, true, true).await else {
+        return;
+    };
+    let out = e
+        .orch
+        .gc_pass(
+            Some(tasklane_orchestrator::gc::Scope::All),
+            "hourly",
+            "gc",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        out,
+        tasklane_orchestrator::gc::PassOutcome::Ran(_)
+    ));
+    let (ticket, title): (i64, String) =
+        sqlx::query_as("SELECT t.id, t.title FROM tickets t JOIN gc_runs r ON r.ticket_id = t.id")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    let listed = |path: &'static str| {
+        let (app, cookie, title) = (e.app.clone(), e.cookie.clone(), title.clone());
+        async move {
+            let (st, _, page) = send(&app, get(path, Some(cookie))).await;
+            assert_eq!(st, StatusCode::OK);
+            page.contains(&title)
+        }
+    };
+    // the steward has answered: the approval is listed and the box shows its advice
+    assert!(listed("/tickets?view=you").await);
+    assert!(listed("/").await);
+    let (_, _, t) = send(
+        &e.app,
+        get(&format!("/tickets/{ticket}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(t.contains("Steward:") && t.contains(">approve<"), "{t}");
+    assert!(
+        t.contains("Looks like the usual passes.") && t.contains("advice only, you decide"),
+        "{t}"
+    );
+    assert!(
+        t.contains("name=\"decision\""),
+        "the buttons are still there"
+    );
+
+    // while it reads, the plan is left out of Needs you and the list
+    sqlx::query(
+        "UPDATE gc_runs SET steward_status = 'pending', steward_at = now() WHERE ticket_id = $1",
+    )
+    .bind(ticket)
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    assert!(!listed("/tickets?view=you").await);
+    assert!(!listed("/").await);
+    let (_, _, t) = send(
+        &e.app,
+        get(&format!("/tickets/{ticket}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(t.contains("still reading"), "{t}");
+    // a review that never finished does not hide the approval for good
+    sqlx::query(
+        "UPDATE gc_runs SET steward_at = now() - interval '6 minutes' WHERE ticket_id = $1",
+    )
+    .bind(ticket)
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    assert!(listed("/tickets?view=you").await);
+
+    // no review was available
+    sqlx::query("UPDATE gc_runs SET steward_status = 'unavailable', steward_note = 'the model is down' WHERE ticket_id = $1")
+        .bind(ticket)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, t) = send(
+        &e.app,
+        get(&format!("/tickets/{ticket}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(
+        t.contains("No steward review was available (the model is down)"),
+        "{t}"
+    );
 }

@@ -83,6 +83,9 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     cfg.cleanup_ended = s.cleanup_ended;
     cfg.watch_failed = s.watch_failed;
     cfg.gc = tasklane_orchestrator::gc::GcConfig::from_vars(&std::env::vars().collect())?;
+    cfg.steward =
+        tasklane_orchestrator::steward::StewardConfig::from_vars(&std::env::vars().collect())?;
+    cfg.hidden_repos = tasklane_server::console::hidden_repos();
     // what the console connected (an App, the agent's key and isolation) is added to what the environment says
     let connections_rev = connections::revision(&pool).await;
     let gh: Option<connections::GithubConn> = connections::get(&pool, "github").await;
