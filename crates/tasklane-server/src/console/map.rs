@@ -62,8 +62,9 @@ pub async fn snapshot(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Re
     let repos = sqlx::query(
         "SELECT s.id, s.external_id, s.mode,
                 (SELECT count(*) FROM tickets t WHERE t.service_id = s.id AND t.state NOT LIKE 'closed_%' AND t.state <> 'merged') AS open
-         FROM services s WHERE NOT s.archived ORDER BY s.external_id",
+         FROM services s WHERE NOT s.archived AND NOT (s.hidden OR s.external_id = ANY($1)) ORDER BY s.external_id",
     )
+    .bind(super::repos::hidden_repos())
     .fetch_all(pool)
     .await
     .unwrap_or_default()
@@ -73,16 +74,18 @@ pub async fn snapshot(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Re
     let tickets = sqlx::query(
         "SELECT t.id, t.service_id, coalesce(t.title, '#' || t.external_ref) AS title, t.state, t.level, extract(epoch FROM now() - t.updated_at)::bigint AS age
          FROM tickets t JOIN services s ON s.id = t.service_id
-         WHERE NOT s.archived AND (t.state NOT LIKE 'closed_%' AND t.state <> 'merged' OR t.updated_at > now() - interval '6 hours')
+         WHERE NOT s.archived AND NOT (s.hidden OR s.external_id = ANY($1)) AND (t.state NOT LIKE 'closed_%' AND t.state <> 'merged' OR t.updated_at > now() - interval '6 hours')
          ORDER BY t.updated_at DESC LIMIT 300",
     )
+    .bind(super::repos::hidden_repos())
     .fetch_all(pool)
     .await
     .unwrap_or_default()
     .into_iter()
     .map(|r| json!({"id": r.get::<i64, _>("id"), "repo": r.get::<i64, _>("service_id"), "title": r.get::<String, _>("title"), "state": r.get::<String, _>("state"), "level": r.get::<Option<i16>, _>("level"), "age": r.get::<i64, _>("age")}))
     .collect::<Vec<_>>();
-    let running = sqlx::query("SELECT j.kind, j.ticket_id, extract(epoch FROM now() - j.lease_until)::bigint * -1 AS left_secs, coalesce(t.title, '#' || t.external_ref) AS title FROM jobs j JOIN tickets t ON t.id = j.ticket_id WHERE j.status = 'running'")
+    let running = sqlx::query("SELECT j.kind, j.ticket_id, extract(epoch FROM now() - j.lease_until)::bigint * -1 AS left_secs, coalesce(t.title, '#' || t.external_ref) AS title FROM jobs j JOIN tickets t ON t.id = j.ticket_id JOIN services s ON s.id = t.service_id WHERE j.status = 'running' AND NOT (s.hidden OR s.external_id = ANY($1))")
+        .bind(super::repos::hidden_repos())
         .fetch_all(pool)
         .await
         .unwrap_or_default();
@@ -158,15 +161,17 @@ pub async fn replay(
         .iter()
         .filter_map(|r| r.get::<Option<i64>, _>("ticket_id"))
         .collect();
-    let tickets = sqlx::query("SELECT t.id, t.service_id, coalesce(t.title, '#' || t.external_ref) AS title, t.level FROM tickets t WHERE t.id = ANY($1)")
+    let tickets = sqlx::query("SELECT t.id, t.service_id, coalesce(t.title, '#' || t.external_ref) AS title, t.level FROM tickets t JOIN services s ON s.id = t.service_id WHERE t.id = ANY($1) AND NOT (s.hidden OR s.external_id = ANY($2))")
         .bind(&ids)
+        .bind(super::repos::hidden_repos())
         .fetch_all(pool)
         .await
         .unwrap_or_default()
         .into_iter()
         .map(|r| json!({"id": r.get::<i64, _>("id"), "repo": r.get::<i64, _>("service_id"), "title": r.get::<String, _>("title"), "level": r.get::<Option<i16>, _>("level")}))
         .collect::<Vec<_>>();
-    let repos = sqlx::query("SELECT id, external_id, mode FROM services WHERE NOT archived ORDER BY external_id")
+    let repos = sqlx::query("SELECT id, external_id, mode FROM services WHERE NOT archived AND NOT (hidden OR external_id = ANY($1)) ORDER BY external_id")
+        .bind(super::repos::hidden_repos())
         .fetch_all(pool)
         .await
         .unwrap_or_default()

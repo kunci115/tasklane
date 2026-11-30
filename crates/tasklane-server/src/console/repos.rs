@@ -23,6 +23,27 @@ pub struct ListQuery {
     hidden: Option<String>,
 }
 
+/// The names in a `TASKLANE_HIDDEN_REPOS` value: full repository names, comma separated, white space around a name
+/// ignored, empty entries dropped. Cost: O(n).
+fn parse_hidden(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Repositories kept out of the Repositories list and the live map, by full name: the setting
+/// `TASKLANE_HIDDEN_REPOS`, for example `acme/legacy,acme/sandbox`. Their tickets and everything else go on as before;
+/// none by default. Unlike the Hide button, a name here is changed in the setting and needs a restart. The setting is
+/// read once, the first time it is needed. Cost: O(h) for h names, once; then one copy of the list.
+pub(super) fn hidden_repos() -> Vec<String> {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| parse_hidden(&std::env::var("TASKLANE_HIDDEN_REPOS").unwrap_or_default()))
+        .clone()
+}
+
 /// `%`, `_` and `\` mean something in a LIKE pattern; the search text is meant literally.
 pub(super) fn like_literal(s: &str) -> String {
     s.replace('\\', "\\\\")
@@ -60,10 +81,11 @@ pub async fn page(
     let show_hidden = lq.hidden.as_deref() == Some("1");
     // how many repositories each mode has, for the filter tabs (they follow the search text)
     let mut counts = std::collections::HashMap::new();
-    for r in sqlx::query("SELECT mode, count(*) AS n FROM services WHERE external_id ILIKE $1 ESCAPE '\\' AND ($2 OR NOT archived) AND ($3 OR NOT hidden) GROUP BY mode")
+    for r in sqlx::query("SELECT mode, count(*) AS n FROM services WHERE external_id ILIKE $1 ESCAPE '\\' AND ($2 OR NOT archived) AND ($3 OR NOT (hidden OR external_id = ANY($4))) GROUP BY mode")
         .bind(&pattern)
         .bind(show_archived)
         .bind(show_hidden)
+        .bind(hidden_repos())
         .fetch_all(st.orch.pool())
         .await
         .unwrap_or_default()
@@ -79,7 +101,7 @@ pub async fn page(
     let pages = ((total + per as i64 - 1) / per as i64).max(1) as u32;
     let page = lq.page.unwrap_or(1).clamp(1, pages);
     let rows = sqlx::query(
-        "SELECT s.id, s.external_id, s.mode, s.archived, s.hidden, s.facts, s.agent_profile, s.owner_state, s.owner_name,
+        "SELECT s.id, s.external_id, s.mode, s.archived, (s.hidden OR s.external_id = ANY($7)) AS hidden, s.hidden AS hidden_by_hand, s.facts, s.agent_profile, s.owner_state, s.owner_name,
                 (SELECT count(*) FROM tickets t WHERE t.service_id = s.id AND t.state NOT LIKE 'closed_%' AND t.state <> 'merged') AS open,
                 (SELECT count(*) FROM tickets t WHERE t.service_id = s.id AND t.state = 'merged') AS merged,
                 (SELECT count(*) FROM tickets t WHERE t.service_id = s.id AND (t.state IN ('awaiting_approval','failed') OR (t.state = 'merged' AND t.remaining IS NOT NULL))) AS attention,
@@ -88,7 +110,7 @@ pub async fn page(
                    FROM runs r JOIN jobs j ON j.id = r.job_id JOIN tickets t ON t.id = j.ticket_id
                   WHERE t.service_id = s.id AND r.started_at > now() - interval '30 days') AS tokens
          FROM services s
-         WHERE s.external_id ILIKE $1 ESCAPE '\\' AND ($2 = 'all' OR s.mode = $2) AND ($5 OR NOT s.archived) AND ($6 OR NOT s.hidden)
+         WHERE s.external_id ILIKE $1 ESCAPE '\\' AND ($2 = 'all' OR s.mode = $2) AND ($5 OR NOT s.archived) AND ($6 OR NOT (s.hidden OR s.external_id = ANY($7)))
          ORDER BY s.archived, s.external_id LIMIT $3 OFFSET $4",
     )
     .bind(&pattern)
@@ -97,6 +119,7 @@ pub async fn page(
     .bind((page as i64 - 1) * per as i64)
     .bind(show_archived)
     .bind(show_hidden)
+    .bind(hidden_repos())
     .fetch_all(st.orch.pool())
     .await
     .unwrap_or_default();
@@ -229,6 +252,7 @@ pub async fn page(
         let mode: String = r.get("mode");
         let archived: bool = r.get("archived");
         let is_hidden: bool = r.get("hidden");
+        let hidden_by_hand: bool = r.get("hidden_by_hand");
         let status_pills = [(archived, "archived"), (is_hidden, "hidden")]
             .iter()
             .filter(|(on, _)| *on)
@@ -369,7 +393,12 @@ pub async fn page(
                 } else {
                     ("1", "Hide from list", "Keep this repository out of the list. It keeps working as before.")
                 };
-                format!("{import}<form method=\"post\" action=\"/services/{id}/hide\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"ret\" value=\"{here}\"><input type=\"hidden\" name=\"hide\" value=\"{to}\"><button class=\"btn small ghost\" title=\"{tip}\">{label}</button></form>", sess.csrf)
+                // a name in TASKLANE_HIDDEN_REPOS is changed in the setting, not with a button
+                if is_hidden && !hidden_by_hand {
+                    import
+                } else {
+                    format!("{import}<form method=\"post\" action=\"/services/{id}/hide\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"ret\" value=\"{here}\"><input type=\"hidden\" name=\"hide\" value=\"{to}\"><button class=\"btn small ghost\" title=\"{tip}\">{label}</button></form>", sess.csrf)
+                }
             },
             human_tokens(tokens),
             last.map(|s| format!("<span>active {}</span>", ago(s))).unwrap_or_else(|| "<span>no activity yet</span>".into()),
@@ -845,4 +874,19 @@ pub async fn set_profile(
         .execute(st.orch.pool())
         .await;
     back(f.ret.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hidden;
+
+    #[test]
+    fn the_hidden_setting_is_full_names_separated_by_commas() {
+        assert_eq!(parse_hidden(""), Vec::<String>::new());
+        assert_eq!(parse_hidden(" , ,"), Vec::<String>::new());
+        assert_eq!(
+            parse_hidden("acme/legacy, acme/sandbox ,,acme/old"),
+            vec!["acme/legacy", "acme/sandbox", "acme/old"]
+        );
+    }
 }

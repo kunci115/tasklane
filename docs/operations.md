@@ -219,6 +219,7 @@ The console covers everything a normal install needs. Environment variables are 
 | `TASKLANE_CHAT_CMD`, `TASKLANE_CHAT_ENV` | no | Chat plug-in (see "Chat"). |
 | `TASKLANE_BIND` | no | Listen address, default `127.0.0.1:8080` (`0.0.0.0:8080` in the image). |
 | `TASKLANE_PUBLIC_URL` | no | If it starts with `https://`, the session cookie is marked `Secure`. |
+| `TASKLANE_HIDDEN_REPOS` | no | Full repository names, separated by commas (`acme/legacy,acme/sandbox`), kept out of the Repositories list and the live map. Their tickets, runs and approvals go on as before; the Hide button does the same one repository at a time. Read once at start. |
 | `TASKLANE_DATA_DIR` | no | Git mirrors and worktrees, default `./data` (`/data` in the image). Keep it on a volume. |
 | `TASKLANE_JWT_SECRETS` | no | `name:secret,name:secret` (secrets of 16+ characters), one per app that embeds the report button. Without it the report endpoint refuses everyone. |
 | `TASKLANE_WORKERS` | no | Parallel workers, default 2. |

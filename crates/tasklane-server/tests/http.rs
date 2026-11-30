@@ -38,6 +38,9 @@ struct Env {
 }
 
 async fn env() -> Option<Env> {
+    // the repositories kept off the list and the map by the setting; read once, so set before any request
+    static HIDDEN: std::sync::Once = std::sync::Once::new();
+    HIDDEN.call_once(|| std::env::set_var("TASKLANE_HIDDEN_REPOS", "acme/hidden"));
     let Ok(url) = std::env::var("TASKLANE_TEST_DATABASE_URL") else {
         if std::env::var("TASKLANE_REQUIRE_DB").as_deref() == Ok("1") {
             panic!("TASKLANE_REQUIRE_DB=1 but TASKLANE_TEST_DATABASE_URL is not set");
@@ -654,11 +657,7 @@ async fn a_session_in_use_stays_alive_and_the_browser_can_save_the_token() {
     assert!(page.contains("autocomplete=\"current-password\""));
     let (st, h, _) = send(
         &e.app,
-        form(
-            "/login",
-            format!("username=tasklane&token={ADMIN}"),
-            None,
-        ),
+        form("/login", format!("username=tasklane&token={ADMIN}"), None),
     )
     .await;
     assert_eq!(st, StatusCode::SEE_OTHER);
@@ -2794,6 +2793,21 @@ async fn a_repository_can_be_hidden_from_the_list_and_brought_back() {
     assert!(st.is_redirection());
     let (_, _, back) = send(&e.app, get("/services", Some(e.cookie.clone()))).await;
     assert!(back.contains("org/repo"));
+}
+
+#[tokio::test]
+async fn repositories_on_the_hidden_list_stay_out_of_the_list_and_the_map() {
+    let Some(e) = env().await else { return };
+    sqlx::query("INSERT INTO services (kind, source, external_id, mode) VALUES ('repo','test','acme/hidden','full')")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, page) = send(&e.app, get("/services", Some(e.cookie.clone()))).await;
+    assert!(page.contains("org/repo") && !page.contains("acme/hidden"));
+    let (_, _, map) = send(&e.app, get("/map/data", Some(e.cookie.clone()))).await;
+    assert!(map.contains("org/repo") && !map.contains("acme/hidden"));
+    let (_, _, shown) = send(&e.app, get("/services?hidden=1", Some(e.cookie.clone()))).await;
+    assert!(shown.contains("acme/hidden") && !shown.contains("Show in list"));
 }
 
 #[tokio::test]
