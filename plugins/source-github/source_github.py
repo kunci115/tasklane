@@ -981,14 +981,16 @@ def op_detect_facts(params):
 
 
 def op_repo_url(params):
+    """The clone address, and the host it is on: the core fetches the modules of other repositories of the same owner
+    from that host with a token this plug-in made, and only when it is github.com."""
     svc = p_service(params)
     token = params.get("token")
     if token:
         if not isinstance(token, str):
             raise permanent("token must be a string")
         remember_secret(token)
-        return {"url": f"https://x-access-token:{token}@github.com/{svc}.git"}
-    return {"url": f"https://github.com/{svc}.git"}
+        return {"url": f"https://x-access-token:{token}@github.com/{svc}.git", "host": "github.com"}
+    return {"url": f"https://github.com/{svc}.git", "host": "github.com"}
 
 
 def op_mint_run_token(params):

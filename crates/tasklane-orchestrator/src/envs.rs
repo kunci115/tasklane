@@ -3,8 +3,11 @@
 //!
 //! The image is built outside the sandbox, in a builder container on an internal Docker network whose
 //! only way out is an allowlist proxy to the package index, from the dependency files of the base
-//! branch only, with no secret in it. It is committed as `tasklane-env/<repo>:<hash>`, where the hash
-//! covers the recipe, the base image and the file contents, so the same inputs give the same tag.
+//! branch only, with no secret in it. The one exception is a Go module that lives in another repository of the same
+//! owner: its download needs a read-only token, which the build reads from a file of the folder it is given and which
+//! is removed when the build ends and never reaches the image. The image is committed as
+//! `tasklane-env/<repo>:<hash>`, where the hash covers the recipe, the base image and the file contents, so the same
+//! inputs give the same tag.
 //! Off unless `TASKLANE_ENV_NETWORK` and `TASKLANE_ENV_PROXY` are set and a person turns a repository on.
 
 use std::collections::{BTreeMap, HashMap};
@@ -61,6 +64,9 @@ pub struct EnvConfig {
     pub recheck_secs: i64,
     /// A failed build is tried again after this long (a person can ask sooner).
     pub retry_failed_secs: i64,
+    /// A Go module of another repository of the same owner on GitHub is fetched with a read-only token of its own
+    /// (`TASKLANE_ENV_PRIVATE_MODULES`, on unless it says off).
+    pub private_modules: bool,
 }
 
 impl Default for EnvConfig {
@@ -75,6 +81,7 @@ impl Default for EnvConfig {
             check_every: Duration::from_secs(20),
             recheck_secs: 600,
             retry_failed_secs: 1800,
+            private_modules: true,
         }
     }
 }
@@ -105,6 +112,13 @@ impl EnvConfig {
                     .filter(|n| (30..=7200).contains(n))
                     .ok_or("TASKLANE_ENV_BUILD_SECS is a number of seconds from 30 to 7200")?,
             );
+        }
+        if let Some(v) = get("TASKLANE_ENV_PRIVATE_MODULES") {
+            c.private_modules = match v.to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "yes" => true,
+                "0" | "off" | "false" | "no" => false,
+                _ => return Err("TASKLANE_ENV_PRIVATE_MODULES is on or off".into()),
+            };
         }
         if let Some(v) = get("TASKLANE_ENV_MAX_GB") {
             let gb = v
@@ -161,6 +175,9 @@ pub struct Recipe {
     /// `KEY=VALUE` lines the committed image gets as `ENV`.
     pub env: Vec<String>,
     pub links: Vec<EnvLink>,
+    /// The repositories (`Owner/name`) the build reads with a read-only token of their own: the private Go modules.
+    /// Empty for nearly every repository.
+    pub private: Vec<String>,
 }
 
 /// The files read by name to work out a recipe: Python's and PHP's, which sit in the root.
@@ -200,6 +217,8 @@ pub struct Part {
     pub script: String,
     /// The command, made by this code and never taken from a repository, that runs the part's checks in the checkout.
     pub check: String,
+    /// The repositories (`Owner/name`) the part's downloads read with a read-only token of their own.
+    pub private: Vec<String>,
 }
 
 /// `dir` and `name` as a path in the repository: just `name` for the root.
@@ -287,6 +306,7 @@ fn add_parts(mut r: Recipe, parts: Vec<Part>) -> Recipe {
     for p in parts {
         r.files.extend(p.files);
         r.links.extend(p.links);
+        r.private.extend(p.private);
         r.script.push_str(&p.script);
         checks.push(p.check);
     }
@@ -307,10 +327,12 @@ fn parts_only(parts: Vec<Part>) -> Recipe {
         script: PARTS_HEADER.to_string(),
         env: vec![],
         links: vec![],
+        private: vec![],
     };
     for p in parts {
         r.files.extend(p.files);
         r.links.extend(p.links);
+        r.private.extend(p.private);
         r.script.push_str(&p.script);
     }
     if checks.len() == 1 {
@@ -357,12 +379,23 @@ pub fn assemble(
 
 /// The recipe for a repository, or the plain reason there is none. `names` are the entries at the root. Python or PHP
 /// decide the first part; a Go toolchain with the repository's modules and the Node projects (at the root, or in a
-/// directory up to two levels down) are added to it, or stand alone.
-/// Cost: O(n) in the dependency files (one pass each, see `check_requirements`, `envs_php::detect`, `envs_go::detect`
-/// and `envs_node::detect`) plus O(F) membership tests over the F root entries, a constant number of them.
+/// directory up to two levels down) are added to it, or stand alone. No Go module is fetched with a token (`detect_for`).
+/// Cost: see `detect_for`.
 pub fn detect(names: &[String], files: &BTreeMap<String, String>) -> Result<Recipe, String> {
+    detect_for("", names, files)
+}
+
+/// `detect` for a repository of `owner` on GitHub (an empty `owner`: for none): a Go module that lives in another
+/// repository of `owner` is fetched with a read-only token of its own, and the recipe lists those repositories.
+/// Cost: O(n) in the dependency files (one pass each, see `check_requirements`, `envs_php::detect`, `envs_go::detect_for`
+/// and `envs_node::detect`) plus O(F) membership tests over the F root entries, a constant number of them.
+pub fn detect_for(
+    owner: &str,
+    names: &[String],
+    files: &BTreeMap<String, String>,
+) -> Result<Recipe, String> {
     let mut parts = Vec::new();
-    parts.extend(crate::envs_go::detect(names, files));
+    parts.extend(crate::envs_go::detect_for(owner, names, files));
     parts.extend(crate::envs_node::detect(names, files));
     assemble(detect_main(names, files), parts)
 }
@@ -387,6 +420,7 @@ fn detect_main(names: &[String], files: &BTreeMap<String, String>) -> Result<Rec
                 "PYTHONDONTWRITEBYTECODE=1".into(),
             ],
             links: vec![],
+            private: vec![],
         });
     }
     if files.contains_key("composer.json") {
@@ -633,12 +667,95 @@ async fn build_in(
     Ok(size)
 }
 
-/// Build the image for `recipe` as `tag`. Always removes the builder container and its files.
+/// The value of the `Authorization` header that proves, to GitHub, who a token belongs to: HTTP basic with the user name
+/// GitHub documents for an App's installation token. Cost: O(|token|).
+fn basic_auth(token: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"))
+}
+
+/// The git configuration the downloads of private modules read (`GIT_CONFIG_GLOBAL`): for each repository, the header
+/// that proves who is asking, set for that repository's URL and for no other, so that a token reaches the repository it
+/// was made for and nothing else. The names are the ones `private_repo` made (letters, digits and `._-`), which is why
+/// they can be written as they are. Cost: O(P) for P repositories.
+fn gitconfig_text(tokens: &[(String, String)]) -> String {
+    let mut s = String::new();
+    for (repo, token) in tokens {
+        s.push_str(&format!(
+            "[http \"https://github.com/{repo}\"]\n\textraheader = \"AUTHORIZATION: basic {}\"\n",
+            basic_auth(token)
+        ));
+    }
+    s
+}
+
+/// `text` without any of the tokens, or the header made from one: what a failed build says goes to the card, to the audit
+/// log and to the logs, and a token must not. Cost: O(|text| * P) for P tokens.
+fn scrub(text: &str, tokens: &[(String, String)]) -> String {
+    let mut out = text.to_string();
+    for (_, token) in tokens {
+        for secret in [token.clone(), basic_auth(token)] {
+            if !secret.is_empty() {
+                out = out.replace(&secret, "***");
+            }
+        }
+    }
+    out
+}
+
+/// The host of a URL like `https://x-access-token:secret@github.com/owner/repo.git`, in lower case: after any user and
+/// before any port. None for a URL that is not http or https. Cost: O(|url|).
+fn host_of(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// Write the file of tokens into the folder the builder is given, readable by its owner only, in a folder of its own.
+/// Cost: O(P) for P repositories.
+fn write_tokens(dir: &Path, tokens: &[(String, String)]) -> std::io::Result<()> {
+    use std::io::Write;
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    if let Some(bad) = tokens.iter().find(|(r, _)| !crate::envs_go::plain_repo(r)) {
+        return Err(std::io::Error::other(format!(
+            "{} is not a repository name",
+            bad.0
+        )));
+    }
+    let file = dir.join(crate::envs_go::GIT_AUTH_FILE);
+    let folder = file.parent().unwrap_or(dir);
+    std::fs::create_dir_all(folder)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)?;
+        f.write_all(gitconfig_text(tokens).as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&file, gitconfig_text(tokens))
+    }
+}
+
+/// Build the image for `recipe` as `tag`. Always removes the builder container and its files, the tokens among them; what
+/// a failure says is cleaned of them.
 async fn build(
     cfg: &EnvConfig,
     data_dir: &Path,
     tag: &str,
     recipe: &Recipe,
+    tokens: &[(String, String)],
 ) -> Result<u64, String> {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -659,7 +776,8 @@ async fn build(
             }
             std::fs::write(dir.join(n), t)?;
         }
-        std::fs::write(dir.join("build.sh"), &recipe.script)
+        std::fs::write(dir.join("build.sh"), &recipe.script)?;
+        write_tokens(&dir, tokens)
     })();
     let result = match written {
         Ok(()) => build_in(cfg, &dir, &name, tag, recipe).await,
@@ -667,7 +785,7 @@ async fn build(
     };
     let _ = docker(&cfg.docker_bin, &["rm", "-f", &name], QUICK).await;
     let _ = std::fs::remove_dir_all(&dir);
-    result
+    result.map_err(|why| scrub(&why, tokens))
 }
 
 /// What a developer run uses for a repository.
@@ -812,18 +930,31 @@ impl Orchestrator {
                 self.cfg.call_timeout,
             )
             .await?;
+        let host = url
+            .get("host")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase);
         let url = url
             .get("url")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::BadOutput("repo_url without url".into()))?
             .to_string();
+        // the owner whose other repositories a Go module may live in: only for a repository on GitHub, because a token
+        // of this source is sent to github.com and to no other host
+        let owner = if cfg.private_modules
+            && host.or_else(|| host_of(&url)).as_deref() == Some("github.com")
+        {
+            service.split('/').next().unwrap_or("")
+        } else {
+            ""
+        };
         let base = crate::branch::wanted_base(profile, facts);
         let (sha, names, files) = self
             .ws
             .read_root(service, &url, &base, &recipe_files(), &discover_files())
             .await?;
 
-        let recipe = match detect(&names, &files) {
+        let recipe = match detect_for(owner, &names, &files) {
             Ok(r) => r,
             Err(why) => {
                 self.env_set(id, "unsupported", None, Some(&why), &sha, None)
@@ -859,7 +990,11 @@ impl Orchestrator {
             return Ok(());
         }
         let started = std::time::Instant::now();
-        match build(cfg, &self.cfg.data_dir, &tag, &recipe).await {
+        let built = match self.module_tokens(&recipe.private).await {
+            Ok(tokens) => build(cfg, &self.cfg.data_dir, &tag, &recipe, &tokens).await,
+            Err(why) => Err(why),
+        };
+        match built {
             Ok(size) => {
                 self.env_set(
                     id,
@@ -890,6 +1025,32 @@ impl Orchestrator {
             }
         }
         Ok(())
+    }
+
+    /// A read-only token for each of `repos` (`Owner/name`), one each, so that no token reaches another repository than
+    /// the one it was made for. Asked for only when an image has to be built, which is rare, and only when a Go module of
+    /// the repository lives in another repository of its owner. Cost: P calls to the plug-in for P repositories, at most
+    /// `MAX_PRIVATE`, each one signature and one request; none for nearly every repository.
+    async fn module_tokens(&self, repos: &[String]) -> Result<Vec<(String, String)>, String> {
+        let mut out = Vec::with_capacity(repos.len());
+        for repo in repos {
+            let made = self
+                .source
+                .call(
+                    "mint_run_token",
+                    json!({"service": repo, "permissions": ["contents:read"], "ttl_secs": self.cfg.token_ttl_secs}),
+                    self.cfg.call_timeout,
+                )
+                .await
+                .map_err(|e| format!("the GitHub App cannot read {repo}, which a go.mod requires: {e}"))?;
+            let token = made
+                .get("token")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| format!("no token came back for {repo}"))?;
+            out.push((repo.clone(), token.to_string()));
+        }
+        Ok(out)
     }
 
     async fn env_set(
@@ -1204,17 +1365,35 @@ mod tests {
             &BTreeMap::from([("requirements.txt".to_string(), "fastapi\n".to_string())]),
         )
         .unwrap();
+        let go_module = detect(
+            &names(&["api"]),
+            &BTreeMap::from([
+                (
+                    "api/go.mod".to_string(),
+                    "module example/api\n\ngo 1.22\n\nrequire github.com/lib/pq v1.10.9\n"
+                        .to_string(),
+                ),
+                (
+                    "api/go.sum".to_string(),
+                    "github.com/lib/pq v1.10.9 h1:abc=\ngithub.com/lib/pq v1.10.9/go.mod h1:def=\n"
+                        .to_string(),
+                ),
+            ]),
+        )
+        .unwrap();
         let got = [
             ("python", dep_hash(&python, "sha256:base")),
             ("python+node", dep_hash(&python_front, "sha256:base")),
             ("node", dep_hash(&node_root, "sha256:base")),
             ("php", dep_hash(&php, "sha256:base")),
+            ("go", dep_hash(&go_module, "sha256:base")),
         ];
         let want = [
             ("python", "eacfd6e8b6cb4adf"),
             ("python+node", "795a5b8afec45bb6"),
             ("node", "aefb3ad1cf16ea76"),
             ("php", "e8f28c2503bbe973"),
+            ("go", "495a4404cf3e8ed4"),
         ];
         for ((lang, hash), (wlang, whash)) in got.iter().zip(want.iter()) {
             assert_eq!(lang, wlang);
@@ -1237,6 +1416,7 @@ mod tests {
             script: "set -eu\necho python\n".into(),
             env: vec!["PYTHONDONTWRITEBYTECODE=1".into()],
             links: vec![],
+            private: vec![],
         }
     }
 
@@ -1454,5 +1634,199 @@ mod tests {
             assert!(!safe_dir(bad), "{bad}");
         }
         assert!(!safe_dir(&"a".repeat(101)));
+    }
+
+    fn tokens() -> Vec<(String, String)> {
+        vec![
+            ("org/shared".to_string(), "ghs_abc".to_string()),
+            ("org/other".to_string(), "ghs_def".to_string()),
+        ]
+    }
+
+    #[test]
+    fn each_repository_gets_the_header_of_its_own_token_for_its_own_address() {
+        assert_eq!(basic_auth("ghs_abc"), "eC1hY2Nlc3MtdG9rZW46Z2hzX2FiYw==");
+        let text = gitconfig_text(&tokens());
+        assert_eq!(
+            text,
+            "[http \"https://github.com/org/shared\"]\n\textraheader = \"AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46Z2hzX2FiYw==\"\n[http \"https://github.com/org/other\"]\n\textraheader = \"AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46Z2hzX2RlZg==\"\n"
+        );
+        assert!(gitconfig_text(&[]).is_empty());
+    }
+
+    /// What git itself makes of the file: a request to a repository gets that repository's header, and a request to
+    /// another repository, to a repository whose name only starts the same way, or to another host gets none.
+    #[test]
+    fn git_sends_a_header_to_the_repository_it_was_made_for_and_to_no_other_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gitconfig");
+        std::fs::write(&file, gitconfig_text(&tokens())).unwrap();
+        let sent = |url: &str| -> String {
+            let o = std::process::Command::new("git")
+                .arg("config")
+                .arg("--file")
+                .arg(&file)
+                .args(["--get-urlmatch", "http.extraheader", url])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let shared = "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46Z2hzX2FiYw==";
+        let other = "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46Z2hzX2RlZg==";
+        // the requests git makes to a repository (smart HTTP), and the address Go gives it
+        for url in [
+            "https://github.com/org/shared",
+            "https://github.com/org/shared/info/refs?service=git-upload-pack",
+            "https://github.com/org/shared/git-upload-pack",
+        ] {
+            assert_eq!(sent(url), shared, "{url}");
+        }
+        assert_eq!(sent("https://github.com/org/other/info/refs"), other);
+        for url in [
+            "https://github.com/org/shared2/info/refs",
+            "https://github.com/org/sharedx",
+            "https://github.com/org/third/info/refs",
+            "https://github.com/other/shared/info/refs",
+            "https://github.com/org",
+            "https://gitlab.com/org/shared/info/refs",
+            "https://evil.example/org/shared/info/refs",
+            "http://github.com/org/shared/info/refs",
+        ] {
+            assert_eq!(sent(url), "", "{url}");
+        }
+    }
+
+    #[test]
+    fn what_a_failed_build_says_has_no_token_in_it() {
+        let t = tokens();
+        let said = format!(
+            "fatal: unable to access: Authorization: basic {} was refused for ghs_abc; ghs_def too",
+            basic_auth("ghs_abc")
+        );
+        let clean = scrub(&said, &t);
+        assert_eq!(
+            clean,
+            "fatal: unable to access: Authorization: basic *** was refused for ***; *** too"
+        );
+        assert_eq!(scrub("nothing to hide", &t), "nothing to hide");
+        assert_eq!(scrub("anything", &[]), "anything");
+        // an empty token does not turn every gap into a mask
+        assert_eq!(scrub("abc", &[("o/r".into(), String::new())]), "abc");
+    }
+
+    #[test]
+    fn the_host_of_a_repository_is_read_from_its_address() {
+        for (url, host) in [
+            (
+                "https://x-access-token:ghs_abc@github.com/org/repo.git",
+                Some("github.com"),
+            ),
+            ("https://github.com/org/repo.git", Some("github.com")),
+            ("https://GitHub.com:443/org/repo.git", Some("github.com")),
+            (
+                "http://user@gitlab.example.com:8080/g/p.git",
+                Some("gitlab.example.com"),
+            ),
+            (
+                "https://github.com.evil.example/org/repo.git",
+                Some("github.com.evil.example"),
+            ),
+            (
+                "https://evil.example/@github.com/org/repo.git",
+                Some("evil.example"),
+            ),
+            ("file:///srv/remote/org/repo.git", None),
+            ("git@github.com:org/repo.git", None),
+            ("https:///org/repo.git", None),
+            ("", None),
+        ] {
+            assert_eq!(host_of(url).as_deref(), host, "{url}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_of_tokens_can_be_read_by_its_owner_only_and_only_when_there_are_tokens() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        write_tokens(dir.path(), &[]).unwrap();
+        assert!(!dir.path().join(".tl").exists());
+        write_tokens(dir.path(), &tokens()).unwrap();
+        let file = dir.path().join(crate::envs_go::GIT_AUTH_FILE);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(file.parent().unwrap()), 0o700);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            gitconfig_text(&tokens())
+        );
+        // never over a file that is there, and never for a name that is not a repository
+        assert!(write_tokens(dir.path(), &tokens()).is_err());
+        let other = tempfile::tempdir().unwrap();
+        for bad in ["org/x\"]\n[core]\n\tpager = id", "../x", "org", "o rg/x"] {
+            let e = write_tokens(other.path(), &[(bad.to_string(), "t".to_string())]).unwrap_err();
+            assert!(e.to_string().contains("not a repository name"), "{bad}");
+        }
+        assert!(!other.path().join(".tl").exists());
+    }
+
+    #[test]
+    fn private_modules_are_on_unless_they_are_turned_off() {
+        let on = |v: Option<&str>| {
+            let mut m = HashMap::new();
+            if let Some(v) = v {
+                m.insert("TASKLANE_ENV_PRIVATE_MODULES".to_string(), v.to_string());
+            }
+            EnvConfig::from_vars(&m).map(|c| c.private_modules)
+        };
+        assert_eq!(on(None), Ok(true));
+        for v in ["1", "on", "TRUE", "Yes"] {
+            assert_eq!(on(Some(v)), Ok(true), "{v}");
+        }
+        for v in ["0", "off", "False", "no"] {
+            assert_eq!(on(Some(v)), Ok(false), "{v}");
+        }
+        assert!(on(Some("maybe")).unwrap_err().contains("on or off"));
+        assert!(EnvConfig::default().private_modules);
+    }
+
+    #[test]
+    fn a_go_repository_with_private_modules_is_a_recipe_that_says_which_and_one_without_is_as_before(
+    ) {
+        let f = BTreeMap::from([
+            (
+                "go.mod".to_string(),
+                "module x\ngo 1.22\nrequire github.com/org/shared v1.2.3\n".to_string(),
+            ),
+            (
+                "go.sum".to_string(),
+                "github.com/org/shared v1.2.3 h1:a=\n".to_string(),
+            ),
+        ]);
+        let n = names(&["go.mod", "go.sum"]);
+        let r = detect_for("org", &n, &f).unwrap();
+        assert_eq!(
+            (r.language, r.private.clone()),
+            ("go", vec!["org/shared".to_string()])
+        );
+        // what a recipe says is part of the tag: the same files for another owner, or with the setting off, are another build
+        let plain = detect_for("", &n, &f).unwrap();
+        assert!(plain.private.is_empty());
+        assert_ne!(dep_hash(&r, "base"), dep_hash(&plain, "base"));
+        assert_eq!(detect(&n, &f).unwrap(), plain);
+        // with Node next to it, and with Python first, the repositories come along
+        let mut g = f.clone();
+        g.insert("web/package.json".into(), MANIFEST.into());
+        g.insert("web/package-lock.json".into(), LOCK.into());
+        assert_eq!(
+            detect_for("org", &n, &g).unwrap().private,
+            vec!["org/shared".to_string()]
+        );
+        g.insert("requirements.txt".into(), "fastapi\n".into());
+        let both = detect_for("org", &names(&["go.mod", "tests", "requirements.txt"]), &g).unwrap();
+        assert_eq!(
+            (both.language, both.private),
+            ("python+go+node", vec!["org/shared".to_string()])
+        );
     }
 }

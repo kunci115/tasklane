@@ -5,10 +5,15 @@
 //!
 //! The modules are fetched from `go.sum`: Go checks every download against the hashes the repository committed, so the
 //! checksum database is not consulted (`GOSUMDB=off`) and the build reaches three hosts only: `go.dev` (which sends the
-//! toolchain on to `dl.google.com`) and `proxy.golang.org`. A module that is not on the public proxy (a private one) or
-//! that is replaced by a directory of the checkout is refused now, in words, instead of failing halfway. The toolchain is
-//! never downloaded by Go itself (`GOTOOLCHAIN=local`): a `go.mod` that asks for a newer one than this build knows is
-//! refused with the version it needs.
+//! toolchain on to `dl.google.com`) and `proxy.golang.org`. A module that is replaced by a directory of the checkout is
+//! refused now, in words, instead of failing halfway. The toolchain is never downloaded by Go itself
+//! (`GOTOOLCHAIN=local`): a `go.mod` that asks for a newer one than this build knows is refused with the version it
+//! needs.
+//!
+//! A module that lives in another repository of the same owner (`github.com/Owner/shared`) is private as far as the
+//! public proxy is concerned. Those are fetched from GitHub itself with a read-only token of their own, one for each
+//! repository, that the build reads from a file it is given and that never reaches the image (docs/design/09, section 9).
+//! `go.sum` still decides what is accepted: a download whose hash is not the one the repository committed is refused.
 //!
 //! The developer's sandbox cannot run a program from `/tmp` or from its home directory (both are mounted `noexec`), and
 //! `go test` runs the test binaries it builds, so the check keeps Go's temporary files and build cache in `/work/.tl-go`,
@@ -16,7 +21,7 @@
 //! (`//go:embed all:dist`) does not compile in a checkout that has not built it, so the check gives such a directory a
 //! placeholder for the length of the run, as CI does by hand.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::envs::{join_path, safe_dir, Part};
 
@@ -28,6 +33,13 @@ pub const GO_CHECK: &str = "/opt/env/bin/go-check";
 
 /// At most this many modules go into one environment; a repository with more is said to have too many.
 const MAX_MODULES: usize = 6;
+
+/// At most this many repositories of the owner may be fetched with a token of their own for one environment.
+const MAX_PRIVATE: usize = 8;
+
+/// Where the git configuration that holds the tokens is, relative to the folder the builder is given (`/deps`). It starts
+/// with a dot, which `safe_dir` never lets a repository's own directory do, so no file of a repository can be this one.
+pub const GIT_AUTH_FILE: &str = ".tl/gitconfig";
 
 const MAX_MOD: usize = 200_000;
 const MAX_SUM: usize = 4_000_000;
@@ -85,12 +97,14 @@ fn version(text: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-/// What a `go.mod` says that matters here: the newest Go it asks for (the `go` and the `toolchain` lines) and how many
-/// modules it requires. Refuses a module that is replaced by a directory, which the build cannot have.
+/// What a `go.mod` says that matters here: the newest Go it asks for (the `go` and the `toolchain` lines), how many
+/// modules it requires and which (the modules it requires and the ones it is replaced by: what a download fetches).
+/// Refuses a module that is replaced by a directory, which the build cannot have.
 #[derive(Debug, PartialEq, Eq)]
 struct GoMod {
     needs: (u32, u32, u32),
     requires: usize,
+    modules: Vec<String>,
 }
 
 /// Cost: O(|text|), one pass over the lines, bounded at 200 KB.
@@ -102,6 +116,7 @@ fn parse_go_mod(path: &str, text: &str) -> Result<GoMod, String> {
     let mut go = (1, 16, 0);
     let mut toolchain: Option<(u32, u32, u32)> = None;
     let mut requires = 0usize;
+    let mut modules: Vec<String> = Vec::new();
     let mut block: Option<&'static str> = None;
     for raw in text.lines() {
         let line = raw.split("//").next().unwrap_or("").trim();
@@ -134,7 +149,12 @@ fn parse_go_mod(path: &str, text: &str) -> Result<GoMod, String> {
                     .ok_or_else(|| format!("{path} has a go line this build cannot read"))?;
             }
             "toolchain" => toolchain = version(rest).or(toolchain),
-            "require" => requires += 1,
+            "require" => {
+                requires += 1;
+                if let Some(m) = rest.split_whitespace().next() {
+                    modules.push(m.trim_matches('"').to_string());
+                }
+            }
             "replace" => {
                 let target = rest
                     .split_once("=>")
@@ -151,6 +171,9 @@ fn parse_go_mod(path: &str, text: &str) -> Result<GoMod, String> {
                         "{path} replaces a module with a directory of the checkout; that is not supported yet"
                     ));
                 }
+                if !target.is_empty() {
+                    modules.push(target.to_string());
+                }
             }
             _ => {}
         }
@@ -158,13 +181,60 @@ fn parse_go_mod(path: &str, text: &str) -> Result<GoMod, String> {
     Ok(GoMod {
         needs: go.max(toolchain.unwrap_or(go)),
         requires,
+        modules,
     })
+}
+
+/// A repository name GitHub allows, and one that is safe to write into a script, a path and a configuration file: letters,
+/// digits, dots, underscores and hyphens, not `.` or `..`, and not ending in `.git`. Cost: O(|name|).
+fn repo_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && name != "."
+        && name != ".."
+        && !name.ends_with(".git")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// An owner GitHub allows: letters, digits and hyphens. Cost: O(|owner|).
+fn owner_ok(owner: &str) -> bool {
+    !owner.is_empty()
+        && owner.len() <= 39
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Whether `repo` is `Owner/name` the way `private_repo` makes it. Cost: O(|repo|).
+pub(crate) fn plain_repo(repo: &str) -> bool {
+    matches!(repo.split_once('/'), Some((o, n)) if owner_ok(o) && repo_name_ok(n))
+}
+
+/// `Owner/name` when `module` lives in a repository of `owner` on GitHub: `github.com/Owner/name`, with or without a major
+/// version or a directory after it. The owner is compared without regard to case and kept as the module path spells it
+/// (Go matches paths exactly); an owner or a name GitHub would not have is not one. Cost: O(|module|).
+fn private_repo(owner: &str, module: &str) -> Option<String> {
+    let mut parts = module.split('/');
+    let (host, o, name) = (parts.next()?, parts.next()?, parts.next()?);
+    if host != "github.com"
+        || !owner_ok(owner)
+        || !o.eq_ignore_ascii_case(owner)
+        || !repo_name_ok(name)
+    {
+        return None;
+    }
+    Some(format!("{o}/{name}"))
 }
 
 /// Run in the builder, as root, in a shell of its own so that what it exports goes no further. `@SHA_AMD64@`,
 /// `@SHA_ARM64@` and `@VERSION@` come from the table above, `@DOWNLOADS@` is one `go mod download` per module that
 /// requires anything, and `@MODULES@` the directories the check goes through: names that `safe_dir` accepted, which
-/// is what makes them safe to write into a script.
+/// is what makes them safe to write into a script. `@PRIVATE_ENV@` and `@VCS_CLEAN@` are empty unless a module is
+/// fetched from GitHub with a token: then the first names those repositories (`GOPRIVATE`, so Go does not ask the public
+/// proxy about them and goes to GitHub) and the file of tokens (`GIT_CONFIG_GLOBAL`, which only the downloads see), and
+/// the second removes Go's clones of them, history included, so that only the modules themselves stay in the image.
 const INSTALL: &str = r##"# Go: the toolchain of the version and checksum this build pins, then the modules of every go.sum
 (
 export NODE_USE_ENV_PROXY=1
@@ -195,7 +265,7 @@ rm -rf /tmp/gotool
 export PATH=/opt/env/go/bin:$PATH GOROOT=/opt/env/go GOMODCACHE=/opt/env/gomod GOPATH=/tmp/gopath GOFLAGS=-mod=readonly GOSUMDB=off GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0
 GOCACHE=/opt/env/gocache GOPROXY=off go build std
 export GOCACHE=/tmp/gocache GOPROXY=https://proxy.golang.org
-@DOWNLOADS@rm -rf /tmp/gopath /tmp/gocache
+@PRIVATE_ENV@@DOWNLOADS@@VCS_CLEAN@rm -rf /tmp/gopath /tmp/gocache
 )
 cat > /opt/env/bin/go-check <<'CHECK'
 #!/bin/sh
@@ -244,9 +314,15 @@ chmod a+rx /opt/env/bin/go-check
 
 /// The Go part of a repository, if it has a `go.mod`: None when it has none, else the part to build or the plain reason
 /// it cannot be. All the repository's modules (the root, `api/`, `tools/extract/`) are one part: one toolchain, one
-/// module cache, one check. Cost: O(M log M + n) for M modules and n bytes of `go.mod` and `go.sum` files (one pass
-/// each, bounded at 200 KB and 4 MB), for at most `MAX_MODULES` modules.
-pub fn detect(_names: &[String], files: &BTreeMap<String, String>) -> Option<Result<Part, String>> {
+/// module cache, one check. A module that lives in another repository of `owner` on GitHub is fetched from GitHub with a
+/// read-only token of its own, which the part records in `private` (an empty `owner` means there are none).
+/// Cost: O(M log M + n + P log P) for M modules, n bytes of `go.mod` and `go.sum` files (one pass each, bounded at 200 KB
+/// and 4 MB) and P private repositories, for at most `MAX_MODULES` modules and `MAX_PRIVATE` repositories.
+pub fn detect_for(
+    owner: &str,
+    _names: &[String],
+    files: &BTreeMap<String, String>,
+) -> Option<Result<Part, String>> {
     let depth = |d: &str| {
         if d.is_empty() {
             0
@@ -266,10 +342,10 @@ pub fn detect(_names: &[String], files: &BTreeMap<String, String>) -> Option<Res
         return None;
     }
     dirs.sort_by(|a, b| depth(a).cmp(&depth(b)).then(a.cmp(b)));
-    Some(plan(&dirs, files))
+    Some(plan(owner, &dirs, files))
 }
 
-fn plan(dirs: &[&str], files: &BTreeMap<String, String>) -> Result<Part, String> {
+fn plan(owner: &str, dirs: &[&str], files: &BTreeMap<String, String>) -> Result<Part, String> {
     if dirs.len() > MAX_MODULES {
         return Err(format!(
             "the repository has {} Go modules; at most {MAX_MODULES} are prepared",
@@ -280,6 +356,7 @@ fn plan(dirs: &[&str], files: &BTreeMap<String, String>) -> Result<Part, String>
     let mut kept: Vec<(String, String)> = Vec::new();
     let mut downloads = String::new();
     let mut modules: Vec<&str> = Vec::new();
+    let mut private: BTreeSet<String> = BTreeSet::new();
     for dir in dirs {
         if !safe_dir(dir) {
             let shown: String = dir.chars().take(40).collect();
@@ -293,6 +370,7 @@ fn plan(dirs: &[&str], files: &BTreeMap<String, String>) -> Result<Part, String>
         };
         let m = parse_go_mod(&mod_path, text)?;
         needs = needs.max(m.needs);
+        private.extend(m.modules.iter().filter_map(|x| private_repo(owner, x)));
         kept.push((mod_path, text.clone()));
         if m.requires > 0 {
             let sum_path = join_path(dir, "go.sum");
@@ -314,12 +392,32 @@ fn plan(dirs: &[&str], files: &BTreeMap<String, String>) -> Result<Part, String>
         }
         modules.push(if dir.is_empty() { "." } else { dir });
     }
+    if private.len() > MAX_PRIVATE {
+        return Err(format!(
+            "the go.mod files require modules of {} repositories of {owner}; at most {MAX_PRIVATE} are prepared",
+            private.len()
+        ));
+    }
     let tc = pick(needs)?;
+    let (private_env, vcs_clean) = if private.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let patterns: Vec<String> = private.iter().map(|r| format!("github.com/{r}")).collect();
+        (
+            format!(
+                "export GOPRIVATE={} GIT_CONFIG_GLOBAL=/deps/{GIT_AUTH_FILE} GIT_TERMINAL_PROMPT=0\n",
+                patterns.join(",")
+            ),
+            "rm -rf /opt/env/gomod/cache/vcs\n".to_string(),
+        )
+    };
     let script = INSTALL
         .replace("@VERSION@", tc.version)
         .replace("@SHA_AMD64@", tc.amd64)
         .replace("@SHA_ARM64@", tc.arm64)
+        .replace("@PRIVATE_ENV@", &private_env)
         .replace("@DOWNLOADS@", &downloads)
+        .replace("@VCS_CLEAN@", &vcs_clean)
         .replace("@MODULES@", &modules.join(" "));
     Ok(Part {
         kind: "go",
@@ -328,6 +426,7 @@ fn plan(dirs: &[&str], files: &BTreeMap<String, String>) -> Result<Part, String>
         links: vec![],
         script,
         check: GO_CHECK.into(),
+        private: private.into_iter().collect(),
     })
 }
 
@@ -337,6 +436,11 @@ mod tests {
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// No module is fetched with a token.
+    fn detect(names: &[String], files: &BTreeMap<String, String>) -> Option<Result<Part, String>> {
+        detect_for("", names, files)
     }
 
     const API_MOD: &str = "module example/api\n\ngo 1.22\n\nrequire (\n\tgithub.com/golang-jwt/jwt/v5 v5.2.2\n\tgithub.com/lib/pq v1.10.9\n\tgolang.org/x/crypto v0.24.0\n)\n";
@@ -378,7 +482,12 @@ mod tests {
             m,
             GoMod {
                 needs: (1, 22, 0),
-                requires: 3
+                requires: 3,
+                modules: vec![
+                    "github.com/golang-jwt/jwt/v5".into(),
+                    "github.com/lib/pq".into(),
+                    "golang.org/x/crypto".into()
+                ]
             }
         );
         // the toolchain line can ask for more than the go line, a require on one line counts, comments are ignored
@@ -391,7 +500,8 @@ mod tests {
             m,
             GoMod {
                 needs: (1, 24, 2),
-                requires: 1
+                requires: 1,
+                modules: vec!["a/b".into()]
             }
         );
         // a module with no go line, and one with nothing to download
@@ -595,5 +705,185 @@ mod tests {
         assert!(p.script.contains("go test ./..."));
         // the placeholders of a directory that is embedded and not in the checkout are removed again
         assert!(p.script.contains("rm -rf \"$p\""));
+    }
+
+    const SHARED_MOD: &str = "module example/api\n\ngo 1.22\n\nrequire (\n\tgithub.com/lib/pq v1.10.9\n\tgithub.com/org/shared v1.2.3\n\tgithub.com/org/other/v2 v2.0.1 // indirect\n\tgithub.com/stranger/lib v1.0.0\n)\n\nreplace github.com/x/y => github.com/org/fork v1.0.0\n";
+
+    #[test]
+    fn a_module_of_another_repository_of_the_owner_is_the_only_kind_that_gets_a_token() {
+        let some = |m: &str| private_repo("org", m);
+        assert_eq!(some("github.com/org/shared").as_deref(), Some("org/shared"));
+        // a major version, a directory, a package: the repository is the same
+        assert_eq!(
+            some("github.com/org/shared/v2").as_deref(),
+            Some("org/shared")
+        );
+        assert_eq!(
+            some("github.com/org/shared/sub/pkg").as_deref(),
+            Some("org/shared")
+        );
+        // the owner is compared without regard to case and kept the way the module path spells it, because Go matches exactly
+        assert_eq!(
+            private_repo("Org", "github.com/org/shared").as_deref(),
+            Some("org/shared")
+        );
+        assert_eq!(
+            private_repo("org", "github.com/ORG/Shared").as_deref(),
+            Some("ORG/Shared")
+        );
+        for not in [
+            "github.com/stranger/shared", // somebody else's
+            "github.com/orgs/shared",
+            "gitlab.com/org/shared", // another host
+            "github.com.evil.example/org/shared",
+            "GitHub.com/org/shared",
+            "github.com/org",
+            "github.com",
+            "golang.org/x/crypto",
+            "github.com/org/..",
+            "github.com/org/.",
+            "github.com/org/x.git",
+            "github.com/org/a;b",
+            "github.com/org/a b",
+            "github.com/org/$(id)",
+            "github.com/org/a,b",
+            "github.com/org/*",
+        ] {
+            assert_eq!(some(not), None, "{not}");
+        }
+        // nobody's repositories when there is no owner, or an owner GitHub would not have
+        for owner in ["", "o rg", "org/x", "o*", "-x\n"] {
+            assert_eq!(
+                private_repo(owner, "github.com/org/shared"),
+                None,
+                "{owner}"
+            );
+        }
+        assert_eq!(
+            private_repo("org", &format!("github.com/org/{}", "a".repeat(101))),
+            None
+        );
+        assert!(plain_repo("org/shared") && plain_repo("Org-1/a.b_c"));
+        for bad in [
+            "",
+            "org",
+            "org/",
+            "/shared",
+            "org/shared/x",
+            "org/..",
+            "o rg/x",
+            "org/a;b",
+            "org/x\n",
+        ] {
+            assert!(!plain_repo(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_go_mod_lists_the_modules_it_requires_and_the_ones_it_is_replaced_by() {
+        let m = parse_go_mod("go.mod", SHARED_MOD).unwrap();
+        assert_eq!(
+            m.modules,
+            vec![
+                "github.com/lib/pq",
+                "github.com/org/shared",
+                "github.com/org/other/v2",
+                "github.com/stranger/lib",
+                "github.com/org/fork"
+            ]
+        );
+        // a require on one line, a quoted path, a replace in a block with versions on both sides
+        let m = parse_go_mod(
+            "go.mod",
+            "module x\ngo 1.22\nrequire \"a.example/b\" v1.0.0\nreplace (\n\ta.example/c v1.0.0 => b.example/d v1.1.0\n)\n",
+        )
+        .unwrap();
+        assert_eq!(m.modules, vec!["a.example/b", "b.example/d"]);
+    }
+
+    #[test]
+    fn the_repositories_that_need_a_token_are_named_to_the_build_and_to_nothing_else() {
+        let f = files(&[("go.mod", SHARED_MOD), ("go.sum", SUM)]);
+        let p = detect_for("org", &names(&[]), &f).unwrap().unwrap();
+        assert_eq!(
+            p.private,
+            vec!["org/fork", "org/other", "org/shared"],
+            "sorted, once each"
+        );
+        let s = &p.script;
+        assert!(
+            s.contains("export GOPRIVATE=github.com/org/fork,github.com/org/other,github.com/org/shared GIT_CONFIG_GLOBAL=/deps/.tl/gitconfig GIT_TERMINAL_PROMPT=0\n"),
+            "{s}"
+        );
+        // after the toolchain is in, before the downloads that need it, and gone with the shell that ran them
+        let export = s.find("export GOPRIVATE").unwrap();
+        assert!(s.find("tar -C /opt/env -xzf").unwrap() < export);
+        assert!(export < s.find("go mod download").unwrap());
+        assert!(
+            s.find("go mod download").unwrap() < s.find("rm -rf /opt/env/gomod/cache/vcs").unwrap()
+        );
+        assert!(s.contains("rm -rf /opt/env/gomod/cache/vcs\nrm -rf /tmp/gopath /tmp/gocache\n)"));
+        // no placeholder is left, and the script names no token and no host but the two it always named
+        for token in ["@PRIVATE_ENV@", "@VCS_CLEAN@", "@DOWNLOADS@", "@MODULES@"] {
+            assert!(!s.contains(token), "{token}");
+        }
+        assert!(!s.contains("https://github.com"), "{s}");
+        // nobody's repositories when there is no owner, or an owner this go.mod has no module of, get none; another owner's
+        // are those of that owner and nobody else's
+        for owner in ["", "nobody"] {
+            let q = detect_for(owner, &names(&[]), &f).unwrap().unwrap();
+            assert!(
+                !q.script.contains("GOPRIVATE") && !q.script.contains("GIT_CONFIG"),
+                "{owner}"
+            );
+            assert!(!q.script.contains("cache/vcs"));
+        }
+        assert_eq!(
+            detect_for("stranger", &names(&[]), &f)
+                .unwrap()
+                .unwrap()
+                .private,
+            vec!["stranger/lib"]
+        );
+    }
+
+    #[test]
+    fn a_build_without_private_modules_is_the_script_it_always_was() {
+        let p = detect(&names(&["api", "tools"]), &monorepo())
+            .unwrap()
+            .unwrap();
+        assert!(p.private.is_empty());
+        assert!(
+            p.script.contains("GOPROXY=https://proxy.golang.org\n(cd \"/deps/api\" && go mod download)\n(cd \"/deps/tools/extract\" && go mod download)\nrm -rf /tmp/gopath /tmp/gocache\n)\n"),
+            "{}",
+            p.script
+        );
+        assert!(!p.script.contains("GOPRIVATE") && !p.script.contains("GIT_"));
+    }
+
+    #[test]
+    fn more_repositories_than_the_build_prepares_are_said() {
+        let mut m = String::from("module x\ngo 1.22\n");
+        for i in 0..=MAX_PRIVATE {
+            m.push_str(&format!("require github.com/org/lib{i} v1.0.0\n"));
+        }
+        let f = files(&[("go.mod", &m), ("go.sum", SUM)]);
+        let e = detect_for("org", &names(&[]), &f).unwrap().unwrap_err();
+        assert!(
+            e.contains("9 repositories of org") && e.contains("at most 8"),
+            "{e}"
+        );
+        // the same file for nobody's repositories is an ordinary module
+        assert!(detect_for("", &names(&[]), &f).unwrap().is_ok());
+        // the limit counts repositories, not modules: many modules of one repository are one
+        let mut one = String::from("module x\ngo 1.22\n");
+        for i in 0..20 {
+            one.push_str(&format!("require github.com/org/lib/m{i} v1.0.0\n"));
+        }
+        let f = files(&[("go.mod", &one), ("go.sum", SUM)]);
+        assert_eq!(
+            detect_for("org", &names(&[]), &f).unwrap().unwrap().private,
+            vec!["org/lib"]
+        );
     }
 }

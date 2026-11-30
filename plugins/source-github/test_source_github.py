@@ -710,9 +710,11 @@ class RunTokens(Base):
         self.assertEqual(self.err("mint_run_token", {"service": "acme/one", "permissions": ["x"]})["kind"], "permanent")
 
     def test_repo_url(self):
-        self.assertEqual(self.ok("repo_url", {"service": "acme/one"}), {"url": "https://github.com/acme/one.git"})
-        self.assertEqual(self.ok("repo_url", {"service": "acme/one", "token": "T0K"})["url"],
-                         "https://x-access-token:T0K@github.com/acme/one.git")
+        self.assertEqual(self.ok("repo_url", {"service": "acme/one"}),
+                         {"url": "https://github.com/acme/one.git", "host": "github.com"})
+        r = self.ok("repo_url", {"service": "acme/one", "token": "T0K"})
+        self.assertEqual(r["url"], "https://x-access-token:T0K@github.com/acme/one.git")
+        self.assertEqual(r["host"], "github.com", "the core sends tokens of this source to this host and no other")
 
     def test_open_pr_uses_passed_token(self):
         self.fake.routes[("POST", "/repos/acme/one/pulls")] = (201, {}, {"number": 8})

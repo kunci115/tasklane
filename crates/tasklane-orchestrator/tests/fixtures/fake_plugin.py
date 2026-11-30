@@ -428,9 +428,19 @@ def handle(op, params):
         time.sleep(params.get("delay", 0))
         return params
     if op == "mint_run_token":
-        return {"token": "tok-" + "-".join(params["permissions"]), "expires_at": "later"}
+        with open(os.path.join(STATE, "mint.log"), "a") as f:
+            f.write(params["service"] + "\n")
+        if params["service"] in read_lines("mint_refused"):
+            raise ValueError("Resource not accessible by integration")
+        token = "tok-" + "-".join(params["permissions"])
+        if flag("token_per_service"):
+            token += "@" + params["service"]
+        return {"token": token, "expires_at": "later"}
     if op == "repo_url":
-        return {"url": f"file://{REMOTE}/{params['service']}.git"}
+        out = {"url": f"file://{REMOTE}/{params['service']}.git"}
+        if flag("module_host"):
+            out["host"] = "github.com"
+        return out
     if op == "comment":
         with open(os.path.join(STATE, "comments.log"), "a") as f:
             f.write(json.dumps({"ref": params["ref"], "body": params["body"]}) + "\n")

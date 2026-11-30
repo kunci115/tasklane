@@ -159,7 +159,43 @@ A package that embeds a directory only a build makes (`//go:embed all:dist` in a
 | A directory name from the repository reaches a shell script | Names are limited to plain characters, at most three levels, none hidden, and none that the image already uses (`bin`, `go`, `gomod`, `node`, `tools`) | None found |
 | The placeholder logic deletes something | It removes only the paths it created in that run, recorded in a file in the checkout; the sandbox could already delete anything it can write | None beyond the sandbox's own limits |
 
-Not done: private modules (the proxy cannot serve them and the build has no credentials), `go.work`, cgo, `-race`, Rust, and a way to give a repository's checks environment variables other than in the test command.
+Not done: `go.work`, cgo, `-race`, Rust, and a way to give a repository's checks environment variables other than in the test command. Modules of another repository of the same owner are section 9.
+
+### 9. Private Go modules
+
+A Go module can live in another repository of the same owner (`github.com/acme/shared`). The public proxy cannot read that repository, so the module could not be downloaded: the build failed with Go's message and the repository stayed without an environment.
+
+**Which modules.** A module path `github.com/<owner>/<name>[/...]` in a `require` line, or as the module a `replace` points to, where `<owner>` is the owner of the repository being prepared (compared without regard to case, kept as the path spells it, because Go matches paths exactly) and `<name>` is one GitHub allows (letters, digits, `.`, `_`, `-`; not `.`, `..` or `x.git`). A module of any other owner or host is not private here: it goes to the public proxy as before. At most eight repositories for one environment, many modules of one repository count as one. It applies only when the source says its repositories are on `github.com` (the optional `host` of `repo_url`, or the host in the address when the plug-in says nothing), because the token that is made belongs to that source and must go to that host and no other; `TASKLANE_ENV_PRIVATE_MODULES=off` turns it off.
+
+**How they are fetched.** The script exports `GOPRIVATE` with exactly those repositories, so Go does not tell the public proxy about them and fetches them from GitHub with git, and it still checks every download against `go.sum`. The daemon asks the source plug-in for one token for each repository (`mint_run_token`, `contents:read`, limited to that repository; GitHub fixes the lifetime at an hour and a build takes minutes), only when an image has to be built, never on the ten-minute recheck. It writes them into a git configuration file, `.tl/gitconfig`, in the folder that is mounted read-only at `/deps` (the folder with mode 0700, the file created new with mode 0600, removed with the rest of the folder when the build ends), as one `http.https://github.com/<owner>/<name>.extraheader` per repository. Git sends a header only to the address it was made for, so each token reaches its repository and nothing else (checked with git's own URL matching: a repository whose name only starts the same way, another owner, another host and `http` get none). The script points git at the file with `GIT_CONFIG_GLOBAL` for the downloads only, in the shell that makes them. After the downloads Go's clones of those repositories (`cache/vcs`, with their whole history) are removed: the image keeps the modules as Go unpacks them, and nothing else.
+
+**Where the token is and is not.** In the file, for the length of the build. Not in the script, so not in the hash; not in an argument or the environment of the container, because `docker commit` keeps the environment a container was started with; not in the image: every file of it, binary ones too, was searched for the token and for the header made from it, `x-access-token` is in no file the sandbox image did not already have, and its configuration and its history hold none of them. A failed build's text is cleaned of the token and of the header before it goes to the card, the audit log and the logs.
+
+**What decides.** `go.sum`. A module whose hash is not the one the repository committed is refused (`checksum mismatch`) and no image is made; the container and its files are removed. A `go.mod` cannot put another repository's source into an environment without a hash that only the content gives. The source of the modules a repository requires is in its image, readable by its developer run, as it is in any checkout that builds it; the developer's sandbox has no token and no network.
+
+**Cost** (P private repositories, at most 8; M modules in the `go.mod` files; n bytes of them):
+
+| What | Cost |
+|---|---|
+| Finding the repositories | O(n): the module paths are collected in the one pass over each `go.mod` that already ran, then O(M log M) to sort and keep each repository once |
+| Tokens | P calls to the plug-in (each one signature and one request), only when an image has to be built; none when nothing is private, which is nearly always |
+| The build | one `git` fetch of each repository at the version the `go.mod` names, over the allowlist proxy to `github.com` (already on the list); the time and bytes are those of that repository, once per environment |
+| Disk | the modules only, because Go's clones are removed (72 KB for the test module; a module with a large tree is as large as its tree) |
+| The check | none: the modules are in the cache, offline, like every other module |
+
+**Risks.**
+
+| Risk | Control | Residual |
+|---|---|---|
+| A token ends up in the image | Read from a file in the read-only mount; never an argument or an environment variable; the image was searched | None found |
+| A token is printed in an error, the audit log or a log | The token and the header made from it are replaced by `***` in what a failed build says; git and Go do not print headers; a test with the leak in the text | A tool that prints some other secret |
+| A token is sent to another repository or host | One token per repository; a header per repository address; only `github.com` is reachable, and only when the source is on it; tested with git itself | GitHub's own handling of the token |
+| A `go.mod` on the base branch names a repository it should not read | Only the owner's repositories, at most eight, names validated; the download is checked against `go.sum` and refused if it differs, with no image; the App's own permissions decide what can be read at all | The repository's content is downloaded into the builder before the hash is compared, and discarded with it |
+| A leftover file of tokens when the daemon dies in a build | Mode 0600 in a folder of mode 0700; the tokens last an hour | The file stays until someone removes the folder `envs/build-*` |
+| A source that is not GitHub sends its token to github.com | It is on only when the source says it is `github.com` (tested) | A plug-in that says so wrongly |
+| An operator does not want a build to hold a token | `TASKLANE_ENV_PRIVATE_MODULES=off` | None |
+
+**Verified** with real Docker through the daemon's own build code (`envs_tick`), behind an allowlist proxy, against a stand-in for `github.com` (TLS, the address `github.com` on the build network, answering only to the header above): the build took 85 s; the module was fetched with the header and the stand-in saw no request without it; the image held the module and no clone, and neither the token nor the header in any file; `go-check` ran in the sandbox's flags without a network (6 s); a wrong hash in `go.sum` failed the build with Go's message, left no image and no container, and the message held no token. Git reaches `github.com` through the live build proxy and `gitlab.com` is refused. **Not verified:** a real private repository on GitHub (no repository of the organisation requires another yet): the header is the one `actions/checkout` sends and the token is made by the call every environment already uses for its own repository, but that has not been run end to end.
 
 ## Risks and controls
 
@@ -178,7 +214,8 @@ Not done: private modules (the proxy cannot serve them and the build has no cred
 2. **PHP (composer). Done**, see "PHP" in the operations guide: the same builder, with `composer install --no-scripts --no-plugins` (no package code runs), a `php-check` command (syntax and PHPStan, offline) as the test command, and `links` (migration 0041) to copy the image's `vendor` into the checkout when a run starts.
 3. **Node. Done**, see "Node" in the operations guide: `npm ci --ignore-scripts` from `package-lock.json`, alone or added to Python or PHP as one environment with one command (`env-check`) that runs every check; `node_modules` is copied into the checkout through the same `links`. Since phase 4 a repository may have several Node projects (`web/`, `admin/`), each with its own check.
 4. **Go, and projects in directories. Done**, see "Go" in the operations guide and section 8 below.
-5. **Rust.** Not done.
+5. **Private Go modules. Done**, see section 9.
+6. **Rust.** Not done.
 
 ## Open questions
 

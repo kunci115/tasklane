@@ -35,8 +35,15 @@ case "$1" in
        for a in "$@"; do if [ "$prev" = "-v" ]; then mount="${{a%%:*}}"; fi; prev="$a"; done
        if [ -n "$mount" ] && [ -d "$mount" ]; then
          (cd "$mount" && find . -type f | sort) > "{state}/deps.listing"; cp "$mount/build.sh" "{state}/build.sh" 2>/dev/null
+         if [ -d "$mount/.tl" ]; then
+           cp -r "$mount/.tl" "{state}/tl"; stat -c '%a' "$mount/.tl" "$mount/.tl/gitconfig" > "{state}/tl.modes"
+         fi
        fi
-       if [ -f "{state}/build_fails" ]; then echo "ERROR: no matching distribution found for fastapi" >&2; exit 1; fi; exit 0;;
+       if [ -f "{state}/build_fails" ]; then
+         if [ -f "{state}/build_says" ]; then cat "{state}/build_says" >&2; else echo "ERROR: no matching distribution found for fastapi" >&2; fi
+         exit 1
+       fi
+       exit 0;;
   commit) for last; do :; done; echo "$last" >> "{state}/images"; exit 0;;
   *) exit 0;;
 esac
@@ -76,12 +83,26 @@ esac
     fn build_script(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("build.sh")).unwrap_or_default()
     }
+    /// The file of tokens the builder was given, and the modes of its folder and of the file.
+    fn tokens_given(&self) -> Option<(String, String)> {
+        let text = std::fs::read_to_string(self.dir.path().join("tl/gitconfig")).ok()?;
+        let modes = std::fs::read_to_string(self.dir.path().join("tl.modes")).unwrap_or_default();
+        Some((text, modes.split_whitespace().collect::<Vec<_>>().join(" ")))
+    }
     fn forget_images(&self) {
         let _ = std::fs::remove_file(self.dir.path().join("images"));
     }
 }
 
 fn config(d: &FakeDocker) -> impl FnOnce(&mut tasklane_orchestrator::Config) + '_ {
+    config_with(d, true)
+}
+
+/// `private_modules` is the setting that lets a Go module of another repository of the owner be fetched with a token.
+fn config_with(
+    d: &FakeDocker,
+    private_modules: bool,
+) -> impl FnOnce(&mut tasklane_orchestrator::Config) + '_ {
     move |c| {
         c.envs = EnvConfig {
             network: "net".into(),
@@ -89,6 +110,7 @@ fn config(d: &FakeDocker) -> impl FnOnce(&mut tasklane_orchestrator::Config) + '
             base_image: "tasklane-sandbox".into(),
             docker_bin: d.bin(),
             build_timeout: Duration::from_secs(30),
+            private_modules,
             ..EnvConfig::default()
         }
     }
@@ -150,6 +172,23 @@ fn push_go_with_front_ends(w: &World) {
              echo '{{\"name\":\"dep\"}}' > node_modules/dep/package.json && \
              printf 'module x\\n' > vendor/x/go.mod && \
              git add -f . && git commit -q -m go && git push -q origin main",
+            r = w.remote().display()
+        ),
+    );
+}
+
+/// A new commit on the remote's `main`: a Go module at the root that requires a public library, a module of another
+/// repository of the owner (`org/shared`) and one of somebody else's (`other/lib`).
+fn push_go_with_a_private_module(w: &World) {
+    let dir = w.dir.path();
+    let _ = std::fs::remove_dir_all(dir.join("privwork"));
+    sh(
+        dir,
+        &format!(
+            "git clone -q {r} privwork && cd privwork && git config user.email a@b.c && git config user.name t && \
+             printf 'module example/api\\n\\ngo 1.22\\n\\nrequire (\\n\\tgithub.com/lib/pq v1.10.9\\n\\tgithub.com/org/shared v1.2.3\\n\\tgithub.com/other/lib v1.0.0\\n)\\n' > go.mod && \
+             printf 'github.com/lib/pq v1.10.9 h1:abc=\\ngithub.com/org/shared v1.2.3 h1:def=\\ngithub.com/other/lib v1.0.0 h1:ghi=\\n' > go.sum && \
+             git add . && git commit -q -m priv && git push -q origin main",
             r = w.remote().display()
         ),
     );
@@ -790,4 +829,174 @@ async fn a_php_repository_that_needs_something_the_environment_cannot_have_says_
     assert_eq!(state, "unsupported");
     assert!(error.unwrap().contains("swoole"));
     assert!(d.lines("run").is_empty());
+}
+
+#[tokio::test]
+async fn a_go_module_in_another_repository_of_the_owner_is_fetched_with_a_token_that_lives_for_the_build_only(
+) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    w.set_flag("module_host");
+    w.set_flag("token_per_service");
+    push_go_with_a_private_module(&w);
+    turn_on(&w).await;
+    w.orch.envs_tick().await;
+    let (env_state, _, _, error) = row(&w).await;
+    assert_eq!(env_state, "ready", "{error:?}");
+
+    // a token to read the base branch, and one for the one repository of the owner that go.mod names (not for somebody
+    // else's, and not for a public library)
+    assert_eq!(
+        w.read_state("mint.log").lines().collect::<Vec<_>>(),
+        vec!["org/repo", "org/shared"]
+    );
+    // the builder was given the header for that repository's address in a folder and a file only its owner can read
+    let (text, modes) = d.tokens_given().expect("the builder was given the tokens");
+    assert_eq!(modes, "700 600");
+    assert_eq!(
+        text,
+        "[http \"https://github.com/org/shared\"]\n\textraheader = \"AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46dG9rLWNvbnRlbnRzOnJlYWRAb3JnL3NoYXJlZA==\"\n"
+    );
+    assert!(
+        d.deps_listing().contains("./.tl/gitconfig"),
+        "{}",
+        d.deps_listing()
+    );
+    // the script names the repository and the file and carries no secret; nor does anything docker was asked to do
+    let script = d.build_script();
+    assert!(
+        script.contains("export GOPRIVATE=github.com/org/shared GIT_CONFIG_GLOBAL=/deps/.tl/gitconfig GIT_TERMINAL_PROMPT=0\n"),
+        "{script}"
+    );
+    assert!(script.contains("rm -rf /opt/env/gomod/cache/vcs"));
+    for (what, said) in [("script", &script), ("docker", &d.log())] {
+        for secret in ["tok-contents", "eC1hY2Nl"] {
+            assert!(!said.contains(secret), "{what} has {secret}");
+        }
+    }
+    let runs = d.lines("run");
+    assert_eq!(runs.len(), 1);
+    assert!(!runs[0].contains(" -e "), "{}", runs[0]);
+    // nothing of it is left: not the folder of the build, and not the file
+    assert!(!w
+        .dir
+        .path()
+        .join("data/envs")
+        .read_dir()
+        .map(|mut r| r.next().is_some())
+        .unwrap_or(false));
+
+    // looked at again: the image is there, so no new token for the module's repository
+    look_again(&w).await;
+    w.orch.envs_tick().await;
+    assert_eq!(d.lines("run").len(), 1);
+    assert_eq!(w.read_state("mint.log").matches("org/shared").count(), 1);
+}
+
+#[tokio::test]
+async fn a_module_the_app_cannot_read_fails_the_build_with_its_name_before_anything_runs_and_the_next_try_works(
+) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    w.set_flag("module_host");
+    push_go_with_a_private_module(&w);
+    std::fs::write(w.state_dir().join("mint_refused"), "org/shared\n").unwrap();
+    turn_on(&w).await;
+    w.orch.envs_tick().await;
+    let (env_state, image, _, error) = row(&w).await;
+    assert_eq!(env_state, "failed");
+    assert!(image.is_none());
+    let error = error.unwrap();
+    assert!(
+        error.contains("cannot read org/shared") && error.contains("go.mod"),
+        "{error}"
+    );
+    assert!(
+        d.lines("run").is_empty(),
+        "no builder for a build that cannot have its modules"
+    );
+    assert!(d.tokens_given().is_none());
+
+    // the person who runs the App gives it the repository; the next try builds
+    std::fs::remove_file(w.state_dir().join("mint_refused")).unwrap();
+    sqlx::query("UPDATE repo_envs SET state = 'queued', checked_at = NULL")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.orch.envs_tick().await;
+    let (env_state, _, _, error) = row(&w).await;
+    assert_eq!(env_state, "ready", "{error:?}");
+    assert_eq!(d.lines("run").len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_build_never_says_a_token() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    w.set_flag("module_host");
+    w.set_flag("token_per_service");
+    push_go_with_a_private_module(&w);
+    turn_on(&w).await;
+    // docker says what failed, and what it says holds the token and the header made from it
+    let leak = "fatal: Authorization: basic eC1hY2Nlc3MtdG9rZW46dG9rLWNvbnRlbnRzOnJlYWRAb3JnL3NoYXJlZA== for tok-contents:read@org/shared";
+    std::fs::write(d.dir.path().join("build_says"), leak).unwrap();
+    d.set("build_fails", true);
+    w.orch.envs_tick().await;
+    let (env_state, _, _, error) = row(&w).await;
+    assert_eq!(env_state, "failed");
+    let error = error.unwrap();
+    assert!(
+        error.contains("fatal: Authorization: basic *** for ***"),
+        "{error}"
+    );
+    let (audit,): (String,) = sqlx::query_as(
+        "SELECT detail::text FROM audit_events WHERE action = 'env.failed' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert!(
+        !audit.contains("tok-contents") && !audit.contains("eC1hY2Nl"),
+        "{audit}"
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_fetched_with_a_token_when_the_source_is_not_github_or_the_setting_is_off() {
+    for (flag, private_modules) in [(false, true), (true, false)] {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let d = FakeDocker::new();
+        let w = world(pool, config_with(&d, private_modules)).await;
+        if flag {
+            w.set_flag("module_host");
+        }
+        push_go_with_a_private_module(&w);
+        turn_on(&w).await;
+        w.orch.envs_tick().await;
+        let (env_state, _, _, error) = row(&w).await;
+        assert_eq!(env_state, "ready", "{error:?}");
+        // the modules are public to the build as far as it knows: the script is the one every Go repository gets
+        let script = d.build_script();
+        assert!(
+            !script.contains("GOPRIVATE") && !script.contains("GIT_CONFIG"),
+            "{script}"
+        );
+        assert_eq!(
+            w.read_state("mint.log").lines().collect::<Vec<_>>(),
+            vec!["org/repo"],
+            "no token but the one that reads the base branch"
+        );
+        assert!(d.tokens_given().is_none());
+    }
 }

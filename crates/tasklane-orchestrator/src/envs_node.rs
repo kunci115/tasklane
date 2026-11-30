@@ -269,6 +269,7 @@ fn part(
         }],
         script,
         check: NODE_CHECK.into(),
+        private: vec![],
     })
 }
 

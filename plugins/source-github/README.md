@@ -41,7 +41,7 @@ Subscribe to webhook events: Issues, Issue comment, Pull request, Check suite. S
 - `merge_pr` re-reads the PR and returns `head_moved` without merging if `head.sha` differs. HTTP 409 maps to `head_moved`; 405 maps to `conflict`, `checks_failing` or `not_mergeable` by message.
 - `get_checks` combines check runs and commit statuses; no checks at all counts as `success`.
 - `verify_webhook` maps `issues`, `issue_comment`, `pull_request` and `check_suite` (labeled/unlabeled become kind `label`); other events are a `permanent` error.
-- `repo_url` always uses `github.com`.
+- `repo_url` always uses `github.com` and says so in `host`: the core fetches a Go module of another repository of the same owner with a token this plug-in made only when the host is `github.com`.
 - HTTP errors: 401 and plain 403 are `unauthorized`; 429 or 403 with rate-limit headers is `rate_limited` (message gives the wait); 5xx and network errors are `transient`; other 4xx are `permanent`. Every request has a 30 s timeout.
 
 ## Tests

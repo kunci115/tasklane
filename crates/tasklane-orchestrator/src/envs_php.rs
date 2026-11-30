@@ -305,6 +305,7 @@ pub fn detect(names: &[String], files: &BTreeMap<String, String>) -> Result<Reci
             src: "/opt/env/vendor".into(),
             dst: vendor_dir.to_string(),
         }],
+        private: vec![],
     })
 }
 

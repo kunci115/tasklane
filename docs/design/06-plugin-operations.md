@@ -22,7 +22,7 @@ Errors use `kind`: `transient`, `permanent`, `unauthorized`, `rate_limited`. Exp
 | `edit_comment` | `{service, ref, id, body}` | `{}`. Optional. Changes a comment the plug-in wrote (`id` is the one `comment` returned), in place: an edit notifies nobody. tasklane keeps one status comment per ticket this way (see `10-quiet-notifications.md`). A comment that no longer exists is a permanent error whose message contains `not_found`, which tells the core to write a new one. Without this op the status comment is written once and not updated; the core never falls back to a comment per step. |
 | `set_labels` | `{service, ref, add: [string], remove: [string]}` | `{}` |
 | `detect_facts` | `{service}` | `{language?: string, test_command?: string, environments: [string], protected_paths: [string]}` (best guesses; the registry can override) |
-| `repo_url` | `{service, token?: string}` | `{url}`: a git URL; with a token it embeds the credential for one push or clone. Never logged. |
+| `repo_url` | `{service, token?: string}` | `{url, host?}`: a git URL; with a token it embeds the credential for one push or clone. Never logged. `host` is the host the repository is on (`github.com`); without it the core reads it from `url`. |
 | `mint_run_token` | `{service, permissions: ["contents:write","pull_requests:write"], ttl_secs: int}` (also `contents:read` for fetching private repos; the form is `name:level`) | `{token, expires_at}`: limited to that one service, short-lived |
 | `open_pr` | `{service, branch, base, title, body, token}` | `{pr}` (pull request id as string) |
 | `get_user` | `{login}` | `{id, login}` (optional; a person's account only, never a bot or an organisation; used to credit people in the history) |
