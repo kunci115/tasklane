@@ -287,6 +287,33 @@ async fn the_health_page_shows_the_disk_card_and_the_owner_can_make_a_plan_that_
 }
 
 #[tokio::test]
+async fn a_pass_that_is_still_counting_is_shown_as_running_not_as_an_empty_result() {
+    let Some(e) = env(GcMode::Dry).await else {
+        return;
+    };
+    // the row is written when the pass starts; its numbers come when it ends
+    sqlx::query(
+        "INSERT INTO gc_runs (mode, scope, trigger, actor, state, executed, free_before)
+         VALUES ('dry', 'all', 'manual', 'console:admin', 'ok', false, 1000)",
+    )
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    let (_, _, page) = send(&e.app, get("/health", Some(e.cookie.clone()))).await;
+    assert!(page.contains("still counting"), "{page}");
+    assert!(page.contains("location.reload"), "{page}");
+    assert!(!page.contains("plan only: 0 items"), "{page}");
+
+    sqlx::query("UPDATE gc_runs SET finished_at = now(), status = 'planned'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, page) = send(&e.app, get("/health", Some(e.cookie.clone()))).await;
+    assert!(!page.contains("still counting"), "{page}");
+    assert!(page.contains("plan only: 0 items"), "{page}");
+}
+
+#[tokio::test]
 async fn only_an_owner_can_start_a_plan() {
     let Some(e) = env(GcMode::Dry).await else {
         return;

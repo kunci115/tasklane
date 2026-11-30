@@ -590,11 +590,30 @@ def is_own_comment(c):
 TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
 
 
-def author_trusted(issue):
+_write_cache = {}
+
+
+def has_write(svc, login):
+    """Does this login have write access to the repository? Asked of GitHub directly, because the
+    association on an issue says CONTRIBUTOR for an organization member whose membership is private."""
+    key = (svc.lower(), login.lower())
+    if key not in _write_cache:
+        try:
+            d = app_api("GET", f"/repos/{svc}/collaborators/{q(login)}/permission").data or {}
+            _write_cache[key] = d.get("permission") in ("admin", "write", "maintain")
+        except PluginError:
+            return False  # not cached: a passing failure must not lock a person out for good
+    return _write_cache[key]
+
+
+def author_trusted(issue, svc=""):
     """True for people with a real relationship to the repository and for tasklane's own
     issues (created from the report button or chat, where the gateway already checked the reporter)."""
     user = issue.get("user") or {}
     if issue.get("author_association") in TRUSTED_ASSOCIATIONS:
+        return True
+    login = str(user.get("login") or "")
+    if svc and login and user.get("type") != "Bot" and has_write(svc, login):
         return True
     try:
         mine = own_bot_login()
@@ -684,10 +703,10 @@ def op_fetch_attachments(params):
     only_trusted = bool(params.get("trusted_only"))
     full = {"Accept": "application/vnd.github.full+json"}
     issue = app_api("GET", f"/repos/{svc}/issues/{ref}", headers=full).data or {}
-    sources = [("issue", (issue.get("user") or {}).get("login", ""), author_trusted(issue), issue.get("body_html") or "")]
+    sources = [("issue", (issue.get("user") or {}).get("login", ""), author_trusted(issue, svc), issue.get("body_html") or "")]
     for c in app_paginate(f"/repos/{svc}/issues/{ref}/comments?per_page=100", headers=full):
         if not is_own_comment(c):
-            sources.append(("comment", (c.get("user") or {}).get("login", ""), author_trusted(c), c.get("body_html") or ""))
+            sources.append(("comment", (c.get("user") or {}).get("login", ""), author_trusted(c, svc), c.get("body_html") or ""))
     files, skipped, seen = [], [], set()
     os.makedirs(dest, mode=0o755, exist_ok=True)
     for kind, author, trusted, html in sources:
@@ -731,10 +750,10 @@ def op_get_item(params):
             "labels": [l["name"] if isinstance(l, dict) else str(l) for l in issue.get("labels", [])],
             "state": "closed" if issue.get("state") == "closed" else "open",
             "is_pull_request": "pull_request" in issue,
-            "author_trusted": author_trusted(issue),
+            "author_trusted": author_trusted(issue, svc),
             "comments": [{"author": (c.get("user") or {}).get("login", ""),
                           "body": c.get("body") or "", "at": c.get("created_at", ""),
-                          "mine": is_own_comment(c), "trusted": author_trusted(c)}
+                          "mine": is_own_comment(c), "trusted": author_trusted(c, svc)}
                          for c in comments]}
 
 
@@ -1133,7 +1152,7 @@ def op_get_pull(params):
             "title": str(d.get("title") or ""), "body": str(d.get("body") or ""),
             "merge_sha": str(d.get("merge_commit_sha") or ""),
             "mergeable_state": str(d.get("mergeable_state") or ""),
-            "author_trusted": author_trusted(d),
+            "author_trusted": author_trusted(d, svc),
             "from_fork": str(((d.get("head") or {}).get("repo") or {}).get("full_name") or "").lower() != svc.lower()}
 
 

@@ -10,6 +10,8 @@ use crate::ctx::Orchestrator;
 #[derive(Debug, Clone)]
 pub struct RunInfo {
     pub id: i64,
+    /// The pass has started but not finished: its row exists, its numbers do not yet.
+    pub running: bool,
     pub secs_ago: i64,
     pub mode: String,
     pub scope: String,
@@ -78,7 +80,7 @@ impl Orchestrator {
         self.gc_look().await;
         let gc = &self.cfg.gc;
         let row = sqlx::query(
-            "SELECT id, extract(epoch FROM now() - started_at)::bigint AS secs, mode, scope, trigger, state, executed,
+            "SELECT id, finished_at IS NULL AS running, extract(epoch FROM now() - started_at)::bigint AS secs, mode, scope, trigger, state, executed,
                     status, free_before, free_after, planned_count, planned_bytes, deleted_count, deleted_bytes,
                     skipped_count, failed_count, error, report
              FROM gc_runs ORDER BY id DESC LIMIT 1",
@@ -89,6 +91,7 @@ impl Orchestrator {
         .flatten();
         let last = row.map(|r| RunInfo {
             id: r.get("id"),
+            running: r.get("running"),
             secs_ago: r.get("secs"),
             mode: r.get("mode"),
             scope: r.get("scope"),

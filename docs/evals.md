@@ -41,7 +41,7 @@ CI checks that the case files are well formed and that the runner works (with a 
 
 ## Watching it in production
 
-`/metrics` (see operations) also reports outcomes from the audit log: tickets merged, merged on the first try (one attempt, no red CI, no requested changes), failed, development attempts spent on merged tickets, reviewer verdicts, red CI runs, and model tokens per role. A drop in the first-try rate after a change is the same signal as a regression here, measured on real work.
+`/metrics` (see operations) also reports outcomes from the audit log: tickets merged, how long a merge took, what people decided (approve or reject), merged on the first try (one attempt, no red CI, no requested changes), failed, development attempts spent on merged tickets, reviewer verdicts, red CI runs, and model tokens per role. A drop in the first-try rate after a change is the same signal as a regression here, measured on real work.
 
 ## Adding a case
 

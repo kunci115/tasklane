@@ -2716,7 +2716,7 @@ async fn metrics_tell_first_try_merges_from_ones_that_needed_another_round() {
     let Some(e) = env().await else { return };
     let clean = seed_ticket(&e, "61", "Clean", "merged", 1).await;
     let redone = seed_ticket(&e, "62", "Redone", "merged", 1).await;
-    let events: [(i64, &str, &str); 8] = [
+    let events: [(i64, &str, &str); 10] = [
         (clean, "ticket.developing", "{}"),
         (clean, "ticket.reviewed", "{\"verdict\": \"approve\"}"),
         (clean, "ticket.merged", "{}"),
@@ -2725,6 +2725,8 @@ async fn metrics_tell_first_try_merges_from_ones_that_needed_another_round() {
         (redone, "ticket.developing", "{}"),
         (redone, "ticket.reviewed", "{\"verdict\": \"changes\"}"),
         (redone, "ticket.merged", "{}"),
+        (clean, "ticket.decided", "{\"decision\": \"approve\"}"),
+        (redone, "ticket.decided", "{\"decision\": \"reject\"}"),
     ];
     for (t, action, detail) in events {
         sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('orchestrator', $1, $2, $3::jsonb)")
@@ -2747,9 +2749,65 @@ async fn metrics_tell_first_try_merges_from_ones_that_needed_another_round() {
         "tasklane_ci_red 1",
         "tasklane_reviews{verdict=\"changes\"} 1",
         "tasklane_reviews{verdict=\"approve\"} 1",
+        "tasklane_merge_seconds_count 2",
+        "tasklane_decisions{decision=\"approve\"} 1",
+        "tasklane_decisions{decision=\"reject\"} 1",
     ] {
         assert!(body.contains(line), "missing {line}: {body}");
     }
+}
+
+#[tokio::test]
+async fn the_health_page_has_a_results_card_that_counts_only_the_last_thirty_days() {
+    let Some(e) = env().await else { return };
+    let (_, _, page) = send(&e.app, get("/health", Some(e.cookie.clone()))).await;
+    assert!(page.contains("Results, last 30 days"), "{page}");
+    assert!(
+        page.contains("Nothing has been merged or decided yet"),
+        "{page}"
+    );
+
+    let clean = seed_ticket(&e, "71", "Clean", "merged", 1).await;
+    let redone = seed_ticket(&e, "72", "Redone", "merged", 1).await;
+    let old = seed_ticket(&e, "73", "Old", "merged", 1).await;
+    let events: [(i64, &str, &str, &str); 9] = [
+        (clean, "ticket.developing", "{}", "1 day"),
+        (clean, "ticket.merged", "{}", "1 day"),
+        (redone, "ticket.developing", "{}", "1 day"),
+        (redone, "ticket.ci_red", "{}", "1 day"),
+        (redone, "ticket.developing", "{}", "1 day"),
+        (redone, "ticket.merged", "{}", "1 day"),
+        (
+            clean,
+            "ticket.decided",
+            "{\"decision\": \"approve\"}",
+            "1 day",
+        ),
+        (old, "ticket.developing", "{}", "90 days"),
+        (old, "ticket.merged", "{}", "90 days"),
+    ];
+    for (t, action, detail, ago) in events {
+        sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail, at) VALUES ('orchestrator', $1, $2, $3::jsonb, now() - $4::interval)")
+            .bind(action)
+            .bind(t)
+            .bind(detail)
+            .bind(ago)
+            .execute(&e.pool)
+            .await
+            .unwrap();
+    }
+    let (_, _, page) = send(&e.app, get("/health", Some(e.cookie.clone()))).await;
+    // two merged in the window (the 90-day one is left out), one of them on the first try
+    assert!(
+        page.contains("<span class=\"n\">2</span><span class=\"l\">merged</span>"),
+        "{page}"
+    );
+    assert!(page.contains("<span class=\"n\">50%</span>"), "{page}");
+    assert!(
+        page.contains("<span class=\"n\">1</span><span class=\"l\">times CI came back red"),
+        "{page}"
+    );
+    assert!(page.contains("<span class=\"n\">1 / 0</span>"), "{page}");
 }
 
 #[tokio::test]

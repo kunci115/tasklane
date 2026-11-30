@@ -43,7 +43,7 @@ class Fetch(unittest.TestCase):
             return blobs[url]
         with mock.patch.object(sg, "app_api", return_value=issue), \
              mock.patch.object(sg, "app_paginate", return_value=list(comments)), \
-             mock.patch.object(sg, "author_trusted", side_effect=lambda x: trusted if x is not None and x.get("user", {}).get("login") == "ann" else False), \
+             mock.patch.object(sg, "author_trusted", side_effect=lambda x, svc="": trusted if x is not None and x.get("user", {}).get("login") == "ann" else False), \
              mock.patch.object(sg, "is_own_comment", return_value=False), \
              mock.patch.object(sg, "fetch_attachment", side_effect=fetch):
             r = sg.op_fetch_attachments({"service": "acme/one", "ref": "3", "dest": dest, **extra})

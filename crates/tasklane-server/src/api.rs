@@ -136,6 +136,33 @@ async fn outcome_metrics(pool: &sqlx::PgPool) -> String {
 # HELP tasklane_tickets_failed Tickets that needed a person after failing.\n# TYPE tasklane_tickets_failed gauge\ntasklane_tickets_failed {failed}\n\
 # HELP tasklane_merged_dev_attempts Development attempts spent on merged tickets.\n# TYPE tasklane_merged_dev_attempts gauge\ntasklane_merged_dev_attempts {rounds}\n"
     ));
+    // Time from the issue reaching tasklane to the merge, and what people decided on the way: the
+    // numbers that show whether the agents save a person's time or only move the work around.
+    let (n_merge, sum_merge, max_merge): (i64, f64, f64) = sqlx::query_as(
+        "SELECT count(*), coalesce(sum(s), 0)::float8, coalesce(max(s), 0)::float8 FROM (
+           SELECT extract(epoch FROM (min(a.at) - t.created_at)) AS s
+           FROM audit_events a JOIN tickets t ON t.id = a.ticket_id
+           WHERE a.action = 'ticket.merged' GROUP BY t.id, t.created_at) x",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or((0, 0.0, 0.0));
+    out.push_str(&format!(
+        "# HELP tasklane_merge_seconds_sum Seconds from ticket creation to its merge, summed over merged tickets.\n# TYPE tasklane_merge_seconds_sum gauge\ntasklane_merge_seconds_sum {sum_merge:.0}\n\
+# HELP tasklane_merge_seconds_count Merged tickets counted in the sum.\n# TYPE tasklane_merge_seconds_count gauge\ntasklane_merge_seconds_count {n_merge}\n\
+# HELP tasklane_merge_seconds_max The slowest merged ticket.\n# TYPE tasklane_merge_seconds_max gauge\ntasklane_merge_seconds_max {max_merge:.0}\n"
+    ));
+    out.push_str("# HELP tasklane_decisions What people decided on plans and diffs.\n# TYPE tasklane_decisions gauge\n");
+    let decisions: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT coalesce(detail->>'decision', 'unknown'), count(*) FROM audit_events WHERE action = 'ticket.decided' GROUP BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for (d, n) in decisions {
+        let d: String = d.chars().filter(char::is_ascii_alphanumeric).collect();
+        out.push_str(&format!("tasklane_decisions{{decision=\"{d}\"}} {n}\n"));
+    }
     out.push_str("# HELP tasklane_reviews Reviewer verdicts.\n# TYPE tasklane_reviews gauge\n");
     let verdicts: Vec<(String, i64)> = sqlx::query_as(
         "SELECT coalesce(detail->>'verdict', 'unknown'), count(*) FROM audit_events WHERE action = 'ticket.reviewed' GROUP BY 1",

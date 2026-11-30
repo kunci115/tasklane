@@ -84,6 +84,14 @@ pub(super) async fn card(st: &AppState, owner: bool, csrf: &str) -> String {
     }
     match &s.last {
         None => h.push_str("<p class=\"muted small\" style=\"margin-top:.8rem\">No pass has run yet. The first one starts a minute after the daemon.</p>"),
+        Some(l) if l.running => {
+            h.push_str(&format!(
+                "<p style=\"margin-top:.8rem\"><span class=\"pill ok\">running</span> A {} pass started {} and is still counting. This card reloads by itself when it is done.</p>\
+<script>setTimeout(function(){{location.reload()}},4000)</script>",
+                esc(&l.trigger),
+                ago(l.secs_ago),
+            ));
+        }
         Some(l) => {
             let r = &l.report;
             h.push_str(&format!(
@@ -152,7 +160,7 @@ pub(super) async fn card(st: &AppState, owner: bool, csrf: &str) -> String {
     if owner {
         h.push_str(&format!(
             "<form method=\"post\" action=\"/health/gc/plan\" style=\"margin-top:.8rem\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">\
-<button class=\"btn small\" type=\"submit\">Run now (plan only)</button> <span class=\"muted small\">Makes a plan of everything that could go. Deletes nothing. It takes up to a minute; reload to see it.</span></form>",
+<button class=\"btn small\" type=\"submit\">Run now (plan only)</button> <span class=\"muted small\">Makes a plan of everything that could go. Deletes nothing. It takes about half a minute; the card shows when it is running and fills in by itself.</span></form>",
             esc(csrf)
         ));
     }

@@ -266,6 +266,13 @@ class Reading(Base):
         self.fake.routes[("GET", "/repos/acme/one/issues/5/comments")] = (200, {}, [])
         return self.ok("get_item", {"service": "acme/one", "ref": "5"})
 
+    def test_a_private_member_with_write_access_is_trusted_whatever_the_association_says(self):
+        self.fake.routes[("GET", "/app")] = (200, {}, {"slug": "tasklane-test"})
+        self.fake.routes[("GET", "/repos/acme/one/collaborators/ann/permission")] = (200, {}, {"permission": "admin"})
+        self.assertTrue(self.issue(author_association="CONTRIBUTOR")["author_trusted"])
+        self.fake.routes[("GET", "/repos/acme/one/collaborators/ann/permission")] = (200, {}, {"permission": "read"})
+        self.assertFalse(self.issue(author_association="NONE", user={"login": "reader"})["author_trusted"])
+
     def test_collaborators_are_trusted_strangers_are_not(self):
         for assoc, want in [("OWNER", True), ("MEMBER", True), ("COLLABORATOR", True),
                             ("CONTRIBUTOR", False), ("FIRST_TIME_CONTRIBUTOR", False), ("NONE", False)]:

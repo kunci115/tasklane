@@ -1,0 +1,85 @@
+//! The Results card on the Health page: what the agents did in the last 30 days, read from the audit
+//! log, so a change of prompt, model or setting can be judged on real work.
+
+use sqlx::PgPool;
+
+/// Seconds as a person says them: "4 min", "2 h 10 min", "3 d".
+fn dur(secs: f64) -> String {
+    let s = secs.max(0.0) as i64;
+    match s {
+        0..=89 => format!("{s} s"),
+        90..=5399 => format!("{} min", (s + 30) / 60),
+        5400..=172_799 => format!("{} h {} min", s / 3600, (s % 3600) / 60),
+        _ => format!("{} d", s / 86_400),
+    }
+}
+
+pub(super) async fn card(pool: &PgPool) -> String {
+    let (merged, first_try, failed, ci_red): (i64, i64, i64, i64) = sqlx::query_as(
+        "WITH m AS (SELECT DISTINCT ticket_id FROM audit_events
+                     WHERE action = 'ticket.merged' AND at > now() - interval '30 days'),
+              per AS (
+                SELECT m.ticket_id,
+                  (SELECT count(*) FROM audit_events a WHERE a.ticket_id = m.ticket_id AND a.action = 'ticket.developing') AS attempts,
+                  EXISTS (SELECT 1 FROM audit_events a WHERE a.ticket_id = m.ticket_id AND
+                          (a.action = 'ticket.ci_red' OR (a.action = 'ticket.reviewed' AND a.detail->>'verdict' = 'changes'))) AS redone
+                FROM m)
+         SELECT (SELECT count(*) FROM m),
+                (SELECT count(*) FROM per WHERE attempts <= 1 AND NOT redone),
+                (SELECT count(DISTINCT ticket_id) FROM audit_events
+                  WHERE action = 'ticket.failed' AND at > now() - interval '30 days'),
+                (SELECT count(*) FROM audit_events
+                  WHERE action = 'ticket.ci_red' AND at > now() - interval '30 days')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or((0, 0, 0, 0));
+    let median: Option<f64> = sqlx::query_scalar(
+        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY s)::float8 FROM (
+           SELECT extract(epoch FROM (min(a.at) - t.created_at)) AS s
+           FROM audit_events a JOIN tickets t ON t.id = a.ticket_id
+           WHERE a.action = 'ticket.merged' AND a.at > now() - interval '30 days'
+           GROUP BY t.id, t.created_at) x",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(None);
+    let decisions: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT coalesce(detail->>'decision', 'unknown'), count(*) FROM audit_events
+         WHERE action = 'ticket.decided' AND at > now() - interval '30 days' GROUP BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let n = |k: &str| {
+        decisions
+            .iter()
+            .find(|(d, _)| d == k)
+            .map_or(0, |(_, c)| *c)
+    };
+
+    let mut h = String::from("<div class=\"card\" id=\"results\"><h2>Results, last 30 days</h2>");
+    if merged == 0 && failed == 0 && decisions.is_empty() {
+        h.push_str("<p class=\"muted small\">Nothing has been merged or decided yet. The numbers appear after the first tickets finish.</p></div>");
+        return h;
+    }
+    let first_pct = if merged > 0 {
+        format!("{}%", first_try * 100 / merged)
+    } else {
+        "-".into()
+    };
+    h.push_str(&format!(
+        "<div class=\"grid g3\"><div class=\"stat\"><span class=\"n\">{merged}</span><span class=\"l\">merged</span></div>\
+<div class=\"stat\"><span class=\"n\">{first_pct}</span><span class=\"l\">merged on the first try</span></div>\
+<div class=\"stat\"><span class=\"n\">{}</span><span class=\"l\">median time to merge</span></div></div>\
+<div class=\"grid g3\" style=\"margin-top:.8rem\"><div class=\"stat {}\"><span class=\"n\">{failed}</span><span class=\"l\">needed a person after failing</span></div>\
+<div class=\"stat\"><span class=\"n\">{ci_red}</span><span class=\"l\">times CI came back red</span></div>\
+<div class=\"stat\"><span class=\"n\">{} / {}</span><span class=\"l\">approved / rejected by people</span></div></div>\
+<p class=\"muted small\" style=\"margin-top:.8rem\">First try means one development attempt, no red CI and no change requested by the reviewer.</p></div>",
+        median.map(dur).unwrap_or_else(|| "-".into()),
+        if failed > 0 { "bad" } else { "" },
+        n("approve"),
+        n("reject"),
+    ));
+    h
+}
