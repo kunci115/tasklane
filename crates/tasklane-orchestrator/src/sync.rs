@@ -368,9 +368,6 @@ impl Orchestrator {
             match crate::approval::resume_failed(&self.pool, id, "sync:fix-pushed").await {
                 Ok(_) => {
                     eprintln!("watch: ticket {id}: a person's fix on {pr} is green; back to work");
-                    if let Ok(t) = self.load_ticket(id).await {
-                        self.say(&t, "A person fixed the pull request and its checks are green. Back to work: the reviewer looks at the new commit first, then CI is checked again.").await;
-                    }
                 }
                 Err(e) => eprintln!("watch: ticket {id}: {e}"),
             }

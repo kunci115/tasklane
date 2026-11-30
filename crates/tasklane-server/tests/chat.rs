@@ -115,6 +115,7 @@ async fn env() -> Option<Env> {
         chat: PluginClient::spawn(&spec()).unwrap(),
         channel: "telegram".into(),
         user_daily_limit: 3,
+        public_url: Some("https://tasklane.example".into()),
     };
     Some(Env { pool, bridge, dir })
 }
@@ -669,4 +670,281 @@ async fn a_review_that_never_finished_does_not_hide_the_approval_for_good() {
         .unwrap();
     e.bridge.announce_approvals().await;
     assert_eq!(e.sent().len(), 1);
+}
+
+fn edited(e: &Env) -> Vec<Value> {
+    std::fs::read_to_string(e.dir.path().join("state/edited.json"))
+        .map(|s| serde_json::from_str(&s).unwrap())
+        .unwrap_or_default()
+}
+
+fn pressed(chat: &str, user: &str, verb: &str, id: i64, hash: &str, message: &str) -> Value {
+    json!({"kind": "button", "group": chat, "user": user, "user_name": "pat", "message_id": message,
+           "data": format!("{verb}:{id}:{}", &hash[..16])})
+}
+
+#[tokio::test]
+async fn a_request_says_what_it_is_where_it_is_and_why_a_person_is_needed() {
+    let Some(e) = env().await else { return };
+    let (id, hash) = awaiting(&e).await;
+    sqlx::query("UPDATE tickets SET plan_text = 'Rotate  the keys\nand  restart the worker', level_reasons = '[\"touches secrets\"]'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    e.bridge.announce_approvals().await;
+    let text = e.last_text();
+    assert!(
+        text.starts_with("Needs your approval\norg/repo #8\nRotate keys"),
+        "{text}"
+    );
+    assert!(text.contains("Level 2: touches secrets."), "{text}");
+    assert!(
+        text.contains("Plan: Rotate the keys and restart the worker"),
+        "the plan is one tidy line: {text}"
+    );
+    assert!(
+        text.contains(&format!("Details: https://tasklane.example/tickets/{id}")),
+        "{text}"
+    );
+    assert!(
+        !text.contains(&hash[..8]) && !text.contains(&format!("Ticket {id}")),
+        "no hash or internal id: {text}"
+    );
+    // a repository that asks before changing anything says that, instead of a risk
+    sqlx::query("UPDATE tickets SET level_reasons = '[]', approval_notified_hash = NULL")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE services SET mode = 'triage'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    e.bridge.announce_approvals().await;
+    assert!(
+        e.last_text()
+            .contains("This repository asks before it changes anything."),
+        "{}",
+        e.last_text()
+    );
+}
+
+#[tokio::test]
+async fn a_button_is_answered_on_the_message_it_was_pressed_on_and_nothing_new_is_sent() {
+    let Some(e) = env().await else { return };
+    people(&e, &[("888", "owner")]).await;
+    let (id, hash) = awaiting(&e).await;
+    e.bridge.announce_approvals().await;
+    let before = e.sent().len();
+    e.bridge
+        .handle_event(&pressed("888", "888", "a", id, &hash, "55"))
+        .await;
+    assert_eq!(e.sent().len(), before, "no new message");
+    let edits = edited(&e);
+    assert_eq!(edits.len(), 1, "{edits:?}");
+    assert_eq!(edits[0]["group"], "888");
+    assert_eq!(edits[0]["message_id"], "55");
+    let text = edits[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("✅ Approved by pat\norg/repo #8\nRotate keys"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("I will write here again when it is merged or when it needs you."),
+        "{text}"
+    );
+    assert!(edits[0].get("buttons").is_none(), "the buttons are gone");
+    assert_eq!(
+        e.count("SELECT count(*) FROM approvals WHERE approver = 'telegram:888' AND via = 'chat'")
+            .await,
+        1
+    );
+    // pressing it again (an old message, a second tap): the message says it was answered; nothing is approved twice
+    e.bridge
+        .handle_event(&pressed("888", "888", "a", id, &hash, "55"))
+        .await;
+    assert_eq!(e.count("SELECT count(*) FROM approvals").await, 1);
+    assert!(
+        edited(&e)[1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Already answered\norg/repo #8"),
+        "{:?}",
+        edited(&e)
+    );
+    assert_eq!(e.sent().len(), before);
+}
+
+#[tokio::test]
+async fn a_rejection_and_an_approval_in_a_group_do_not_promise_a_message_later() {
+    let Some(e) = env().await else { return };
+    people(&e, &[("888", "owner")]).await;
+    let (id, hash) = awaiting(&e).await;
+    e.bridge
+        .handle_event(&pressed("-100", "888", "r", id, &hash, "7"))
+        .await;
+    let text = edited(&e)[0]["text"].as_str().unwrap().to_string();
+    assert!(
+        text.starts_with("❌ Rejected by pat\norg/repo #8"),
+        "{text}"
+    );
+    assert!(!text.contains("write here again"), "{text}");
+}
+
+#[tokio::test]
+async fn a_press_that_is_not_allowed_leaves_the_message_and_its_buttons_for_whoever_may_press() {
+    let Some(e) = env().await else { return };
+    let (id, hash) = awaiting(&e).await;
+    people(&e, &[("890", "member")]).await;
+    // in the group, a member presses: refused, and the message is not touched
+    e.bridge
+        .handle_event(&pressed("-100", "890", "a", id, &hash, "7"))
+        .await;
+    assert!(edited(&e).is_empty());
+    assert!(e.last_text().starts_with("Not done"), "{}", e.last_text());
+    // a button that does not match the plan any more loses its buttons
+    e.bridge
+        .handle_event(
+            &json!({"kind": "button", "group": "-100", "user": "890", "message_id": "7",
+                              "data": format!("a:{id}:0000000000000000")}),
+        )
+        .await;
+    assert!(
+        edited(&e)[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("out of date"),
+        "{:?}",
+        edited(&e)
+    );
+}
+
+#[tokio::test]
+async fn when_a_message_cannot_be_edited_the_answer_is_sent_as_a_new_one() {
+    let Some(e) = env().await else { return };
+    people(&e, &[("888", "owner")]).await;
+    let (id, hash) = awaiting(&e).await;
+    std::fs::write(e.dir.path().join("state/edit_fails"), "").unwrap();
+    e.bridge
+        .handle_event(&pressed("888", "888", "a", id, &hash, "55"))
+        .await;
+    assert!(
+        e.last_text().contains("org/repo #8 approved by pat"),
+        "{}",
+        e.last_text()
+    );
+}
+
+#[tokio::test]
+async fn an_approver_who_writes_to_the_bot_sees_what_waits_for_them_with_its_buttons() {
+    let Some(e) = env().await else { return };
+    people(&e, &[("888", "owner"), ("889", "team_approver")]).await;
+    e.bridge.handle_event(&cmd("888", "888", "start", "")).await;
+    assert!(
+        e.last_text().contains("Nothing is waiting for you now."),
+        "{}",
+        e.last_text()
+    );
+    assert_eq!(e.sent().len(), 1);
+    awaiting(&e).await; // level 2
+    sqlx::query("INSERT INTO tickets (service_id, external_ref, state, level, plan_hash, title) SELECT id, '9', 'awaiting_approval', 3, repeat('cd', 32), 'Drop a table' FROM services")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    std::fs::remove_file(e.dir.path().join("state/sent.json")).unwrap();
+    e.bridge.handle_event(&cmd("888", "888", "start", "")).await;
+    let sent = e.sent();
+    assert_eq!(sent.len(), 3, "the status, then the two requests: {sent:?}");
+    assert!(
+        sent[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Waiting for you now: 2."),
+        "{}",
+        sent[0]["text"]
+    );
+    assert!(sent[1]["text"].as_str().unwrap().contains("org/repo #8"));
+    assert!(
+        sent[2]["text"].as_str().unwrap().contains("org/repo #9")
+            && sent[2]["buttons"][0]["data"].is_string(),
+        "the newest is at the bottom, with its buttons: {sent:?}"
+    );
+    // a team approver is shown only what they may approve (up to level 2)
+    std::fs::remove_file(e.dir.path().join("state/sent.json")).unwrap();
+    e.bridge.handle_event(&cmd("889", "889", "start", "")).await;
+    let sent = e.sent();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Waiting for you now: 1."));
+    assert!(sent[1]["text"].as_str().unwrap().contains("org/repo #8"));
+}
+
+#[tokio::test]
+async fn the_person_who_approved_is_told_once_how_it_ended_and_nobody_else() {
+    let Some(e) = env().await else { return };
+    people(&e, &[("888", "owner"), ("889", "owner")]).await;
+    let (id, hash) = awaiting(&e).await;
+    e.bridge.announce_decided().await; // the first round only remembers where it is: it reads no history
+    e.bridge
+        .handle_event(&pressed("888", "888", "a", id, &hash, "55"))
+        .await;
+    let ended = |action: &'static str| {
+        let pool = e.pool.clone();
+        async move {
+            sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('orchestrator', $1, $2, '{}')")
+                .bind(action)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    let to_888 = |e: &Env| {
+        e.sent()
+            .iter()
+            .filter(|m| m["group"] == "888" && m["text"].as_str().unwrap().starts_with("✅ Merged"))
+            .count()
+    };
+    e.bridge.announce_decided().await;
+    assert_eq!(
+        to_888(&e),
+        0,
+        "nothing ended yet; the steps in between are not told"
+    );
+    ended("ticket.merged").await;
+    e.bridge.announce_decided().await;
+    e.bridge.announce_decided().await;
+    assert_eq!(to_888(&e), 1, "once");
+    let text = e.last_text();
+    assert!(
+        text.starts_with("✅ Merged\norg/repo #8\nRotate keys"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("https://tasklane.example/tickets/{id}")),
+        "{text}"
+    );
+    assert!(
+        e.sent().iter().all(|m| m["group"] != "889"),
+        "somebody who did not approve it is not told: {:?}",
+        e.sent()
+    );
+    ended("ticket.failed").await;
+    e.bridge.announce_decided().await;
+    assert!(
+        e.last_text()
+            .starts_with("⚠️ Stopped, and it needs a person\norg/repo #8"),
+        "{}",
+        e.last_text()
+    );
+    // an approval made in the console is not a Telegram chat to write to
+    sqlx::query("UPDATE approvals SET approver = 'console:admin', via = 'console'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let before = e.sent().len();
+    ended("ticket.merged").await;
+    e.bridge.announce_decided().await;
+    assert_eq!(e.sent().len(), before);
 }

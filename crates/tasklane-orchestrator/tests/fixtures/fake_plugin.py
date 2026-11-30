@@ -53,6 +53,13 @@ def read_json(name, default):
         return default
 
 
+def read_lines(name):
+    try:
+        return open(os.path.join(STATE, name)).read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
 def item(ref):
     comments = read_json("comments_" + ref + ".json", [])
     body = "The button colour is wrong."
@@ -324,6 +331,12 @@ def handle(op, params):
         sent = read_json("sent.json", []) + [params]
         json.dump(sent, open(os.path.join(STATE, "sent.json"), "w"))
         return {"message_id": str(len(sent))}
+    if op == "edit":
+        if flag("edit_fails"):
+            raise ValueError("Bad Request: message to edit not found")
+        edited = read_json("edited.json", []) + [params]
+        json.dump(edited, open(os.path.join(STATE, "edited.json"), "w"))
+        return {}
     if op == "leave":
         left = read_json("left.json", []) + [params["group"]]
         json.dump(left, open(os.path.join(STATE, "left.json"), "w"))
@@ -421,7 +434,15 @@ def handle(op, params):
     if op == "comment":
         with open(os.path.join(STATE, "comments.log"), "a") as f:
             f.write(json.dumps({"ref": params["ref"], "body": params["body"]}) + "\n")
-        return {"id": "1"}
+        return {"id": str(len(read_lines("comments.log")))}
+    if op == "edit_comment":
+        if flag("no_edit_comment"):
+            raise KeyError(op)
+        if flag("comment_gone"):
+            raise ValueError("not_found: comment " + params["id"] + " does not exist")
+        with open(os.path.join(STATE, "edits.log"), "a") as f:
+            f.write(json.dumps({"ref": params["ref"], "id": params["id"], "body": params["body"]}) + "\n")
+        return {}
     if op == "open_pr":
         # like GitHub: a second pull request for the same branch is refused
         if flag("pr_branch"):

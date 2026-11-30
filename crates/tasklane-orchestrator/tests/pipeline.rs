@@ -51,11 +51,42 @@ async fn a_level_one_ticket_goes_all_the_way_to_merged_without_a_human() {
         remote_has_branch(&w, &format!("tasklane/{t}")),
         "the runner pushed the branch"
     );
+    // Quiet: a ticket that goes all the way says two things (its status, and that it merged), however many steps it
+    // took. The steps are lines of the status comment, which is edited in place.
     let comments = w.read_state("comments.log");
+    assert_eq!(comments.lines().count(), 2, "{comments}");
     assert!(
-        comments.contains("Opened pull request 7") && comments.contains("Merged pull request 7"),
+        comments.contains("Merged pull request 7")
+            && comments.lines().next().unwrap().contains("**Now:**"),
         "{comments}"
     );
+    assert!(!comments.contains("Opened pull request"), "{comments}");
+    assert_eq!(
+        w.orch.sweep_status().await.unwrap(),
+        1,
+        "the status moved on: one edit"
+    );
+    let edits = w.read_state("edits.log");
+    assert_eq!(edits.lines().count(), 1, "{edits}");
+    let edit: serde_json::Value = serde_json::from_str(edits.lines().next().unwrap()).unwrap();
+    assert_eq!(edit["id"], "1", "it edits the comment it made first");
+    let body = edit["body"].as_str().unwrap();
+    for part in [
+        "worked on this ticket",
+        "**Now:** merged into `main`.",
+        "Triaged as level 1.",
+        "Pull request #7 opened.",
+        "CI passed.",
+        "Merged into `main`.",
+    ] {
+        assert!(body.contains(part), "{part}: {body}");
+    }
+    assert_eq!(
+        w.orch.sweep_status().await.unwrap(),
+        0,
+        "nothing changed: nothing is written"
+    );
+    assert_eq!(w.read_state("edits.log").lines().count(), 1);
     // the merge used a run token with write permissions, not the read token
     assert!(w.read_state("merged").contains("contents:write"));
     assert_eq!(
@@ -1962,10 +1993,15 @@ async fn a_reviewer_who_always_asks_for_the_same_thing_is_heard_twice_and_then_t
         ],
         "sent back twice, then approved with the wish kept as a note"
     );
+    w.orch.sweep_status().await.unwrap();
     assert!(
-        w.read_state("comments.log")
+        w.read_state("edits.log")
             .contains("Not blocking, for people to read"),
-        "the note it could no longer block on is left for people"
+        "the note it could no longer block on is left for people, in the status comment"
+    );
+    assert!(
+        !w.read_state("comments.log").contains("for people to read"),
+        "and it does not make a comment of its own"
     );
     // the second review was told what was asked the first time
     let calls = w.read_state("review_calls.log");

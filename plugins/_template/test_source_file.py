@@ -42,6 +42,18 @@ class Template(unittest.TestCase):
         self.assertEqual(d["result"]["comments"][-1]["body"], "On it")
         self.assertTrue(d["result"]["comments"][-1]["mine"])
 
+    def test_a_comment_can_be_edited_in_place(self):
+        a, b, c, d = talk(self.path,
+                          {"id": 1, "op": "comment", "params": {"service": "acme/shop", "ref": "1", "body": "status: planning"}},
+                          {"id": 2, "op": "edit_comment", "params": {"service": "acme/shop", "ref": "1", "id": "2", "body": "status: done"}},
+                          {"id": 3, "op": "edit_comment", "params": {"service": "acme/shop", "ref": "1", "id": "99", "body": "x"}},
+                          {"id": 4, "op": "get_item", "params": {"service": "acme/shop", "ref": "1"}})
+        self.assertEqual(a["result"]["id"], "2")
+        self.assertTrue(b["ok"])
+        self.assertIn("not_found", c["error"]["message"])
+        self.assertEqual([x["body"] for x in d["result"]["comments"]][-1], "status: done")
+        self.assertEqual(len(d["result"]["comments"]), 2)
+
     def test_changes_start_from_a_cursor_and_report_only_newer_items(self):
         (first,) = talk(self.path, {"id": 1, "op": "list_changes", "params": {}})
         self.assertEqual(first["result"]["items"], [])

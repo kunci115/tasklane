@@ -31,6 +31,7 @@ mod messages;
 mod ownership;
 mod pulls;
 mod references;
+mod status;
 mod steps;
 pub mod steward;
 pub mod sync;

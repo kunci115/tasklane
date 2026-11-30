@@ -22,7 +22,10 @@ Chat channel plug-in for Telegram (role `chat_channel`). Python 3.10+, standard 
 - `receive {timeout_secs}` -> `{events: [...]}`. Long poll (`getUpdates`, max 50 s). The offset is kept in memory and advanced when updates are returned, so an update is delivered once per process.
 - `send {group, text, buttons?: [{label, data}]}` -> `{message_id}` (first message). Plain text, no parse mode. Text over 4096 characters is split; buttons go on the last part. `data` over 64 bytes is a permanent error.
 - `send {recipient_ref, text, link?}` (notifier shape, numeric chat id) -> `{delivered: true}`.
+- `edit {group, message_id, text, buttons?}` -> `{}`. Changes the text of a message the bot sent and, unless `buttons` are given again, takes its buttons away. Text over 4096 characters is cut. Telegram's "message is not modified" is not an error.
 - `leave {group}` -> `{}`.
+
+`receive` runs on a thread of its own, in the order asked; every other op is served at once and answered by its `id`, so a reply to a button or to `/start` never waits for the end of a poll (it used to wait up to the poll timeout).
 
 ## Events
 

@@ -662,6 +662,19 @@ class ListChanges(Base):
 
 
 class Writing(Base):
+    def test_a_comment_is_edited_in_place_and_a_missing_one_says_so(self):
+        R = self.fake.routes
+        R[("PATCH", "/repos/acme/one/issues/comments/999")] = (200, {}, {"id": 999})
+        R[("PATCH", "/repos/acme/one/issues/comments/5")] = (404, {}, {"message": "Not Found"})
+        self.assertEqual(self.ok("edit_comment", {"service": "acme/one", "ref": "12", "id": "999", "body": "now"}), {})
+        self.assertEqual(self.fake.seen("PATCH", "/repos/acme/one/issues/comments/999")[0]["body"], {"body": "now"})
+        e = self.err("edit_comment", {"service": "acme/one", "ref": "12", "id": "5", "body": "now"})
+        self.assertEqual(e["kind"], "permanent")
+        self.assertIn("not_found", e["message"])
+        # an id that is not a number never reaches the API (it could name another path)
+        self.assertEqual(self.err("edit_comment", {"service": "acme/one", "ref": "12", "id": "9/../../x", "body": "b"})["kind"], "permanent")
+        self.assertEqual(self.err("edit_comment", {"service": "acme/one", "ref": "12", "id": "9"})["kind"], "permanent")
+
     def test_create_comment_labels(self):
         R = self.fake.routes
         R[("POST", "/repos/acme/one/issues")] = (201, {}, {"number": 12})

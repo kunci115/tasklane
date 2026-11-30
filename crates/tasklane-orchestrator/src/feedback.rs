@@ -102,11 +102,6 @@ impl Orchestrator {
             )
             .await?;
             tx.commit().await?;
-            self.say(
-                &t,
-                "Thanks, I read the comments on the pull request and I am working on the changes asked for.",
-            )
-            .await;
             sent_back += 1;
         }
         Ok(sent_back)

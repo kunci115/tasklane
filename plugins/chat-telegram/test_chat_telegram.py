@@ -1,8 +1,10 @@
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,10 +21,14 @@ class Fake(ThreadingHTTPServer):
         self.calls = []        # (method, params)
         self.forced = {}       # method -> (status, body)
         self.next_id = 100
+        self.hold_polls = False             # a getUpdates waits, like a long poll with nothing new
+        self.release = threading.Event()    # ... until this is set (or 8 s)
 
     def reset(self):
         self.updates, self.calls, self.forced = [], [], {}
         self.next_id = 100
+        self.hold_polls = False
+        self.release.clear()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -42,6 +48,8 @@ class Handler(BaseHTTPRequestHandler):
         if method == "getMe":
             return self.reply(200, {"ok": True, "result": BOT})
         if method == "getUpdates":
+            if srv.hold_polls:
+                srv.release.wait(8)
             off = params.get("offset", 0)
             return self.reply(200, {"ok": True, "result": [u for u in srv.updates if u["update_id"] >= off]})
         if method == "sendMessage":
@@ -226,6 +234,63 @@ class Telegram(unittest.TestCase):
         self.assertEqual(r["result"], {"delivered": True})
         _, p = self.srv.calls[-1]
         self.assertEqual((p["chat_id"], p["text"]), (42, "done\nhttps://x.test/1"))
+
+    def test_edit_changes_the_text_and_takes_the_buttons_away(self):
+        (r,) = self.run_plugin({"id": 1, "op": "edit", "params": {
+            "group": "42", "message_id": "101", "text": "Approved by sam."}})
+        self.assertEqual(r["result"], {})
+        m, p = self.srv.calls[-1]
+        self.assertEqual(m, "editMessageText")
+        self.assertEqual((p["chat_id"], p["message_id"], p["text"]), (42, 101, "Approved by sam."))
+        self.assertEqual(p["reply_markup"], {"inline_keyboard": []})
+        btns = [{"label": "Approve", "data": "ok:1"}]
+        self.run_plugin({"id": 1, "op": "edit", "params": {"group": "42", "message_id": 101, "text": "again?", "buttons": btns}})
+        self.assertEqual(self.srv.calls[-1][1]["reply_markup"], {"inline_keyboard": [[{"text": "Approve", "callback_data": "ok:1"}]]})
+
+    def test_an_edit_that_changes_nothing_is_not_an_error_but_a_missing_message_is(self):
+        self.srv.forced["editMessageText"] = (400, {"ok": False, "error_code": 400,
+            "description": "Bad Request: message is not modified: specified new message content and reply markup are exactly the same"})
+        (r,) = self.run_plugin({"id": 1, "op": "edit", "params": {"group": "42", "message_id": "101", "text": "same"}})
+        self.assertTrue(r["ok"], r)
+        self.srv.forced["editMessageText"] = (400, {"ok": False, "error_code": 400, "description": "Bad Request: message to edit not found"})
+        (r,) = self.run_plugin({"id": 1, "op": "edit", "params": {"group": "42", "message_id": "101", "text": "x"}})
+        self.assertEqual((r["ok"], r["error"]["kind"]), (False, "permanent"))
+
+    def test_an_edit_needs_a_numeric_chat_message_and_a_text(self):
+        for params in ({"group": "x", "message_id": "1", "text": "t"}, {"group": "1", "message_id": "x", "text": "t"},
+                       {"group": "1", "message_id": "1", "text": ""}, {"group": "1", "text": "t"}):
+            (r,) = self.run_plugin({"id": 1, "op": "edit", "params": params})
+            self.assertEqual((r["ok"], r["error"]["kind"]), (False, "permanent"), params)
+        self.assertFalse([c for c in self.srv.calls if c[0] == "editMessageText"])
+
+    def test_a_send_is_answered_while_a_poll_is_still_waiting(self):
+        # The poll waits for news that does not come. The reply to a button or to /start must not wait for it.
+        self.srv.hold_polls = True
+        env = {"PATH": os.environ.get("PATH", ""), "TELEGRAM_BOT_TOKEN": TOKEN,
+               "TELEGRAM_API_URL": f"http://127.0.0.1:{self.srv.server_port}"}
+        p = subprocess.Popen([sys.executable, "-I", str(SCRIPT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             env=env, text=True)
+        got = queue.Queue()
+        threading.Thread(target=lambda: [got.put(json.loads(l)) for l in p.stdout], daemon=True).start()
+        try:
+            p.stdin.write(json.dumps({"id": 1, "op": "receive", "params": {"timeout_secs": 20}}) + "\n")
+            p.stdin.flush()
+            for _ in range(100):  # the poll has reached Telegram and is held there
+                if any(c[0] == "getUpdates" for c in self.srv.calls):
+                    break
+                time.sleep(0.05)
+            p.stdin.write(json.dumps({"id": 2, "op": "send", "params": {"group": "42", "text": "hi"}}) + "\n")
+            p.stdin.flush()
+            first = got.get(timeout=3)
+            self.assertEqual((first["id"], first["ok"]), (2, True), first)
+            self.srv.release.set()
+            second = got.get(timeout=5)
+            self.assertEqual((second["id"], second["ok"]), (1, True), second)
+        finally:
+            self.srv.release.set()
+            p.stdin.close()
+            p.wait(timeout=10)
+            p.stdout.close()
 
     def test_leave(self):
         (r,) = self.run_plugin({"id": 1, "op": "leave", "params": {"group": "-100"}})

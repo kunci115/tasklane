@@ -19,6 +19,7 @@ Errors use `kind`: `transient`, `permanent`, `unauthorized`, `rate_limited`. Exp
 | `get_item` | `{service, ref}` | `{title, body, author, labels: [string], state: "open"\|"closed", comments: [{author, body, at}]}` |
 | `create_item` | `{service, title, body, labels: [string]}` | `{ref}` |
 | `comment` | `{service, ref, body}` | `{id}` |
+| `edit_comment` | `{service, ref, id, body}` | `{}`. Optional. Changes a comment the plug-in wrote (`id` is the one `comment` returned), in place: an edit notifies nobody. tasklane keeps one status comment per ticket this way (see `10-quiet-notifications.md`). A comment that no longer exists is a permanent error whose message contains `not_found`, which tells the core to write a new one. Without this op the status comment is written once and not updated; the core never falls back to a comment per step. |
 | `set_labels` | `{service, ref, add: [string], remove: [string]}` | `{}` |
 | `detect_facts` | `{service}` | `{language?: string, test_command?: string, environments: [string], protected_paths: [string]}` (best guesses; the registry can override) |
 | `repo_url` | `{service, token?: string}` | `{url}`: a git URL; with a token it embeds the credential for one push or clone. Never logged. |
@@ -85,7 +86,10 @@ The engine must run `triage`, `reviewer` and `ask` read-only (no write tools, no
 |---|---|---|
 | `receive` | `{timeout_secs}` | `{events: [{kind: "message"\|"command"\|"button"\|"joined"\|"left", group, user, text?, command?, args?, data?}]}` (long poll; empty on timeout) |
 | `send` | `{group, text, buttons?: [{label, data}]}` | `{message_id}` |
+| `edit` | `{group, message_id, text, buttons?: [{label, data}]}` | `{}`. Optional. Changes the text of a message `send` made; without `buttons` the message loses its buttons. An edit that changes nothing is not an error. The core uses it to show an answer where the question was; without it, the answer is sent as a new message. |
 | `leave` | `{group}` | `{}` |
+
+A chat plug-in may serve requests at the same time and answer each by its `id` in any order (the Telegram plug-in does: `receive` is a long poll, and a reply must not wait for it).
 
 ## Versioning
 

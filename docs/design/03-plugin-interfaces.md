@@ -58,6 +58,7 @@ Two-way chat (Telegram first).
 |---|---|---|
 | `receive()` | webhook or poll | normalized events: message, command (`/ask`, `/task`), button press, member joined/left |
 | `send(group_or_user, text, buttons?)` | | message id |
+| `edit(group, message_id, text, buttons?)` | | none (optional: shows an answer where the question was) |
 | `leave(group)` | | none |
 
 Rules: unregistered groups are ignored and left. Button presses carry the pressing user's id; the core maps it to a role. Free-text replies never count as approvals. A "member joined" event in a registered group raises an alert.

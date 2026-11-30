@@ -137,6 +137,7 @@ pub fn spawn_background(
     tasks.push(spawn_housekeeping(orch, b.retention_days, &leader, stop));
     tasks.push(spawn_sync(orch, b.sync_every, &leader, stop));
     tasks.push(spawn_report(orch, Duration::from_secs(60), &leader, stop));
+    tasks.push(spawn_status(orch, Duration::from_secs(5), &leader, stop));
     if let Some(bridge) = b.chat {
         tasks.push(spawn_chat(bridge, &leader, stop));
     }
@@ -273,6 +274,33 @@ pub fn spawn_sync(
                     }
                     Ok(_) => {}
                     Err(e) => eprintln!("sync: {e}"),
+                }
+            }
+            if sleep_or_stop(every, &mut stop).await {
+                return;
+            }
+        }
+    })
+}
+
+/// Keeps each ticket's status comment up to date (docs/design/10-quiet-notifications.md). Only the leader does it, so
+/// two processes never edit the same comment. Each round costs O(log n + C) for the C tickets that changed since the
+/// last one, not a pass over all tickets.
+pub fn spawn_status(
+    orch: &Arc<Orchestrator>,
+    every: Duration,
+    leader: &Leadership,
+    stop: &watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let (orch, mut leader, mut stop) = (orch.clone(), leader.clone(), stop.clone());
+    tokio::spawn(async move {
+        loop {
+            if !leader.wait_leader(&mut stop).await {
+                return;
+            }
+            if leader.is_leader() && orch.source_configured().await {
+                if let Err(e) = orch.sweep_status().await {
+                    eprintln!("status comments: {e}");
                 }
             }
             if sleep_or_stop(every, &mut stop).await {

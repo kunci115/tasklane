@@ -138,6 +138,11 @@ class Ops(Base):
         self.assertEqual(self.ok("create_item", {"service": "acme/shop", "title": "T", "body": "B", "labels": ["tasklane"]}), {"ref": "12"})
         self.assertEqual(self.fake.seen("POST", self.project() + "/issues")[0]["body"]["labels"], "tasklane")
         self.assertEqual(self.ok("comment", {"service": "acme/shop", "ref": "12", "body": "hi"}), {"id": "77"})
+        self.R[("PUT", self.project() + "/issues/12/notes/77")] = (200, {}, {"id": 77})
+        self.R[("PUT", self.project() + "/issues/12/notes/5")] = (404, {}, {"message": "404 Not found"})
+        self.assertEqual(self.ok("edit_comment", {"service": "acme/shop", "ref": "12", "id": "77", "body": "now"}), {})
+        self.assertEqual(self.fake.seen("PUT", self.project() + "/issues/12/notes/77")[0]["body"], {"body": "now"})
+        self.assertIn("not_found", self.err("edit_comment", {"service": "acme/shop", "ref": "12", "id": "5", "body": "x"})["message"])
         self.ok("set_labels", {"service": "acme/shop", "ref": "12", "add": ["a", "b"], "remove": ["c"]})
         self.assertEqual(self.fake.seen("PUT", self.project() + "/issues/12")[0]["body"], {"add_labels": "a,b", "remove_labels": "c"})
 

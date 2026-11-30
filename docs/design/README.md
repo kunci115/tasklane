@@ -8,6 +8,7 @@ Status: draft 1. Stage 1 = GitHub as ticket source, Claude as agent engine, one 
 | [02-schema.md](02-schema.md) | Postgres tables |
 | [03-plugin-interfaces.md](03-plugin-interfaces.md) | Contracts for ticket source, agent engine, notifier, chat channel, device adapter, memory |
 | [04-threat-model.md](04-threat-model.md) | Assets, trust boundaries, 12 threats with controls and residual risk, tests owed |
+| [10-quiet-notifications.md](10-quiet-notifications.md) | One living status comment per ticket on the source, and an approver's Telegram request answered in place: a person is told when they are needed and when the work ends, not at every step; with the cost of each part |
 | [09-repository-environments.md](09-repository-environments.md) | Proposal: detect what a repository needs and prepare an offline environment for the agent, with the security limits to agree first |
 
 Diagrams: [`../architecture`](../architecture).

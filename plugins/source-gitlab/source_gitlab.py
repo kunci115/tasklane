@@ -283,6 +283,19 @@ def op_comment(params):
     return {"id": str(d.get("id", ""))}
 
 
+def op_edit_comment(params):
+    """Change a note the bot wrote, in place: an edit notifies nobody, a new note notifies everyone who watches the
+    issue. `id` is the one `comment` returned; a note that is gone is `not_found` (the caller writes a new one)."""
+    svc, ref, nid = p_service(params), p_num(params, "ref"), p_str(params, "id")
+    if not nid.isdigit():
+        raise permanent("param id must be a numeric note id")
+    r = api("PUT", "/projects/%s/issues/%s/notes/%s" % (enc(svc), ref, nid),
+            body={"body": p_str(params, "body")}, allow=(404,))
+    if r.status == 404:
+        raise permanent("not_found: note %s does not exist" % nid)
+    return {}
+
+
 def op_set_labels(params):
     svc, ref = p_service(params), p_num(params, "ref")
     add = ",".join(map(str, params.get("add") or []))
@@ -551,7 +564,7 @@ def op_takeover_repo(params):
 
 
 OPS = {"describe": op_describe, "list_services": op_list_services, "list_changes": op_list_changes,
-       "get_item": op_get_item, "create_item": op_create_item, "comment": op_comment, "set_labels": op_set_labels,
+       "get_item": op_get_item, "create_item": op_create_item, "comment": op_comment, "edit_comment": op_edit_comment, "set_labels": op_set_labels,
        "detect_facts": op_detect_facts, "read_overrides": op_read_overrides, "repo_url": op_repo_url,
        "mint_run_token": op_mint_run_token, "open_pr": op_open_pr, "get_checks": op_get_checks,
        "merge_pr": op_merge_pr, "list_pr_feedback": op_list_pr_feedback, "verify_webhook": op_verify_webhook,

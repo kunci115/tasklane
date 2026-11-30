@@ -2,8 +2,11 @@
 """Chat channel plug-in for Telegram (Bot API over HTTPS, standard library only).
 
 Protocol: one JSON object per line on stdin; one response per line on stdout.
-Role: chat_channel (receive, send, leave). `send` also answers the notifier
+Role: chat_channel (receive, send, edit, leave). `send` also answers the notifier
 shape {recipient_ref, text, link?} when recipient_ref is a numeric chat id.
+
+`receive` is a long poll (up to 50 s) and runs on a thread of its own, in order among themselves; every other op
+is served at once and answered by its id, so a reply to a button or to /start never waits for the end of a poll.
 
 Env: TELEGRAM_BOT_TOKEN (secret), TELEGRAM_API_URL (default
 https://api.telegram.org), TELEGRAM_SKIP_BACKLOG=1 (drop messages older than
@@ -14,8 +17,10 @@ never put into error messages; every outgoing message is also scrubbed.
 """
 import json
 import os
+import queue
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -52,6 +57,7 @@ def scrub(text):
 class State:
     offset = None   # next getUpdates offset
     me = None       # bot identity from getMe
+    out = threading.Lock()       # one response line at a time on stdout
 
 
 def api(method, params=None, timeout=30):
@@ -303,6 +309,29 @@ def op_send(params):
     raise PluginError("permanent", "send needs group+text or recipient_ref+text")
 
 
+def op_edit(params):
+    """Change the text of a message the bot sent and, unless `buttons` are given again, take its buttons away: a
+    request that has been answered stops looking like one that waits. Text over Telegram's limit is cut (an edit
+    cannot be split). Telegram refuses an edit that changes nothing ("message is not modified"); that is the state
+    the caller asked for, so it is not an error."""
+    chat = chat_id_of(params.get("group"))
+    try:
+        mid = int(str(params.get("message_id")).strip())
+    except ValueError:
+        raise PluginError("permanent", "message_id must be a number") from None
+    text = params.get("text")
+    if not isinstance(text, str) or not text:
+        raise PluginError("permanent", "text must be a non-empty string")
+    req = {"chat_id": chat, "message_id": mid, "text": split_text(text)[0], "disable_web_page_preview": True,
+           "reply_markup": keyboard(params["buttons"]) if params.get("buttons") else {"inline_keyboard": []}}
+    try:
+        api("editMessageText", req)
+    except PluginError as e:
+        if "not modified" not in e.message:
+            raise
+    return {}
+
+
 def op_leave(params):
     api("leaveChat", {"chat_id": chat_id_of(params.get("group"))})
     return {}
@@ -323,6 +352,8 @@ def handle(req):
             result = op_receive(params)
         elif op == "send":
             result = op_send(params)
+        elif op == "edit":
+            result = op_edit(params)
         elif op == "leave":
             result = op_leave(params)
         else:
@@ -335,7 +366,29 @@ def handle(req):
             "kind": "transient", "message": scrub(f"internal error: {type(e).__name__}")}}
 
 
+def reply(resp):
+    with State.out:
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+
+
+def serve(req):
+    reply(handle(req))
+
+
+def poller(polls):
+    """The one thread that long-polls, in the order it was asked: two polls at once would read the same updates."""
+    while True:
+        req = polls.get()
+        if req is None:
+            return
+        serve(req)
+
+
 def main():
+    polls = queue.Queue()
+    worker = threading.Thread(target=poller, args=(polls,))
+    worker.start()
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -344,11 +397,15 @@ def main():
             req = json.loads(line)
             if not isinstance(req, dict):
                 raise ValueError("request must be an object")
-            resp = handle(req)
         except ValueError:
-            resp = {"id": None, "ok": False, "error": {"kind": "permanent", "message": "bad json line"}}
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
+            reply({"id": None, "ok": False, "error": {"kind": "permanent", "message": "bad json line"}})
+            continue
+        if req.get("op") == "receive":
+            polls.put(req)
+        else:
+            serve(req)   # the host matches answers by id: a slow poll never holds up a send
+    polls.put(None)
+    worker.join()
 
 
 if __name__ == "__main__":

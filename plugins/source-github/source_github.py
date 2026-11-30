@@ -830,6 +830,21 @@ def op_comment(params):
     return {"id": str(d["id"])}
 
 
+def op_edit_comment(params):
+    """Change the text of a comment the App wrote on an issue, in place. An edit notifies nobody, while every new
+    comment is an email to everyone who watches the issue: this is how a ticket's status is kept up to date
+    without a message per step. `id` is the one `comment` returned. A comment that is gone (deleted by a person) is
+    `not_found`, which tells the caller to write a new one."""
+    svc, cid = p_service(params), p_str(params, "id")
+    if not cid.isdigit():
+        raise permanent("param id must be a numeric comment id")
+    r = app_api("PATCH", f"/repos/{svc}/issues/comments/{cid}",
+                body={"body": p_str(params, "body")}, allow=(404,))
+    if r.status == 404:
+        raise permanent(f"not_found: comment {cid} on {svc} does not exist")
+    return {}
+
+
 def op_set_labels(params):
     svc, ref = p_service(params), p_num(params, "ref")
     add, remove = p_list(params, "add"), p_list(params, "remove")
@@ -1522,7 +1537,7 @@ def op_verify_webhook(params):
 OPS = {
     "describe": op_describe, "list_services": op_list_services,
     "list_changes": op_list_changes, "list_open_issues": op_list_open_issues, "in_branch": op_in_branch, "release_of": op_release_of, "branch_exists": op_branch_exists, "dispatch_workflow": op_dispatch_workflow, "close_item": op_close_item, "get_item": op_get_item, "fetch_attachments": op_fetch_attachments,
-    "create_item": op_create_item, "comment": op_comment,
+    "create_item": op_create_item, "comment": op_comment, "edit_comment": op_edit_comment,
     "set_labels": op_set_labels, "detect_facts": op_detect_facts, "read_overrides": op_read_overrides,
     "repo_url": op_repo_url, "mint_run_token": op_mint_run_token,
     "open_pr": op_open_pr, "get_checks": op_get_checks, "get_user": op_get_user, "list_pulls": op_list_pulls, "get_pull": op_get_pull, "create_repo": op_create_repo,

@@ -184,7 +184,6 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             o.enqueue(&mut tx, t.id, "develop", 0.0).await?;
             o.finish_job(&mut tx, job).await?;
             tx.commit().await?;
-            o.say(&t, &format!("{reason}. Trying once more.")).await;
             Ok(RunResult::Moved {
                 ticket_id: t.id,
                 to: State::Developing,

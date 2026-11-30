@@ -24,7 +24,7 @@ The exact operations and JSON shapes for every role are in [docs/design/06-plugi
 
 ## Start from the template
 
-[`plugins/_template`](../plugins/_template) is a complete, tested ticket source whose tickets live in one JSON file. It implements the operations that let tasklane read tickets and comment (`describe`, `list_services`, `list_changes`, `get_item`, `comment`), which is enough to run a repository in `triage` mode.
+[`plugins/_template`](../plugins/_template) is a complete, tested ticket source whose tickets live in one JSON file. It implements the operations that let tasklane read tickets and comment (`describe`, `list_services`, `list_changes`, `get_item`, `comment`, `edit_comment`), which is enough to run a repository in `triage` mode. `edit_comment` (`{service, ref, id, body}`, `id` from `comment`) is what lets tasklane keep one status comment per ticket up to date without a new comment, and so an email, at every step; a comment that is gone is a permanent error with `not_found` in its message. Without it the status is written once and not updated.
 
 1. Copy the directory to `plugins/source-yours/` and rename the files.
 2. Replace the file access with calls to your tracker's API. Keep the structure: a table of operations, one function each, a `handle` that turns every failure into an error response.

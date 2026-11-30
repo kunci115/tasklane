@@ -190,17 +190,18 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     o.finish_job(&mut tx, job).await?;
     tx.commit().await?;
 
-    let note = match to {
-        State::Queued => format!("Triaged as level {}. Plan: {}\n\nStarting development.", u8::from(level), out.plan),
-        State::AwaitingApproval => format!(
-            "Triaged as level {} ({}). Plan: {}\n\nWaiting for approval by someone with the right role.",
-            u8::from(level),
-            if why.is_empty() { "model judgement".to_string() } else { why.join(", ") },
-            out.plan
-        ),
-        _ => format!("I need more information before I can start:\n- {}", out.questions.join("\n- ")),
-    };
-    o.say(&t, &note).await;
+    // The first word on a ticket is its status comment, which is then edited as the ticket moves; a question for the
+    // reporter is a comment of its own, because the reporter has to be told.
+    match to {
+        State::Queued | State::AwaitingApproval => o.open_status(t.id).await,
+        _ => {
+            let note = format!(
+                "I need more information before I can start:\n- {}",
+                out.questions.join("\n- ")
+            );
+            o.say(&t, &note).await;
+        }
+    }
     Ok(RunResult::Moved {
         ticket_id: t.id,
         to,

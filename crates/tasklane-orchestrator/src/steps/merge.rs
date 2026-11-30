@@ -222,10 +222,8 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         State::Merged => {
             o.say(&t, &format!("Merged pull request {pr} into `{}`. This issue stays open until the change reaches `{}`; tasklane closes it then.", t.base_branch(), t.default_branch())).await
         }
-        State::Developing => {
-            o.say(&t, &format!("Pull request {pr} no longer merges into `{}` (another change reached it first). Bringing the branch up to date; the reviewer and CI look at the result again.", t.base_branch())).await
-        }
-        _ => o.say(&t, &format!("Merge was refused ({reason}); checking again.")).await,
+        // a merge that goes round again (the branch moved, a check is failing) is a line of the status comment
+        _ => {}
     }
     Ok(RunResult::Moved {
         ticket_id: t.id,

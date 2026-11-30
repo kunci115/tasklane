@@ -153,14 +153,14 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     o.enqueue(&mut tx, t.id, "review", 0.0).await?;
     o.finish_job(&mut tx, job).await?;
     tx.commit().await?;
-    o.say(
-        &t,
-        &match left_open {
-            None => format!("Opened pull request {pr_ref}. The reviewer looks at it first, then CI is checked."),
-            Some(old) => format!("Opened pull request {pr_ref}. The reviewer looks at it first, then CI is checked. It replaces pull request {old}, which I could not close: please close that one by hand."),
-        },
-    )
-    .await;
+    // "Opened" is a line of the status comment; only an old pull request that could not be closed needs a person
+    if let Some(old) = left_open {
+        o.say(
+            &t,
+            &format!("Pull request {pr_ref} replaces pull request {old}, which I could not close: please close that one by hand."),
+        )
+        .await;
+    }
     Ok(RunResult::Moved {
         ticket_id: t.id,
         to: State::CiRunning,

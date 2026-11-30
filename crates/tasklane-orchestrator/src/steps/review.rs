@@ -279,44 +279,12 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     .await?;
     o.finish_job(&mut tx, job).await?;
     tx.commit().await?;
-    match to {
-        State::AwaitingApproval => {
-            o.say(
-                &t,
-                &format!("The reviewer wants a person to decide: {notes}"),
-            )
-            .await
-        }
-        State::Developing => {
-            o.say(
-                &t,
-                &format!(
-                    "The reviewer asked for changes: {notes}\n\nThe developer works on it again, and CI runs again on what it changes."
-                ),
-            )
-                .await
-        }
-        _ => {}
-    }
-    // An approval that follows a round of changes says so on the ticket, with what had been asked,
-    // so a person reading it can tell whether that was answered rather than find a merge.
-    if verdict == "approve" && round > 0 && !previous.is_empty() {
+    // Only a person being needed is a comment of its own. The changes the reviewer asked for, and what it left for
+    // people to read, are lines of the status comment (see `status.rs`).
+    if to == State::AwaitingApproval {
         o.say(
             &t,
-            &format!(
-                "The reviewer approved after {round} round(s) of changes. It had asked for:\n{}",
-                lines_of(&previous)
-            ),
-        )
-        .await;
-    }
-    if verdict == "approve" && !left.is_empty() {
-        o.say(
-            &t,
-            &format!(
-                "The reviewer approved this. Not blocking, for people to read:\n{}",
-                lines_of(&left)
-            ),
+            &format!("The reviewer wants a person to decide: {notes}"),
         )
         .await;
     }

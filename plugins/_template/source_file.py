@@ -105,8 +105,21 @@ def op_comment(params):
     return {"id": str(len(it["comments"]))}
 
 
+def op_edit_comment(params):
+    """Change a comment in place (a status that is kept up to date without a new comment per step)."""
+    data = load()
+    it = issue(data, params)
+    try:
+        c = it.get("comments", [])[int(need(params, "id")) - 1]
+    except (ValueError, IndexError):
+        raise PluginError("permanent", "not_found: no such comment")
+    c["body"] = need(params, "body")
+    save(data)
+    return {}
+
+
 OPS = {"describe": op_describe, "list_services": op_list_services, "list_changes": op_list_changes,
-       "get_item": op_get_item, "comment": op_comment}
+       "get_item": op_get_item, "comment": op_comment, "edit_comment": op_edit_comment}
 
 
 def handle(req):

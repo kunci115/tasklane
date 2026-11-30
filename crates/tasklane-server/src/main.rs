@@ -120,6 +120,7 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
             chat: PluginClient::spawn(spec)?,
             channel: "telegram".into(),
             user_daily_limit: s.user_daily_limit,
+            public_url: s.public_url.clone(),
         })),
         _ => None,
     };
