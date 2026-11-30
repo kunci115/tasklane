@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Form, Path, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -13,7 +13,32 @@ use super::ui::{empty, head, icon, render};
 use super::{csrf_ok, forbidden, guard, redirect, AppState};
 use crate::esc;
 
-pub async fn page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+pub struct NoteQuery {
+    why: Option<String>,
+}
+
+/// What a refused "Add a person" says on the page. The address carries only a short code and the words
+/// live here, so a link cannot make the console show text of someone else's choosing. Cost: O(1).
+fn add_note(code: &str) -> Option<&'static str> {
+    match code {
+        "telegram_id" => Some("Nobody was added. A Telegram id is a number such as 123456789, not a username. The person can see theirs by writing to @userinfobot in Telegram."),
+        "github_login" => Some("Nobody was added. That is not a GitHub login: letters, digits and single hyphens, up to 39 characters."),
+        _ => None,
+    }
+}
+
+/// A Telegram user id: digits only. Approval buttons are matched against it, so a username never matches.
+/// Cost: O(len), at most 15 bytes.
+fn telegram_id(s: &str) -> bool {
+    (1..=15).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub async fn page(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(nq): Query<NoteQuery>,
+) -> Response {
     let sess = match guard(&st, &headers).await {
         Ok(s) => s,
         Err(r) => return r,
@@ -24,6 +49,9 @@ pub async fn page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
         "Who can approve changes. Being in a chat group never gives that right.",
         "",
     );
+    if let Some(note) = nq.why.as_deref().and_then(add_note) {
+        b.push_str(&format!("<div class=\"notice warn\">{note}</div>"));
+    }
     b.push_str(
         "<div class=\"card\" style=\"margin-bottom:1rem\"><div class=\"grid g3\">\
 <div><span class=\"pill ok\">owner</span><p class=\"small muted\">Approves anything, including level 3 (secrets, payments, personal data).</p></div>\
@@ -77,7 +105,13 @@ pub async fn page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
             "<tr><td>{}</td><td>{}{}</td><td><span class=\"pill {pill}\">{}</span></td><td>{credit_form}</td><td>{signin}</td><td style=\"text-align:right\">{}</td></tr>",
             esc(&channel),
             esc(&reference),
-            if builtin { " <span class=\"muted small\">(you, signed in with the admin token)</span>" } else { "" },
+            if builtin {
+                " <span class=\"muted small\">(you, signed in with the admin token)</span>"
+            } else if channel == "telegram" && !telegram_id(&reference) {
+                " <span class=\"pill warn\" title=\"Buttons are matched against the number, so this person can never approve. Remove the row and add their Telegram id.\">not a Telegram id</span>"
+            } else {
+                ""
+            },
             esc(&role.replace('_', " ")),
             if builtin {
                 String::new()
@@ -133,6 +167,12 @@ pub async fn add(
             "check the fields",
         )
             .into_response();
+    }
+    if f.channel == "telegram" && !telegram_id(reference) {
+        return redirect("/people?why=telegram_id");
+    }
+    if f.channel == "github" && !tasklane_orchestrator::valid_login(reference) {
+        return redirect("/people?why=github_login");
     }
     let _ = sqlx::query("INSERT INTO principals (channel, ref, role) VALUES ($1, $2, $3) ON CONFLICT (channel, ref) DO UPDATE SET role = $3")
         .bind(&f.channel)

@@ -1432,6 +1432,77 @@ async fn a_person_chooses_whether_the_history_credits_them_and_only_a_real_login
 }
 
 #[tokio::test]
+async fn a_telegram_username_is_refused_on_the_page_and_an_old_wrong_row_is_flagged() {
+    let Some(e) = env().await else { return };
+    let add = |channel: &str, who: &str| {
+        format!(
+            "csrf={}&channel={channel}&reference={who}&role=owner",
+            e.csrf
+        )
+    };
+    for (channel, who, why) in [
+        ("telegram", "somebody", "telegram_id"),
+        ("telegram", "%401234", "telegram_id"),
+        ("telegram", "1234567890123456", "telegram_id"),
+        ("github", "not+a+login", "github_login"),
+    ] {
+        let (st, h, _) = send(
+            &e.app,
+            form("/people", add(channel, who), Some(e.cookie.clone())),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER, "{who}");
+        assert_eq!(h[header::LOCATION], format!("/people?why={why}").as_str());
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM principals WHERE channel <> 'console'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "nothing was added");
+    let (_, _, page) = send(
+        &e.app,
+        get("/people?why=telegram_id", Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(page.contains("not a username"));
+    let (_, _, page) = send(
+        &e.app,
+        get("/people?why=%3Cb%3Ezzqx", Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(
+        !page.contains("zzqx"),
+        "the words never come from the address"
+    );
+    // a number is accepted, and a row that was saved before this check is marked
+    assert_eq!(
+        send(
+            &e.app,
+            form(
+                "/people",
+                add("telegram", "123456789"),
+                Some(e.cookie.clone())
+            )
+        )
+        .await
+        .0,
+        StatusCode::SEE_OTHER
+    );
+    sqlx::query(
+        "INSERT INTO principals (channel, ref, role) VALUES ('telegram', 'somebody', 'owner')",
+    )
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    let (_, _, page) = send(&e.app, get("/people", Some(e.cookie.clone()))).await;
+    assert_eq!(
+        page.matches("not a Telegram id").count(),
+        1,
+        "only the username row is marked"
+    );
+}
+
+#[tokio::test]
 async fn people_can_be_added_changed_and_removed_but_not_the_built_in_admin() {
     let Some(e) = env().await else { return };
     let add = |channel: &str, who: &str, role: &str| {
@@ -4378,17 +4449,62 @@ async fn the_developers_browser_needs_the_preview_and_is_switched_on_per_reposit
         .unwrap();
     let url = format!("/services/{id}/profile");
     let body = |extra: &str| format!("csrf={}&system=&test_command=&{extra}", e.csrf);
-    let (st, _, msg) = send(
+    // No preview: the rest of the form is saved, the browser stays off and the page says why.
+    let (st, h, _) = send(
         &e.app,
         form(
             &url,
-            body("preview_command=&preview_port=&browser=on"),
+            body("preview_command=&preview_port=&browser=on&model=sonnet"),
             Some(e.cookie.clone()),
         ),
     )
     .await;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(msg.contains("needs the preview"), "{msg}");
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let to = h[header::LOCATION].to_str().unwrap().to_string();
+    assert_eq!(to, format!("/services?fix={id}&why=browser#br{id}"));
+    let (model, on): (String, bool) = sqlx::query_as(
+        "SELECT agent_profile->>'model', (agent_profile->>'browser')::bool FROM services WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!((model.as_str(), on), ("sonnet", false));
+    let (_, _, page) = send(
+        &e.app,
+        get(to.split('#').next().unwrap(), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(
+        page.contains("Everything else was saved, but the browser stayed off")
+            && page.contains("org/repo."),
+        "the page explains what was kept back"
+    );
+    // a code the console does not know shows nothing, and the words never come from the address
+    let (_, _, page) = send(
+        &e.app,
+        get(
+            &format!("/services?fix={id}&why=%3Cb%3Ezzqx"),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert!(!page.contains("zzqx") && !page.contains("class=\"notice warn\"><strong>org/repo"));
+    // the page the person was on is kept
+    let (st, h, _) = send(
+        &e.app,
+        form(
+            &url,
+            body("preview_command=&preview_port=&browser=on&ret=q%3Drepo%26per%3D24"),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(
+        h[header::LOCATION],
+        format!("/services?q=repo&per=24&fix={id}&why=browser#br{id}").as_str()
+    );
     let (st, _, _) = send(
         &e.app,
         form(

@@ -21,6 +21,19 @@ pub struct ListQuery {
     per: Option<u32>,
     archived: Option<String>,
     hidden: Option<String>,
+    /// A repository whose settings save kept something back, and why (a code from `save_note`).
+    fix: Option<i64>,
+    why: Option<String>,
+}
+
+/// What a settings save says on the Repositories page when it did not apply everything. The address
+/// carries only a short code and the words live here, so a link cannot make the console show text
+/// of someone else's choosing. Cost: O(1), a match over a fixed set.
+fn save_note(code: &str) -> Option<&'static str> {
+    match code {
+        "browser" => Some("Everything else was saved, but the browser stayed off. It opens only the app the agent starts inside the sandbox: never a website or another service, and it cannot sign in anywhere. So it needs Preview: command and Preview: port first. Fill both, then tick it again."),
+        _ => None,
+    }
 }
 
 /// The names in a `TASKLANE_HIDDEN_REPOS` value: full repository names, comma separated, white space around a name
@@ -221,6 +234,21 @@ pub async fn page(
             esc(&q),
         ),
     );
+    if let (Some(id), Some(note)) = (lq.fix, lq.why.as_deref().and_then(save_note)) {
+        let name: Option<String> =
+            sqlx::query_scalar("SELECT external_id FROM services WHERE id = $1")
+                .bind(id)
+                .fetch_optional(st.orch.pool())
+                .await
+                .ok()
+                .flatten();
+        if let Some(name) = name {
+            b.push_str(&format!(
+                "<div class=\"notice warn\"><strong>{}.</strong> {note}</div>",
+                esc(&name)
+            ));
+        }
+    }
     b.push_str(
         "<div class=\"card\" style=\"margin-bottom:1rem\"><div class=\"grid g3\">\
 <div><span class=\"pill\">watch</span><p class=\"small muted\">Listed only. tasklane does nothing: no reading, no model runs.</p></div>\
@@ -389,7 +417,7 @@ pub async fn page(
 <div class=\"field\"><label for=\"s{id}\">Instructions for the agent</label><textarea id=\"s{id}\" name=\"system\" maxlength=\"4000\" placeholder=\"For example: follow the existing code style; never change generated files.\">{}</textarea></div>\
 <div class=\"field\"><label for=\"t{id}\">Test command the agent may run</label><input id=\"t{id}\" type=\"text\" name=\"test_command\" maxlength=\"200\" value=\"{}\" placeholder=\"pytest -q\"><div class=\"hint\">One command, no parentheses or line breaks.</div></div>\
 <div class=\"field\"><label for=\"pc{id}\">Preview: command that starts the app</label><input id=\"pc{id}\" type=\"text\" name=\"preview_command\" maxlength=\"300\" value=\"{}\" placeholder=\"python3 -m http.server 3000\"></div><div class=\"field\"><label for=\"pp{id}\">Preview: port</label><input id=\"pp{id}\" type=\"text\" name=\"preview_port\" maxlength=\"5\" value=\"{}\" placeholder=\"3000\"><div class=\"hint\">Lets the developer agent look at what it builds (a screenshot, with Obscura). Needs the sandbox image built with Obscura; see the operations guide. Leave both empty to turn it off.</div></div>\
-<div class=\"field\"><label for=\"br{id}\"><input id=\"br{id}\" type=\"checkbox\" name=\"browser\" value=\"on\"{}> Let the developer use a browser</label><div class=\"hint\">Needs the preview above. The developer can then open the app, click, type, read the page, the console messages and the network requests, and take screenshots, only on the preview address inside the sandbox. Works with the Docker sandbox built with Obscura and the egress-limited network (see the operations guide).</div></div>\
+<div class=\"field\"><label for=\"br{id}\"><input id=\"br{id}\" type=\"checkbox\" name=\"browser\" value=\"on\"{}> Let the developer use a browser</label><div class=\"hint\">Needs the preview above; without one it stays off. The developer can then open the app, click, type, read the page, the console messages and the network requests, and take screenshots, only on the preview address inside the sandbox: not websites, not other services, and it cannot sign in anywhere. Works with the Docker sandbox built with Obscura and the egress-limited network (see the operations guide).</div></div>\
 <div class=\"field\"><label for=\"at{id}\"><input id=\"at{id}\" type=\"checkbox\" name=\"attachments\" value=\"on\"{}> Let the agents look at pictures and PDFs in the issue</label><div class=\"hint\">Screenshots and PDF files (up to 5, 5 MB each) shown in the issue or its comments are downloaded by tasklane and opened by the agent. Files from people with no link to the repository are seen by triage only, never by the developer. Turn this off if issues may hold private pictures.</div></div>\
 <div class=\"field\"><label for=\"ar{id}\"><input id=\"ar{id}\" type=\"checkbox\" name=\"ask_on_risk\" value=\"on\"{}> Ask a person about risky tickets, even in full mode</label><div class=\"hint\">Off (the default): full mode runs on its own from issue to merge, and a person is needed only when something fails. On: a risky ticket waits for approval first, meaning a high risk level, an issue from someone who is not a collaborator, a change to a protected path or a very big change, or a reviewer who wants a person to decide.</div></div>
 <div class=\"field\"><label for=\"nd{id}\"><input id=\"nd{id}\" type=\"checkbox\" name=\"careful\" value=\"on\"{}> Ask instead of assuming (for repositories that handle money or data)</label><div class=\"hint\">Off (the default): the agents make a reasonable assumption and state it in the plan. On: triage puts anything the work depends on that nobody settled, such as how real data looks when only an example is given, into questions, and the ticket waits for the reporter; the developer changes only what the ticket asks, takes the narrower reading and says what a person must check against real data; the reviewer says what it could not verify.</div></div>
@@ -693,16 +721,31 @@ pub struct ModeIn {
     ret: Option<String>,
 }
 
-/// Back to the same filtered page after a change. Only a plain query string is accepted.
-fn back(ret: Option<&str>) -> Response {
-    match ret.filter(|r| {
+/// The page query a form wants to return to, if it is a plain query string. Cost: O(len), at most 300 bytes.
+fn plain_query(ret: Option<&str>) -> Option<&str> {
+    ret.filter(|r| {
         r.len() <= 300
             && r.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"=&%+-_.~".contains(&b))
-    }) {
-        Some(r) if !r.is_empty() => redirect(&format!("/services?{r}")),
-        _ => redirect("/services"),
+    })
+    .filter(|r| !r.is_empty())
+}
+
+/// Back to the same filtered page after a change. Only a plain query string is accepted.
+fn back(ret: Option<&str>) -> Response {
+    match plain_query(ret) {
+        Some(r) => redirect(&format!("/services?{r}")),
+        None => redirect("/services"),
     }
+}
+
+/// Back to the same page with a note (`save_note`) about repository `id`, scrolled to its browser switch
+/// (the card's settings open by themselves when the address points inside them).
+fn back_noted(ret: Option<&str>, id: i64, code: &str) -> Response {
+    let keep = plain_query(ret)
+        .map(|r| format!("{r}&"))
+        .unwrap_or_default();
+    redirect(&format!("/services?{keep}fix={id}&why={code}#br{id}"))
 }
 
 pub async fn set_mode(
@@ -944,14 +987,10 @@ pub async fn set_profile(
         )
             .into_response();
     }
-    let browser = f.browser.as_deref() == Some("on");
-    if browser && (pcmd.is_empty() || port.is_none()) {
-        return (
-            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-            "the browser needs the preview: set the command that starts the app and its port first",
-        )
-            .into_response();
-    }
+    // The browser looks only at the preview, so it needs one. The rest of the form is still saved and
+    // the page says why the browser stayed off, instead of throwing everything away.
+    let browser_asked = f.browser.as_deref() == Some("on");
+    let browser = browser_asked && !pcmd.is_empty() && port.is_some();
     let model = f.model.trim();
     if model.len() > 100
         || !model
@@ -1042,6 +1081,9 @@ pub async fn set_profile(
         .bind(json!({"service_id": id}))
         .execute(st.orch.pool())
         .await;
+    if browser_asked && !browser {
+        return back_noted(f.ret.as_deref(), id, "browser");
+    }
     back(f.ret.as_deref())
 }
 
