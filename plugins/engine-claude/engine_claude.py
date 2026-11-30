@@ -29,6 +29,7 @@ PROTOCOL_MAJOR = 1
 VERSION = "0.1.0"
 
 CRED_VARS = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+REVIEW_CATEGORIES = ("ticket_mismatch", "bug", "security", "missing_tests", "breaks_existing", "repo_rules", "performance")
 ROLES = ("triage", "dev", "reviewer", "ask", "duplicate", "device", "planner")
 DEFAULT_MAX_SECS = 900
 MAX_TEXT = 200_000  # characters of untrusted text accepted per field
@@ -59,8 +60,19 @@ still make every change you can, and say in the summary what is left for a perso
 Finish with a short plain-text summary of what you changed and why.""",
     "reviewer": """\
 Role: reviewer (read-only). Review the diff against the ticket.
-Also give a short Big-O analysis of the code the diff adds or changes, in "complexity": time and memory in terms of the sizes that matter (rows, items, users, requests). Look for loops over collections, nested loops, a query or request inside a loop (N+1), repeated scans or sorts, unbounded recursion, and data held whole in memory. Name the worst path and say what it grows with, for example "O(n) queries for n rows: batch them". If nothing meaningful changes, say "no meaningful change". A new path worse than linear on data that can grow is a reason for "changes".
-Reply with ONLY one JSON object: {"verdict": "approve"|"changes"|"escalate", "notes": "<short notes>", "complexity": "<short Big-O analysis>"}""",
+You may hold the change back ONLY for these, and only in the lines the diff adds or changes:
+  ticket_mismatch  the change does something other than the ticket and the <team_message> blocks say (a decision in a team message wins over the ticket text; if the ticket is merely unclear, that is not a mismatch)
+  bug              wrong behaviour you can point to
+  security         injection, a leaked secret, missing authorisation
+  missing_tests    new behaviour with no test
+  breaks_existing  behaviour that was not meant to change now changes
+  repo_rules       a written rule of the repository (its contributing guide, its gates) that the diff breaks
+  performance      a new path worse than linear on data that grows
+Everything else is NOT a reason to hold the change back: style, naming, another design you would prefer, extra scope, future work, "confirm with the author or the team". If you notice such a thing, list it as a "note", which is read by people and does not stop the change.
+Report each thing as a finding {"category": <one of the seven>, "severity": "blocker"|"note", "file": "<path or empty>", "issue": "<one sentence a developer can act on>"}. A "blocker" must be something the developer can fix in the code. If you find no blocker, the verdict is "approve".
+If <round> is above 0 the developer already answered an earlier review: first check whether each of <previous_findings> is fixed, and raise nothing new except a bug or a security problem.
+Also give a short Big-O analysis of the code the diff adds or changes, in "complexity": time and memory in terms of the sizes that matter (rows, items, users, requests). Look for loops over collections, nested loops, a query or request inside a loop (N+1), repeated scans or sorts, unbounded recursion, and data held whole in memory. Name the worst path and say what it grows with, for example "O(n) queries for n rows: batch them". If nothing meaningful changes, say "no meaningful change". A new path worse than linear on data that can grow is a "performance" finding.
+Reply with ONLY one JSON object: {"verdict": "approve"|"changes", "notes": "<short notes>", "findings": [{"category": "...", "severity": "blocker"|"note", "file": "...", "issue": "..."}], "complexity": "<short Big-O analysis>"}""",
     "duplicate": """\
 Role: duplicate finder (read-only, no tools needed). Decide whether the new ticket reports the SAME problem as one of the earlier tickets listed in <candidates>.
 Reply with ONLY one JSON object: {"duplicate_of": "<ref of the earlier ticket>" or null, "reason": "<one short sentence>"}.
@@ -88,7 +100,11 @@ SCHEMAS = {
         "questions": {"type": "array", "items": {"type": "string"}}}},
     "reviewer": {"type": "object", "required": ["verdict", "notes"], "properties": {
         "verdict": {"type": "string", "enum": ["approve", "changes", "escalate"]},
-        "notes": {"type": "string"}, "complexity": {"type": "string"}}},
+        "notes": {"type": "string"}, "complexity": {"type": "string"},
+        "findings": {"type": "array", "items": {"type": "object", "required": ["category", "severity", "issue"], "properties": {
+            "category": {"type": "string", "enum": ["ticket_mismatch", "bug", "security", "missing_tests", "breaks_existing", "repo_rules", "performance"]},
+            "severity": {"type": "string", "enum": ["blocker", "note"]},
+            "file": {"type": "string"}, "issue": {"type": "string"}}}}}},
     "duplicate": {"type": "object", "required": ["duplicate_of", "reason"], "properties": {
         "duplicate_of": {"type": ["string", "null"]}, "reason": {"type": "string"}}},
     "device": {"type": "object", "required": ["status", "reason"], "properties": {
@@ -197,6 +213,15 @@ def build_prompt(role, params):
         parts += ["", "The previous attempt did not finish. Here is what was reported. Address it as it concerns this ticket.",
                   "<feedback>", escape_untrusted(fb)[:8000], "</feedback>"]
     if role == "reviewer":
+        rnd = params.get("round")
+        parts += ["", "<round>%d</round>" % (rnd if isinstance(rnd, int) and rnd >= 0 else 0)]
+        prev = params.get("previous_findings")
+        if isinstance(prev, list) and prev:
+            parts += ["<previous_findings>"]
+            for p in prev[:20]:
+                if isinstance(p, dict):
+                    parts.append(escape_untrusted("[%s] %s: %s" % (str(p.get("category", ""))[:40], str(p.get("file", ""))[:200], str(p.get("issue", ""))[:600])))
+            parts += ["</previous_findings>"]
         parts += ["", "<diff>", escape_untrusted(params.get("diff", "")), "</diff>"]
     if role == "device":
         info = {"incident": params.get("incident"), "device": params.get("device"),
@@ -488,6 +513,15 @@ def validate(role, obj):
         if not isinstance(notes, str):
             return None
         out = {"verdict": obj["verdict"], "notes": notes}
+        raw = obj.get("findings")
+        if isinstance(raw, list):
+            found = []
+            for x in raw[:20]:
+                if (isinstance(x, dict) and x.get("category") in REVIEW_CATEGORIES and x.get("severity") in ("blocker", "note")
+                        and isinstance(x.get("issue"), str) and x["issue"].strip()):
+                    found.append({"category": x["category"], "severity": x["severity"],
+                                  "file": x["file"][:200] if isinstance(x.get("file"), str) else "", "issue": x["issue"].strip()[:600]})
+            out["findings"] = found
         cx = obj.get("complexity")
         if isinstance(cx, str) and cx.strip():
             out["complexity"] = cx.strip()[:2000]

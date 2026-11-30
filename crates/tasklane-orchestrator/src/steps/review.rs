@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use tasklane_core::{Actor, Level, State};
+use tasklane_core::{decide_review, Actor, Finding, Level, ReviewOutcome, State};
 use tasklane_queue::ClaimedJob;
 
 use super::{sha256_hex, text_of};
@@ -82,6 +82,9 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     o.check_budget(t.id).await?;
     let item = o.item(&t).await?;
     let pending = o.pending_messages(t.id).await;
+    // how many times the work was sent back already, and what was asked the last time
+    let round = review_rounds(o, t.id).await;
+    let previous = previous_blockers(o, t.id).await;
     let out = o
         .engine
         .call(
@@ -96,6 +99,8 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
                 "run_key": format!("t{}", t.id),
                 "tools": o.tools_for(&t.service, "reviewer").await,
                 "diff": diff,
+                "round": round,
+                "previous_findings": previous,
                 "budget": {"max_secs": o.cfg.call_timeout.as_secs(), "max_tokens": 100000},
                 "read_only": true
             }),
@@ -110,13 +115,45 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         .unwrap_or_default()
         .to_string();
     let mut notes = text_of(&out, "notes");
-    // Nobody is asked in full mode: a reviewer who wants a person to decide sends the work back instead.
-    let verdict = if verdict == "escalate" && t.unattended() {
-        notes = format!("The reviewer was unsure and no person is asked in this repository, so please address this: {notes}");
-        "changes".to_string()
-    } else {
-        verdict
-    };
+    // What the reviewer may hold the change back for is a fixed list, and the rounds are counted:
+    // only a blocking finding in that list sends the work back, and the last round cannot, unless
+    // it is a bug or a security problem. Nobody is asked in full mode: a reviewer who wants a
+    // person to decide is treated like one who asks for changes.
+    let findings = findings_of(&out, &verdict, &notes);
+    let mut verdict = verdict;
+    let mut left: Vec<Finding> = Vec::new();
+    let mut blockers: Vec<Finding> = Vec::new();
+    if verdict == "approve" {
+        left = findings.clone();
+    } else if verdict == "changes" || (verdict == "escalate" && t.unattended()) {
+        match decide_review(
+            "changes",
+            &findings,
+            round,
+            o.cfg.max_review_rounds,
+            &previous,
+        ) {
+            ReviewOutcome::Approve { notes: n } => {
+                verdict = "approve".into();
+                left = n;
+            }
+            ReviewOutcome::Changes {
+                blockers: b,
+                notes: n,
+            } => {
+                verdict = "changes".into();
+                notes = lines_of(&b);
+                blockers = b;
+                left = n;
+            }
+            ReviewOutcome::Stop { blockers: b } => {
+                return Err(Error::Fatal(format!(
+                    "the reviewer still sees a problem after {round} rounds of changes, so a person must look at it: {}",
+                    lines_of(&b)
+                )));
+            }
+        }
+    }
 
     let mut tx = o.begin(job).await?;
     let to = match verdict.as_str() {
@@ -184,7 +221,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         &mut tx,
         t.id,
         "ticket.reviewed",
-        json!({"verdict": verdict, "notes": notes, "head": reviewed_head}),
+        json!({"verdict": verdict, "notes": notes, "head": reviewed_head, "round": round, "blockers": blockers, "left": left}),
     )
     .await?;
     o.finish_job(&mut tx, job).await?;
@@ -208,8 +245,94 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         }
         _ => {}
     }
+    if verdict == "approve" && !left.is_empty() {
+        o.say(
+            &t,
+            &format!(
+                "The reviewer approved this. Not blocking, for people to read:\n{}",
+                lines_of(&left)
+            ),
+        )
+        .await;
+    }
     Ok(RunResult::Moved {
         ticket_id: t.id,
         to,
     })
+}
+
+/// The findings of a reviewer's answer. An engine that reports none (an older one) gets its notes
+/// read as one blocking finding, so that it still works and the rounds still count.
+fn findings_of(out: &Value, verdict: &str, notes: &str) -> Vec<Finding> {
+    let cut = |v: &Value, key: &str, max: usize| -> String {
+        v.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .chars()
+            .take(max)
+            .collect()
+    };
+    match out.get("findings").and_then(Value::as_array) {
+        Some(list) => list
+            .iter()
+            .take(20)
+            .map(|f| Finding {
+                category: cut(f, "category", 40),
+                severity: cut(f, "severity", 10),
+                file: cut(f, "file", 200),
+                issue: cut(f, "issue", 600),
+            })
+            .filter(|f| !f.issue.is_empty())
+            .collect(),
+        None if verdict != "approve" && !notes.trim().is_empty() => vec![Finding {
+            category: "ticket_mismatch".into(),
+            severity: "blocker".into(),
+            file: String::new(),
+            issue: notes.chars().take(600).collect(),
+        }],
+        None => vec![],
+    }
+}
+
+fn lines_of(findings: &[Finding]) -> String {
+    findings
+        .iter()
+        .map(|f| {
+            if f.file.is_empty() {
+                format!("- [{}] {}", f.category, f.issue)
+            } else {
+                format!("- [{}] {}: {}", f.category, f.file, f.issue)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// How many times the reviewer sent this ticket's work back since a person last retried it.
+async fn review_rounds(o: &Orchestrator, ticket_id: i64) -> u32 {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM audit_events
+          WHERE ticket_id = $1 AND action = 'ticket.reviewed' AND detail->>'verdict' = 'changes'
+            AND id > COALESCE((SELECT max(id) FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.retried_by_person'), 0)",
+    )
+    .bind(ticket_id)
+    .fetch_one(&o.pool)
+    .await
+    .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// What the reviewer asked for the last time it sent the work back.
+async fn previous_blockers(o: &Orchestrator, ticket_id: i64) -> Vec<Finding> {
+    let last: Option<Value> = sqlx::query_scalar(
+        "SELECT detail->'blockers' FROM audit_events
+          WHERE ticket_id = $1 AND action = 'ticket.reviewed' AND detail->>'verdict' = 'changes'
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(ticket_id)
+    .fetch_optional(&o.pool)
+    .await
+    .ok()
+    .flatten();
+    last.and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
 }

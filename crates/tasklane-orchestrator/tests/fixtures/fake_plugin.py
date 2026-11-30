@@ -155,6 +155,15 @@ def _run(params):
     if role == "reviewer":
         with open(os.path.join(STATE, "review_diffs.log"), "a") as f:
             f.write(params.get("diff", "") + "\n")
+        with open(os.path.join(STATE, "review_calls.log"), "a") as f:
+            f.write(json.dumps({"round": params.get("round"), "previous": params.get("previous_findings")}) + "\n")
+        blocker = lambda cat, issue: {"verdict": "changes", "notes": issue, "findings": [{"category": cat, "severity": "blocker", "file": "app.py", "issue": issue}]}
+        if "always-test" in ref:
+            return blocker("missing_tests", "add a test for the new branch")
+        if "always-bug" in ref:
+            return blocker("bug", "the loop skips the last row")
+        if "style-only" in ref:
+            return blocker("naming", "call it something else")
         if "changes" in ref and once("changes"):
             return {"verdict": "changes", "notes": "please add a test"}
         if "escalate" in ref and once("escalate"):

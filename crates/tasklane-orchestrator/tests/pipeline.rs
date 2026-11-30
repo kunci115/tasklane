@@ -1809,3 +1809,118 @@ async fn the_reviewer_is_told_what_people_decided_even_after_the_developer_was_g
         "the reviewer saw the decision: {reviewer}"
     );
 }
+
+// ---- the reviewer's checklist and the end of the review loop ----
+
+async fn reviews(w: &World, t: i64) -> Vec<(String, i64)> {
+    sqlx::query_as::<_, (String, serde_json::Value)>(
+        "SELECT detail->>'verdict', detail->'round' FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.reviewed' ORDER BY id",
+    )
+    .bind(t)
+    .fetch_all(&w.pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|(v, r)| (v, r.as_i64().unwrap_or(-1)))
+    .collect()
+}
+
+#[tokio::test]
+async fn a_reviewer_who_always_asks_for_the_same_thing_is_heard_twice_and_then_the_change_goes_on()
+{
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    let t = ticket(&w, "T-always-test").await;
+    drive(&w).await;
+    assert_eq!(
+        state(&w.pool, t).await,
+        "merged",
+        "the loop ended in a merge"
+    );
+    assert_eq!(
+        reviews(&w, t).await,
+        vec![
+            ("changes".to_string(), 0),
+            ("changes".to_string(), 1),
+            ("approve".to_string(), 2)
+        ],
+        "sent back twice, then approved with the wish kept as a note"
+    );
+    assert!(
+        w.read_state("comments.log")
+            .contains("Not blocking, for people to read"),
+        "the note it could no longer block on is left for people"
+    );
+    // the second review was told what was asked the first time
+    let calls = w.read_state("review_calls.log");
+    let second: serde_json::Value = serde_json::from_str(calls.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(second["round"], 1);
+    assert_eq!(second["previous"][0]["category"], "missing_tests");
+}
+
+#[tokio::test]
+async fn a_bug_the_reviewer_keeps_seeing_after_the_last_round_stops_the_ticket_for_a_person() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    let t = ticket(&w, "T-always-bug").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "failed");
+    let err: String = sqlx::query_scalar("SELECT last_error FROM tickets WHERE id = $1")
+        .bind(t)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert!(
+        err.contains("a person must look at it") && err.contains("[bug]"),
+        "{err}"
+    );
+    assert!(!audit_actions(&w.pool, t)
+        .await
+        .contains(&"ticket.merged".to_string()));
+}
+
+#[tokio::test]
+async fn something_outside_the_list_never_holds_a_change_back() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    let t = ticket(&w, "T-style-only").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    assert_eq!(
+        reviews(&w, t).await,
+        vec![("approve".to_string(), 0)],
+        "no round was spent"
+    );
+    assert_eq!(
+        w.read_state("dev_calls.log").lines().count(),
+        1,
+        "the developer was not sent back"
+    );
+}
+
+#[tokio::test]
+async fn what_a_reviewer_asked_for_reaches_the_developer_as_a_short_list() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    ticket(&w, "T-always-test").await;
+    drive(&w).await;
+    let log = w.read_state("dev_calls.log");
+    let second: serde_json::Value = serde_json::from_str(log.lines().nth(1).unwrap()).unwrap();
+    let feedback = second["feedback"].as_str().unwrap();
+    assert!(
+        feedback.contains("- [missing_tests] app.py: add a test for the new branch"),
+        "{feedback}"
+    );
+}

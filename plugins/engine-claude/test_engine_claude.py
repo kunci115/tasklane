@@ -165,6 +165,31 @@ class Roles(Fixture):
         self.assertEqual(r["result"]["answer"], "because")
         self.assertIn("<question>", self.record()["stdin"])
 
+    def test_the_reviewer_holds_a_change_back_only_for_the_fixed_list_and_reports_findings(self):
+        findings = [
+            {"category": "bug", "severity": "blocker", "file": "a.py", "issue": "off by one in the loop"},
+            {"category": "style", "severity": "blocker", "file": "a.py", "issue": "name it better"},
+            {"category": "performance", "severity": "maybe", "issue": "slow"},
+            {"category": "missing_tests", "severity": "note", "issue": ""},
+            "not an object",
+        ]
+        self.behave(result=json.dumps({"verdict": "changes", "notes": "x", "findings": findings}))
+        r = self.run_role("reviewer", extra={"round": 1, "previous_findings": [
+            {"category": "missing_tests", "file": "t.py", "issue": "no test for the new branch"}]})
+        self.assertEqual(r["result"]["findings"], [
+            {"category": "bug", "severity": "blocker", "file": "a.py", "issue": "off by one in the loop"}],
+            "only a finding in the fixed list, with a known severity and a sentence, is kept")
+        stdin = self.record()["stdin"]
+        self.assertIn("<round>1</round>", stdin)
+        self.assertIn("<previous_findings>", stdin)
+        self.assertIn("[missing_tests] t.py: no test for the new branch", stdin)
+        self.assertIn("confirm with the author", stdin, "the prompt names what is not a reason to block")
+        # a reviewer that gives no findings key (an older answer) still works
+        self.behave(result='{"verdict": "approve", "notes": "fine"}')
+        r = self.run_role("reviewer")
+        self.assertNotIn("findings", r["result"])
+        self.assertIn("<round>0</round>", self.record()["stdin"])
+
     @unittest.skipUnless(shutil.which("node"), "node is needed for the MCP shim")
     def test_granted_tools_reach_the_agent_through_a_broker_that_lasts_for_the_run(self):
         import test_tool_broker as ttb

@@ -126,6 +126,17 @@ On **Repositories**, open a repository's settings to record short notes ("the st
 
 **Waiting for other tickets.** If the title or body of an issue says `blocked by #12`, `depends on #12`, `waiting for #12`, `requires #12`, `needs #12`, `after #12` (or `menunggu`, `setelah`, `bergantung pada`), several numbers may follow (`#12, #13 and #14`), the ticket does not start development until ticket #12 of the same repository is merged. The ticket page says what it is waiting for, and tasklane comments once on the issue. Only a plain `#12` counts (not `org/other#12`), only the title and body count (not comments, which anyone can write), and at most 10 numbers are read. Nothing waits for something that will not come: an issue that was never a ticket, or a ticket that was closed as a duplicate, rejected or stale, is not waited for; two tickets that wait for each other do not hold each other up. A ticket that **failed** or was stopped does hold up the ones waiting for it, because a person may retry it: the page says "stopped and needs a person". The check is repeated every two minutes.
 
+## What the reviewer checks, and when it has to stop
+
+The reviewer agent may hold a change back for seven things only, and only in the lines the change adds or edits: `ticket_mismatch` (it does something other than the ticket and the team's messages say; a decision in a team message wins over the ticket text), `bug`, `security`, `missing_tests`, `breaks_existing`, `repo_rules` (a written rule of the repository) and `performance` (a new path worse than linear on data that grows). Style, names, another design, extra scope, future work and "ask the author first" are **not** reasons: they are kept as notes that people can read on the issue and never stop the change. The reviewer reports each point as a finding with a category, a file and one sentence; the orchestrator, not the model, decides what a finding does.
+
+The review cannot go round for ever:
+
+- Only a *blocking* finding in the list sends the work back to the developer, and the developer is told that short list and nothing else.
+- The work can be sent back **twice** (`max_review_rounds`, counted again after a person presses Try again). In the second round the reviewer first checks what it asked for before, and a new wish is only a note; only a bug or a security problem is still raised.
+- The third review cannot send the work back for anything except a bug or a security problem. Anything else it still sees is approved as a note. If a bug or a security problem is still there, the ticket stops as `failed` for a person, with the finding as the reason.
+- The development attempts (3) and the CI runs (2) end a ticket too, as before.
+
 ## Duplicates
 
 When a new ticket's title closely matches an earlier ticket of the same repository (the same significant words, not a similar topic), it is held as **Possible duplicate** before any model run. A person answers on the ticket page: close it as a duplicate, or handle it as a new ticket (it is then never proposed again). The model never decides this. With `TASKLANE_DUPLICATE_MODEL=1` the model may also *suggest* a duplicate among the 30 most recent tickets; it can only name one of those, and a person still answers.

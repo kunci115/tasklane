@@ -38,6 +38,9 @@ pub struct Config {
     pub max_ci_runs: i16,
     /// Development attempts per ticket.
     pub max_dev_attempts: i16,
+    /// How many times a reviewer may send one ticket's work back before it can no longer hold it
+    /// back for anything but a bug or a security problem.
+    pub max_review_rounds: u32,
     /// A diff with more changed lines than this raises the level to at least 2.
     pub max_diff_lines: usize,
     /// A diff larger than this many bytes counts as big too (long lines cannot hide in few lines).
@@ -77,6 +80,7 @@ impl Config {
             ci_timeout_secs: 3600,
             max_ci_runs: 2,
             max_dev_attempts: 3,
+            max_review_rounds: 2,
             max_diff_lines: 800,
             max_diff_bytes: 200_000,
             allow_no_checks: false,
