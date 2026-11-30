@@ -59,10 +59,28 @@ pub fn depends_on(text: &str) -> Vec<String> {
     out
 }
 
+/// Words that may stand between the phrase and the number (`depends on issue #12`).
+const FILLERS: [&str; 7] = [
+    "issue ",
+    "isu ",
+    "ticket ",
+    "tiket ",
+    "pull request ",
+    "pr ",
+    "nomor ",
+];
+
 /// `#12, #13 and #14` right after a phrase; stops at the first thing that is not a number or a joiner.
 fn numbers_after(s: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = s.trim_start_matches([' ', ':', '\t']);
+    // "bergantung pada issue #197", "depends on ticket #12": a word that names what the number is
+    for filler in FILLERS {
+        if let Some(r) = rest.strip_prefix(filler) {
+            rest = r.trim_start_matches([' ', '\t']);
+            break;
+        }
+    }
     while let Some(after_hash) = rest.strip_prefix('#') {
         let digits: String = after_hash
             .chars()
@@ -167,6 +185,16 @@ mod tests {
     #[test]
     fn a_text_names_what_it_waits_for() {
         assert_eq!(depends_on("Blocked by #12"), ["12"]);
+        // a word that says what the number is may come first
+        assert_eq!(
+            depends_on("Bergantung pada issue #197. Jangan mulai sebelum itu selesai."),
+            ["197"]
+        );
+        assert_eq!(
+            depends_on("this depends on ticket #12 and #13"),
+            ["12", "13"]
+        );
+        assert!(depends_on("depends on issue tracking").is_empty());
         assert_eq!(
             depends_on("this depends on #12, #13 and #14."),
             ["12", "13", "14"]
