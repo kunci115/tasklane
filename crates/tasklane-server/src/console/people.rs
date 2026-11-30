@@ -131,7 +131,7 @@ pub async fn page(
 <div><label for=\"ch\">Where they approve</label><select id=\"ch\" name=\"channel\"><option value=\"telegram\">Telegram (buttons in a chat group)</option><option value=\"github\">GitHub</option></select></div>\
 <div><label for=\"rf\">Their id there</label><input id=\"rf\" type=\"text\" name=\"reference\" required maxlength=\"64\" placeholder=\"Telegram user id, for example 123456789\"></div>\
 <div><label for=\"ro\">Role</label><select id=\"ro\" name=\"role\"><option value=\"team_approver\">Team approver (up to level 2)</option><option value=\"owner\">Owner (everything)</option><option value=\"member\">Member (cannot approve)</option></select></div>\
-<div class=\"row tight\"><button class=\"btn primary\">{} Add</button></div></div><p class=\"hint\">A Telegram user id is a number, not a username. A person finds theirs by writing to the bot with /start or by asking a user-id bot.</p></form></div>",
+<div class=\"row tight\"><button class=\"btn primary\">{} Add</button></div></div><p class=\"hint\">A Telegram user id is a number, not a username. A person finds theirs by writing /start to the bot in a private chat: it answers with the number. Once they are on this list as an owner or an approver, approval requests for every repository arrive in that private chat.</p></form></div>",
         sess.csrf,
         icon("plus")
     ));

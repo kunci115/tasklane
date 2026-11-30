@@ -319,6 +319,8 @@ def handle(op, params):
             os.rename(os.path.join(STATE, "events.json"), os.path.join(STATE, "events_done.json"))
         return {"events": events}
     if op == "send":
+        if flag("send_fails_" + str(params.get("group"))):
+            raise ValueError("Forbidden: the bot cannot start a conversation with a user")
         sent = read_json("sent.json", []) + [params]
         json.dump(sent, open(os.path.join(STATE, "sent.json"), "w"))
         return {"message_id": str(len(sent))}

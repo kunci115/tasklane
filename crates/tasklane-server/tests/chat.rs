@@ -360,6 +360,164 @@ async fn approval_requests_are_announced_once_with_buttons_and_only_approvers_ca
     );
 }
 
+async fn people(e: &Env, rows: &[(&str, &str)]) {
+    for (who, role) in rows {
+        sqlx::query("INSERT INTO principals (channel, ref, role) VALUES ('telegram', $1, $2)")
+            .bind(who)
+            .bind(role)
+            .execute(&e.pool)
+            .await
+            .unwrap();
+    }
+}
+
+fn destinations(e: &Env) -> Vec<String> {
+    let mut v: Vec<String> = e
+        .sent()
+        .iter()
+        .map(|m| m["group"].as_str().unwrap().to_string())
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn somebody_who_writes_to_the_bot_in_private_is_told_their_id_once_and_a_registered_person_where_they_stand(
+) {
+    let Some(e) = env().await else { return };
+    // an id is what the People page needs; asking again within the hour is not answered again, and the bot never "leaves"
+    e.bridge.handle_event(&cmd("555", "555", "start", "")).await;
+    assert!(
+        e.last_text().contains("Your Telegram id is 555"),
+        "{}",
+        e.last_text()
+    );
+    e.bridge.handle_event(&cmd("555", "555", "help", "")).await;
+    e.bridge
+        .handle_event(&cmd("555", "555", "ask", "something"))
+        .await;
+    assert_eq!(e.sent().len(), 1, "{:?}", e.sent());
+    assert!(!e.dir.path().join("state/left.json").exists());
+    assert!(
+        !e.dir.path().join("state/ask_calls.log").exists(),
+        "a private chat does not run questions"
+    );
+    // a registered person is told what the chat is for, each time, and a member that they cannot approve
+    people(
+        &e,
+        &[
+            ("888", "owner"),
+            ("889", "team_approver"),
+            ("890", "member"),
+        ],
+    )
+    .await;
+    e.bridge.handle_event(&cmd("888", "888", "start", "")).await;
+    assert!(
+        e.last_text().contains("registered as owner") && e.last_text().contains("every repository"),
+        "{}",
+        e.last_text()
+    );
+    e.bridge.handle_event(&cmd("889", "889", "start", "")).await;
+    assert!(e.last_text().contains("registered as team approver"));
+    e.bridge.handle_event(&cmd("890", "890", "start", "")).await;
+    assert!(e.last_text().contains("member, which cannot approve"));
+    // a group is still a group: the id of a group is not a user's id
+    e.bridge.handle_event(&cmd("-999", "1", "start", "")).await;
+    assert!(e.last_text().contains("Group id: -999"));
+}
+
+#[tokio::test]
+async fn approvers_get_every_approval_in_their_own_chat_by_the_level_they_may_approve_and_press_the_buttons_there(
+) {
+    let Some(e) = env().await else { return };
+    people(
+        &e,
+        &[
+            ("888", "team_approver"),
+            ("889", "owner"),
+            ("890", "member"),
+            ("borntocontrol", "owner"), // a username is not an id: nothing can be sent to it
+        ],
+    )
+    .await;
+    let (id, hash) = awaiting(&e).await; // level 2
+    e.bridge.announce_approvals().await;
+    e.bridge.announce_approvals().await;
+    assert_eq!(
+        destinations(&e),
+        vec!["-100", "888", "889"],
+        "the group and the approvers, once, never a member or a username"
+    );
+    let p16 = &hash[..16];
+    assert!(e
+        .sent()
+        .iter()
+        .all(|m| m["buttons"][0]["data"] == format!("a:{id}:{p16}")));
+    // pressed in the approver's own chat
+    let press = |chat: &str, user: &str, verb: &str| json!({"kind": "button", "group": chat, "user": user, "user_name": "pat", "data": format!("{verb}:{id}:{p16}")});
+    e.bridge.handle_event(&press("890", "890", "a")).await;
+    assert!(
+        e.last_text().starts_with("Not done"),
+        "a member cannot approve: {}",
+        e.last_text()
+    );
+    e.bridge.handle_event(&press("999", "999", "a")).await;
+    assert!(
+        e.last_text().contains("out of date"),
+        "somebody who is not registered has no inbox: {}",
+        e.last_text()
+    );
+    e.bridge.handle_event(&press("888", "889", "a")).await; // cannot happen on Telegram; must never approve
+    assert_eq!(e.count("SELECT count(*) FROM approvals").await, 0);
+    e.bridge.handle_event(&press("888", "888", "a")).await;
+    assert!(
+        e.last_text().contains("approved by pat"),
+        "{}",
+        e.last_text()
+    );
+    assert_eq!(
+        e.count("SELECT count(*) FROM approvals WHERE approver = 'telegram:888' AND via = 'chat'")
+            .await,
+        1
+    );
+    // level 3 is the owner's alone
+    sqlx::query("UPDATE tickets SET state = 'awaiting_approval', level = 3, plan_hash = repeat('cd', 32), approval_notified_hash = NULL")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    std::fs::remove_file(e.dir.path().join("state/sent.json")).unwrap();
+    e.bridge.announce_approvals().await;
+    assert_eq!(destinations(&e), vec!["-100", "889"], "{:?}", e.sent());
+}
+
+#[tokio::test]
+async fn an_approval_that_reached_nobody_is_tried_again_but_not_at_every_round() {
+    let Some(e) = env().await else { return };
+    sqlx::query("DELETE FROM chat_groups")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    people(&e, &[("888", "owner")]).await;
+    awaiting(&e).await;
+    // the person never started the bot: Telegram refuses
+    std::fs::write(e.dir.path().join("state/send_fails_888"), "").unwrap();
+    e.bridge.announce_approvals().await;
+    assert!(e.sent().is_empty());
+    // they start it: the next round is held back for a while, so a refusal is not hammered
+    std::fs::remove_file(e.dir.path().join("state/send_fails_888")).unwrap();
+    e.bridge.announce_approvals().await;
+    assert!(e.sent().is_empty(), "held back for five minutes");
+    sqlx::query("UPDATE sync_state SET updated_at = now() - interval '10 minutes' WHERE key LIKE 'chat_inbox:%'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    e.bridge.announce_approvals().await;
+    assert_eq!(destinations(&e), vec!["888"]);
+    e.bridge.announce_approvals().await;
+    assert_eq!(e.sent().len(), 1, "and then it is done");
+}
+
 #[tokio::test]
 async fn buttons_with_a_wrong_hash_a_wrong_ticket_or_from_another_groups_service_do_nothing() {
     let Some(e) = env().await else { return };

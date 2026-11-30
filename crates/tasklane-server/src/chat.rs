@@ -6,6 +6,9 @@
 //! * Approving needs a registered principal; typed text never approves.
 //! * Unregistered groups get one hint with their id and nothing else.
 //! * Each group has a daily cap on questions.
+//! * A private chat with the bot is the person's own inbox: an owner or a team approver gets every approval
+//!   request there, for every repository, and presses the buttons there. Nothing else is done in a private chat,
+//!   and someone who is not registered is told their Telegram id, which is what the People page needs.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,6 +74,10 @@ impl ChatBridge {
         if group.is_empty() || !matches!(kind, "command" | "button" | "joined") {
             return; // plain messages are not for us
         }
+        // Telegram's id of a private chat is the person's own id: that chat is their inbox, not a group
+        if group == field(ev, "user") {
+            return self.private_chat(ev).await;
+        }
         let known = match self.group(group).await {
             Ok(g) => g,
             Err(e) => return eprintln!("chat: {e}"),
@@ -96,8 +103,8 @@ impl ChatBridge {
         }
     }
 
-    /// An unregistered group gets its id once an hour, so an admin can register it. Nothing else.
-    async fn hint_unregistered(&self, group: &str) {
+    /// Whether this chat has not been hinted in the last hour; if so, now it has. Cost: one statement, O(1).
+    async fn first_hint(&self, group: &str) -> bool {
         let first: Option<String> = sqlx::query_scalar(
             "INSERT INTO sync_state (key, value) VALUES ($1, 'x')
              ON CONFLICT (key) DO UPDATE SET updated_at = now() WHERE sync_state.updated_at < now() - interval '1 hour'
@@ -107,7 +114,46 @@ impl ChatBridge {
         .fetch_optional(self.orch.pool())
         .await
         .unwrap_or(None);
-        if first.is_some() {
+        first.is_some()
+    }
+
+    /// A person writing to the bot in a private chat. A registered person is told where they stand; anyone else is
+    /// told their Telegram id, once an hour: it is what an administrator needs to put them on the People page. A button
+    /// is handled as anywhere (`button` lets only a registered person's own chat through). Cost: O(1), at most two
+    /// statements.
+    async fn private_chat(&self, ev: &Value) {
+        let user = field(ev, "user");
+        match field(ev, "kind") {
+            "button" => self.button(user, ev).await,
+            "command" => {
+                let role: Option<String> = sqlx::query_scalar(
+                    "SELECT role FROM principals WHERE channel = $1 AND ref = $2",
+                )
+                .bind(&self.channel)
+                .bind(user)
+                .fetch_optional(self.orch.pool())
+                .await
+                .unwrap_or(None);
+                match role.as_deref() {
+                    Some(r @ ("owner" | "team_approver")) => {
+                        self.say(user, &format!("You are registered as {}. Approval requests for every repository arrive in this chat as buttons: press Approve or Reject. /ask and /task work in a group registered for a repository, not here.", r.replace('_', " ")), None).await;
+                    }
+                    Some(_) => {
+                        self.say(user, "You are listed as a member, which cannot approve. An owner can change your role on the People page.", None).await;
+                    }
+                    None if self.first_hint(user).await => {
+                        self.say(user, &format!("Your Telegram id is {user}. To approve tickets from here, an administrator adds it on the People page of the console, as an approver or an owner. Then approval requests arrive in this chat."), None).await;
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// An unregistered group gets its id once an hour, so an admin can register it. Nothing else.
+    async fn hint_unregistered(&self, group: &str) {
+        if self.first_hint(group).await {
             self.say(group, &format!("This group is not registered with tasklane. Group id: {group}. An administrator can register it in the console under Chat groups, then add me again. I am leaving now."), None).await;
             if let Err(e) = self
                 .chat
@@ -218,14 +264,19 @@ impl ChatBridge {
         let Ok(ticket_id) = id.parse::<i64>() else {
             return;
         };
-        // The button must belong to a ticket of this group's service.
+        // The button must belong to a ticket of this group's service, or be pressed in the registered person's own
+        // chat (their inbox, which holds the approvals of every repository). What the person may approve is
+        // decided by `decide`, from their role and the level, either way.
         let hash: Option<String> = sqlx::query_scalar(
-            "SELECT t.plan_hash FROM tickets t JOIN chat_groups g ON g.service_id = t.service_id
-             WHERE t.id = $1 AND g.channel = $2 AND g.group_ref = $3",
+            "SELECT t.plan_hash FROM tickets t
+             WHERE t.id = $1 AND (
+                   EXISTS (SELECT 1 FROM chat_groups g WHERE g.service_id = t.service_id AND g.channel = $2 AND g.group_ref = $3)
+                OR ($3 = $4 AND EXISTS (SELECT 1 FROM principals p WHERE p.channel = $2 AND p.ref = $4)))",
         )
         .bind(ticket_id)
         .bind(&self.channel)
         .bind(group)
+        .bind(field(ev, "user"))
         .fetch_optional(self.orch.pool())
         .await
         .unwrap_or(None);
@@ -263,17 +314,38 @@ impl ChatBridge {
         self.say(group, &msg, None).await;
     }
 
-    /// Tell every group of a service when one of its tickets needs approval (once per plan).
+    /// Tell every group of a service, and every owner or team approver in their own chat, when a ticket needs approval
+    /// (once per plan). An owner gets every request; a team approver those up to level 2, which is what they may
+    /// approve. A request that reached nobody is tried again, but not more often than every five minutes: a person who
+    /// never started the bot cannot be written to, and that must not be retried at every round of the loop.
+    /// Cost: one query for the approvers and one for the tickets (at most 20), then one send per ticket and
+    /// destination: O(T * (G + A)) for T tickets, G groups and A approvers, a handful of each.
     pub async fn announce_approvals(&self) {
         // a cleanup plan the steward is still reading is announced after its comment is on the issue
         let pending = tasklane_orchestrator::steward::pending_sql();
         let rows = sqlx::query(&format!(
-            "SELECT t.id, t.external_ref, t.title, t.level, t.plan_hash, s.external_id, g.group_ref
-             FROM tickets t JOIN services s ON s.id = t.service_id JOIN chat_groups g ON g.service_id = s.id AND g.channel = $1
+            "SELECT t.id, t.external_ref, t.title, t.level, t.plan_hash, s.external_id,
+                    coalesce((SELECT array_agg(g.group_ref) FROM chat_groups g WHERE g.service_id = s.id AND g.channel = $1), '{{}}') AS groups
+             FROM tickets t JOIN services s ON s.id = t.service_id
              WHERE t.state = 'awaiting_approval' AND t.plan_hash IS NOT NULL AND t.approval_notified_hash IS DISTINCT FROM t.plan_hash
                AND NOT ({pending})
+               AND NOT EXISTS (SELECT 1 FROM sync_state k
+                               WHERE k.key = 'chat_inbox:' || $1 || ':' || t.id || ':' || left(t.plan_hash, 16)
+                                 AND k.updated_at > now() - interval '5 minutes')
              ORDER BY t.id LIMIT 20",
         ))
+        .bind(&self.channel)
+        .fetch_all(self.orch.pool())
+        .await
+        .unwrap_or_default();
+        if rows.is_empty() {
+            return;
+        }
+        // the people whose own chat is an inbox: a Telegram user id is a number, which is also the id of their chat
+        let inbox: Vec<(String, String)> = sqlx::query_as(
+            "SELECT ref, role FROM principals
+             WHERE channel = $1 AND role IN ('owner', 'team_approver') AND ref ~ '^[0-9]{1,15}$' ORDER BY id",
+        )
         .bind(&self.channel)
         .fetch_all(self.orch.pool())
         .await
@@ -282,11 +354,11 @@ impl ChatBridge {
         for r in rows {
             let (id, ext, level): (i64, String, Option<i16>) =
                 (r.get("id"), r.get("external_ref"), r.get("level"));
-            let (title, hash, service, group): (Option<String>, String, String, String) = (
+            let (title, hash, service, groups): (Option<String>, String, String, Vec<String>) = (
                 r.get("title"),
                 r.get("plan_hash"),
                 r.get("external_id"),
-                r.get("group_ref"),
+                r.get("groups"),
             );
             let p16 = &hash[..16.min(hash.len())];
             let text = format!(
@@ -296,8 +368,27 @@ impl ChatBridge {
                 &hash[..8.min(hash.len())]
             );
             let buttons = json!([{"label": "Approve", "data": format!("a:{id}:{p16}")}, {"label": "Reject", "data": format!("r:{id}:{p16}")}]);
-            if self.say(&group, &text, Some(buttons)).await {
+            let mut to: Vec<String> = groups;
+            to.extend(
+                inbox
+                    .iter()
+                    .filter(|(_, role)| role == "owner" || matches!(level, Some(1..=2)))
+                    .map(|(user, _)| user.clone()),
+            );
+            let mut reached = false;
+            for dest in &to {
+                reached |= self.say(dest, &text, Some(buttons.clone())).await;
+            }
+            if reached {
                 done.push((id, hash));
+            } else if !to.is_empty() {
+                let _ = sqlx::query(
+                    "INSERT INTO sync_state (key, value) VALUES ($1, 'x')
+                     ON CONFLICT (key) DO UPDATE SET updated_at = now()",
+                )
+                .bind(format!("chat_inbox:{}:{id}:{p16}", self.channel))
+                .execute(self.orch.pool())
+                .await;
             }
         }
         for (id, hash) in done {
