@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn logins_follow_githubs_rules_and_nothing_else_gets_through() {
-        for ok in ["rino", "Alice-1", "a", "a1-b2"] {
+        for ok in ["erin", "Alice-1", "a", "a1-b2"] {
             assert!(valid_login(ok), "{ok}");
         }
         for bad in [
@@ -294,21 +294,21 @@ mod tests {
     fn trailers_and_the_pull_request_line() {
         let c = Credit {
             requested_by: Some("alice".into()),
-            approved_by: vec!["rino".into()],
-            author: Some(("rino".into(), 7)),
+            approved_by: vec!["erin".into()],
+            author: Some(("erin".into(), 7)),
             coauthors: vec![("alice".into(), 42)],
         };
         assert_eq!(
             c.trailers(),
-            "Requested-by: alice\nApproved-by: rino\nCo-authored-by: alice <42+alice@users.noreply.github.com>"
+            "Requested-by: alice\nApproved-by: erin\nCo-authored-by: alice <42+alice@users.noreply.github.com>"
         );
         assert_eq!(
             c.author_arg().as_deref(),
-            Some("rino <7+rino@users.noreply.github.com>")
+            Some("erin <7+erin@users.noreply.github.com>")
         );
         assert_eq!(
             c.pr_line(),
-            "Requested by alice. Approved by rino. Credited to rino, who this change was made for."
+            "Requested by alice. Approved by erin. Credited to erin, who this change was made for."
         );
         assert_eq!(Credit::default().trailers(), "");
         assert_eq!(Credit::default().pr_line(), "");

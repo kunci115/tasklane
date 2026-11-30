@@ -314,7 +314,7 @@ def handle(op, params):
     if op == "get_item":
         return item(params["ref"])
     if op == "get_user":
-        ids = {"alice": 4242, "rino": 777}
+        ids = {"alice": 4242, "erin": 777}
         if params["login"] not in ids or flag("no_user_lookup"):
             raise ValueError("not a user account")
         return {"id": ids[params["login"]], "login": params["login"]}

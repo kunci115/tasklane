@@ -624,7 +624,7 @@ async fn the_person_who_approved_is_the_author_and_the_requester_is_a_co_author(
         return;
     };
     let w = world(pool, |_| {}).await;
-    credit_person(&w.pool, "console", "boss", "rino", true).await;
+    credit_person(&w.pool, "console", "boss", "erin", true).await;
     credit_person(&w.pool, "github", "alice", "", true).await;
     let t = ticket(&w, "T-l3-credit").await;
     drive(&w).await;
@@ -645,25 +645,25 @@ async fn the_person_who_approved_is_the_author_and_the_requester_is_a_co_author(
     let (an, ae, cn, msg) = pushed_commit(&w, t);
     assert_eq!(
         (an.as_str(), ae.as_str()),
-        ("rino", "777+rino@users.noreply.github.com")
+        ("erin", "777+erin@users.noreply.github.com")
     );
     assert_eq!(cn, "tasklane", "tasklane stays the committer");
     for line in [
         "Requested-by: alice",
-        "Approved-by: rino",
+        "Approved-by: erin",
         "Co-authored-by: alice <4242+alice@users.noreply.github.com>",
     ] {
         assert!(msg.contains(line), "{line} missing in {msg}");
     }
     let id: Option<i64> =
-        sqlx::query_scalar("SELECT github_id FROM principals WHERE github_login = 'rino'")
+        sqlx::query_scalar("SELECT github_id FROM principals WHERE github_login = 'erin'")
             .fetch_one(&w.pool)
             .await
             .unwrap();
     assert_eq!(id, Some(777), "the id is looked up once and remembered");
     let body = w.read_state("pr_body");
     assert!(
-        body.contains("Requested by alice. Approved by rino. Credited to rino"),
+        body.contains("Requested by alice. Approved by erin. Credited to erin"),
         "{body}"
     );
 }
@@ -1042,7 +1042,7 @@ async fn work_runs_on_the_account_of_the_person_who_approved_it_and_never_on_ano
         return;
     };
     let w = world(pool, |_| {}).await;
-    credit_person(&w.pool, "console", "boss", "rino", true).await;
+    credit_person(&w.pool, "console", "boss", "erin", true).await;
     let t = ticket(&w, "T-l3-owner").await;
     drive(&w).await;
     let hash = plan_hash(&w, t).await;

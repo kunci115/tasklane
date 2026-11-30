@@ -252,8 +252,8 @@ pub async fn page(
     b.push_str(
         "<div class=\"card\" style=\"margin-bottom:1rem\"><div class=\"grid g3\">\
 <div><span class=\"pill\">watch</span><p class=\"small muted\">Listed only. tasklane does nothing: no reading, no model runs.</p></div>\
-<div><span class=\"pill info\">triage</span><p class=\"small muted\">New issues are read and planned. A person must approve before anything changes. The first approval switches the repository to full.</p></div>\
-<div><span class=\"pill ok\">full</span><p class=\"small muted\">Small, safe changes by collaborators run to a merge on their own. Anything riskier, or from a stranger, waits for approval.</p></div></div></div>",
+<div><span class=\"pill info\">triage</span><p class=\"small muted\">New issues are read and planned, and every plan waits for a person to approve it before anything changes.</p></div>\
+<div><span class=\"pill ok\">full</span><p class=\"small muted\">Hands-off: an issue runs from plan to merge on its own, and a person is asked only when something fails. Tick “Ask a person about risky tickets” in a repository's settings to be asked about the risky ones.</p></div></div></div>",
     );
     let tab = |key: &str, label: &str, n: i64| {
         let qs = base_qs(key);

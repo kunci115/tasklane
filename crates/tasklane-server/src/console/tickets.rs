@@ -1779,9 +1779,9 @@ mod tests {
         assert_eq!(
             said(
                 "mcp.token_created",
-                serde_json::json!({"label": "mac mini"})
+                serde_json::json!({"label": "work laptop"})
             ),
-            "Made a token for an AI tool “mac mini”"
+            "Made a token for an AI tool “work laptop”"
         );
         assert_eq!(
             said(

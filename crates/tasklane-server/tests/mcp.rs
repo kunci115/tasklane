@@ -2202,7 +2202,7 @@ async fn the_audit_tells_one_persons_tokens_apart_and_the_activity_page_and_my_a
     let (st, _, page) = send(&e.app, make("manager+laptop")).await;
     assert_eq!(st, StatusCode::OK);
     let manager = find_token(&page);
-    let (st, _, page) = send(&e.app, make("mac+mini")).await;
+    let (st, _, page) = send(&e.app, make("work+laptop")).await;
     assert_eq!(st, StatusCode::OK);
     let mini = find_token(&page);
 
@@ -2240,10 +2240,10 @@ async fn the_audit_tells_one_persons_tokens_apart_and_the_activity_page_and_my_a
                 id_of("manager laptop")
             ),
             (
-                "mac mini".to_string(),
+                "work laptop".to_string(),
                 "get_ticket".to_string(),
                 false,
-                id_of("mac mini")
+                id_of("work laptop")
             ),
         ]
     );
@@ -2255,7 +2255,7 @@ async fn the_audit_tells_one_persons_tokens_apart_and_the_activity_page_and_my_a
         me[i..i + me[i..].find("</tr>").unwrap()].to_string()
     };
     assert!(row_of("manager laptop").contains("<td>2</td>"), "{me}");
-    assert!(row_of("mac mini").contains("<td>1</td>"), "{me}");
+    assert!(row_of("work laptop").contains("<td>1</td>"), "{me}");
 
     // the Activity page names the AI tool by its label, on its own tab, and not as a bare action
     let (_, activity) = send_text(&e, get("/activity?kind=mcp", Some(&e.cookie))).await;
@@ -2264,7 +2264,7 @@ async fn the_audit_tells_one_persons_tokens_apart_and_the_activity_page_and_my_a
         "{activity}"
     );
     assert!(
-        activity.contains("the AI tool “mac mini” tried get_ticket and it did not work"),
+        activity.contains("the AI tool “work laptop” tried get_ticket and it did not work"),
         "{activity}"
     );
     assert!(

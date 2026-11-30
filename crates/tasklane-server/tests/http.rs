@@ -1725,13 +1725,13 @@ async fn a_person_chooses_whether_the_history_credits_them_and_only_a_real_login
     let path = format!("/people/{admin}/credit");
     let post = |body: String| form(&path, body, Some(e.cookie.clone()));
     assert_eq!(
-        send(&e.app, post("csrf=x&github_login=rino&credit=on".into()))
+        send(&e.app, post("csrf=x&github_login=erin&credit=on".into()))
             .await
             .0,
         StatusCode::FORBIDDEN
     );
     // not a login: spaces, a line break that would add a trailer, too long
-    for bad in ["a%20b", "rino%0AApproved-by:%20x", "-rino", &"a".repeat(40)] {
+    for bad in ["a%20b", "erin%0AApproved-by:%20x", "-erin", &"a".repeat(40)] {
         let (st, _, _) = send(
             &e.app,
             post(format!("csrf={}&github_login={bad}&credit=on", e.csrf)),
@@ -1752,7 +1752,7 @@ async fn a_person_chooses_whether_the_history_credits_them_and_only_a_real_login
     assert_eq!(
         send(
             &e.app,
-            post(format!("csrf={}&github_login=rino&credit=on", e.csrf))
+            post(format!("csrf={}&github_login=erin&credit=on", e.csrf))
         )
         .await
         .0,
@@ -1764,10 +1764,10 @@ async fn a_person_chooses_whether_the_history_credits_them_and_only_a_real_login
             .fetch_one(&e.pool)
             .await
             .unwrap();
-    assert_eq!((login.as_deref(), credit), (Some("rino"), true));
+    assert_eq!((login.as_deref(), credit), (Some("erin"), true));
     let (_, _, page) = send(&e.app, get("/people", Some(e.cookie.clone()))).await;
     assert!(
-        page.contains("value=\"rino\"") && page.contains("checked"),
+        page.contains("value=\"erin\"") && page.contains("checked"),
         "{page}"
     );
     // a different login is a different person: the remembered id must not carry over
@@ -1778,7 +1778,7 @@ async fn a_person_chooses_whether_the_history_credits_them_and_only_a_real_login
         .unwrap();
     send(
         &e.app,
-        post(format!("csrf={}&github_login=rino&credit=on", e.csrf)),
+        post(format!("csrf={}&github_login=erin&credit=on", e.csrf)),
     )
     .await;
     let kept: Option<i64> = sqlx::query_scalar("SELECT github_id FROM principals WHERE id = $1")

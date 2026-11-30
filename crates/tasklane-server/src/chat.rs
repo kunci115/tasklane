@@ -52,7 +52,7 @@ const RESEND: i64 = 5;
 const ENDED: i64 = 50;
 /// Weeks `/report` shows, this one included.
 const REPORT_WEEKS: i32 = 4;
-/// Seconds into the week (Monday 00:00 UTC) after which the week that ended is sent: 01:00 UTC, 08:00 in Jakarta.
+/// Seconds into the week (Monday 00:00 UTC) after which the week that ended is sent: 01:00 UTC.
 const WEEKLY_AFTER_SECS: f64 = 3600.0;
 /// A weekly message that reached nobody is tried again after this long, not at every round.
 const WEEKLY_RETRY_SECS: f64 = 600.0;
