@@ -45,6 +45,24 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     } else {
         reviewed_head
     };
+    // The branch may have fallen behind its base while it waited (another change reached the base). A clean
+    // merge of the base brings it up to date, so the developer, CI and the merge all work on the code as it is.
+    let reviewed_head = match freshen_branch(o, job.id, &t, &branch, &reviewed_head).await {
+        Some(new_head) => {
+            sqlx::query("UPDATE tickets SET head_sha = $2, pushed_head = $2, reviewed_head = NULL, ci_green_head = NULL WHERE id = $1")
+                .bind(t.id)
+                .bind(&new_head)
+                .execute(&o.pool)
+                .await?;
+            sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('review', 'ticket.branch_updated', $1, $2)")
+                .bind(t.id)
+                .bind(json!({"base": t.base_branch(), "from": reviewed_head, "to": new_head}))
+                .execute(&o.pool)
+                .await?;
+            new_head
+        }
+        None => reviewed_head,
+    };
     let (diff, files) = o.ws.diff(&t.service, &t.base_branch(), &branch).await?;
     // The same deterministic rules as at development time, on the diff of the pull request.
     // A diff that needs a person and was not approved as this exact diff goes back to a person.
@@ -371,4 +389,56 @@ async fn previous_blockers(o: &Orchestrator, ticket_id: i64) -> Vec<Finding> {
     .flatten();
     last.and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default()
+}
+
+/// Merge the base branch into the ticket's branch when that goes in without a conflict, and push it. Returns the new
+/// head, or nothing when there was nothing to do, a conflict (left to the merge step, which brings the developer in),
+/// work of a person on the branch (left as it is), or any trouble: this is only ever a convenience.
+async fn freshen_branch(
+    o: &Orchestrator,
+    job_id: i64,
+    t: &crate::ctx::Ticket,
+    branch: &str,
+    head: &str,
+) -> Option<String> {
+    use crate::workspace::MergeOutcome;
+    let person: bool = sqlx::query_scalar("SELECT person_pushed FROM tickets WHERE id = $1")
+        .bind(t.id)
+        .fetch_one(&o.pool)
+        .await
+        .unwrap_or(true);
+    if person {
+        return None;
+    }
+    let base = t.base_branch();
+    let token = o.run_token(t, &["contents:write"]).await.ok()?;
+    let url = o.repo_url(t, Some(&token)).await.ok()?;
+    let prepared =
+        o.ws.prepare(&t.service, &url, &base, branch, job_id)
+            .await
+            .ok()?;
+    if prepared.adopted {
+        o.ws.remove_worktree(&prepared).await;
+        return None;
+    }
+    let committed = match o.ws.merge_base(&prepared, &base).await {
+        Ok(MergeOutcome::Clean) => {
+            let done =
+                o.ws.commit_all(&prepared, &format!("Merge `{base}` into {branch}"), None)
+                    .await;
+            matches!(done, Ok(true))
+        }
+        _ => false,
+    };
+    o.ws.remove_worktree(&prepared).await;
+    if !committed {
+        return None;
+    }
+    let new_head = o.ws.head(&t.service, branch).await.ok()?;
+    if o.ws.push(&t.service, &url, branch).await.is_err() {
+        // not pushed: tasklane's copy goes back to what the source has, or it would look like somebody else's push
+        o.ws.reset_branch(&t.service, branch, head).await;
+        return None;
+    }
+    Some(new_head)
 }

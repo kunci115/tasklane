@@ -480,6 +480,13 @@ impl Workspaces {
         }
     }
 
+    /// Put tasklane's own copy of `branch` back on `to` (a push of a newer commit did not go through).
+    pub async fn reset_branch(&self, service: &str, branch: &str, to: &str) {
+        let mirror = self.mirror_path(service);
+        self.clear_branch(&mirror, branch).await;
+        let _ = git(&mirror, &["branch", "-q", "-f", branch, to]).await;
+    }
+
     /// Does this checkout's branch hold commits the source does not have yet (a merge made in an earlier try
     /// that was not pushed)?
     pub async fn ahead_of_source(&self, p: &Prepared) -> bool {

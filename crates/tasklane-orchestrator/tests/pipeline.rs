@@ -2264,3 +2264,73 @@ async fn a_pull_request_that_conflicts_with_its_base_gets_the_base_merged_in_and
         "{calls}"
     );
 }
+
+#[tokio::test]
+async fn a_branch_that_fell_behind_its_base_is_brought_up_to_date_cleanly_before_it_is_reviewed() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    let t = ticket(&w, "T-plain").await;
+    for _ in 0..60 {
+        w.orch.run_one().await.unwrap();
+        if state(&w.pool, t).await == "reviewing" {
+            break;
+        }
+    }
+    assert_eq!(state(&w.pool, t).await, "reviewing");
+
+    // another change reaches main, on a file the ticket did not touch
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=p", "-c", "user.email=p@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(
+        w.dir.path(),
+        &["clone", "-q", w.remote().to_str().unwrap(), "person"],
+    );
+    let clone = w.dir.path().join("person");
+    std::fs::write(clone.join("elsewhere.txt"), "another ticket's change\n").unwrap();
+    git(&clone, &["add", "-A"]);
+    git(&clone, &["commit", "-q", "-m", "main moved"]);
+    git(&clone, &["push", "-q", "origin", "HEAD:main"]);
+    let main_head = git(&clone, &["rev-parse", "HEAD"]);
+
+    drive(&w).await;
+    assert_eq!(
+        state(&w.pool, t).await,
+        "merged",
+        "{:?}",
+        audit_actions(&w.pool, t).await
+    );
+    let actions = audit_actions(&w.pool, t).await;
+    assert!(
+        actions.contains(&"ticket.branch_updated".to_string()),
+        "{actions:?}"
+    );
+    let branch = format!("tasklane/{t}");
+    let ancestor = std::process::Command::new("git")
+        .current_dir(w.remote())
+        .args(["merge-base", "--is-ancestor", &main_head, &branch])
+        .status()
+        .unwrap();
+    assert!(ancestor.success(), "main was not merged into the branch");
+    // no person worked on the branch, and the developer ran once
+    let touched: bool = sqlx::query_scalar("SELECT person_pushed FROM tickets WHERE id = $1")
+        .bind(t)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert!(!touched);
+    assert_eq!(w.read_state("dev_calls.log").lines().count(), 1);
+}
