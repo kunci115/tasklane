@@ -114,6 +114,12 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     // how many times the work was sent back already, and what was asked the last time
     let round = review_rounds(o, t.id).await;
     let previous = previous_blockers(o, t.id).await;
+    // A read-only checkout of the head under review, so the reviewer can look up what the diff calls or extends
+    // (the diff shows only the lines that changed). Without one it judges the diff alone, as it always did.
+    let checkout =
+        o.ws.prepare_readonly_at(&t.service, &reviewed_head, job.id)
+            .await
+            .ok();
     let out = o
         .engine
         .call(
@@ -129,6 +135,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
                 "live_dir": o.cfg.live_dir(),
                 "tools": o.tools_for(&t.service, "reviewer").await,
                 "diff": diff,
+                "workspace": checkout.as_ref().map(|c| c.worktree.clone()),
                 "round": round,
                 "previous_findings": previous,
                 "budget": {"max_secs": o.cfg.call_timeout.as_secs(), "max_tokens": 100000},
@@ -136,7 +143,11 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             }),
             o.cfg.call_timeout,
         )
-        .await?;
+        .await;
+    if let Some(c) = &checkout {
+        o.ws.remove_worktree(c).await;
+    }
+    let out = out?;
     o.record_run(job, "reviewer", &out).await?;
     o.mark_messages_delivered(&pending.1).await;
     let verdict = out

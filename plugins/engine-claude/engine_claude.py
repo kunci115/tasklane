@@ -228,6 +228,12 @@ def build_prompt(role, params):
                     parts.append(escape_untrusted("[%s] %s: %s" % (str(p.get("category", ""))[:40], str(p.get("file", ""))[:200], str(p.get("issue", ""))[:600])))
             parts += ["</previous_findings>"]
         parts += ["", "<diff>", escape_untrusted(params.get("diff", "")), "</diff>"]
+        if params.get("workspace"):
+            # engine text, not data: where the reviewer can look things up. The diff is still what it judges.
+            parts += ["", "The current working directory is a read-only checkout of the repository with this change applied. "
+                      "Use Read, Grep and Glob to check what the diff calls, extends or touches (a function it uses may "
+                      "already exist outside the diff, which shows only the lines that changed). Hold the change back "
+                      "only for what the rules above allow, in the lines the diff adds or changes."]
     if role == "device":
         info = {"incident": params.get("incident"), "device": params.get("device"),
                 "observations": params.get("observations"), "allowed_actions": params.get("actions")}

@@ -1206,5 +1206,26 @@ class WeightedTokens(unittest.TestCase):
         self.assertEqual(self.mod.finish("dev", parsed, 1)["usage"]["tokens_weighted"], parsed["tokens_weighted"])
 
 
+class ReviewerCheckout(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("engine_claude_checkout", str(SCRIPT))
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+
+    def params(self, **more):
+        p = {"ticket": {"service": "o/r", "ref": "1", "title": "T", "body": "B", "comments": []},
+             "diff": "+x", "round": 0}
+        p.update(more)
+        return p
+
+    def test_the_reviewer_is_told_about_the_checkout_only_when_it_has_one(self):
+        with_ws = self.mod.build_prompt("reviewer", self.params(workspace="/tmp/x"))
+        without = self.mod.build_prompt("reviewer", self.params())
+        self.assertIn("read-only checkout of the repository", with_ws)
+        self.assertNotIn("read-only checkout of the repository", without)
+        # the diff is still in a data block, and the note comes after it
+        self.assertLess(with_ws.index("</diff>"), with_ws.index("read-only checkout of the repository"))
+
+
 if __name__ == "__main__":
     unittest.main()

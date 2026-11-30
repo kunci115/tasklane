@@ -2334,3 +2334,27 @@ async fn a_branch_that_fell_behind_its_base_is_brought_up_to_date_cleanly_before
     assert!(!touched);
     assert_eq!(w.read_state("dev_calls.log").lines().count(), 1);
 }
+
+#[tokio::test]
+async fn the_reviewer_gets_a_read_only_checkout_of_the_head_it_reviews_and_it_is_removed_afterwards(
+) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    let t = ticket(&w, "T-plain").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let calls = w.read_state("review_calls.log");
+    let first: serde_json::Value = serde_json::from_str(calls.lines().next().unwrap()).unwrap();
+    assert_eq!(first["workspace"], true, "{calls}");
+    assert_eq!(
+        first["sees_the_change"], true,
+        "the checkout holds the change under review: {calls}"
+    );
+    // nothing is left behind in the checkouts directory
+    let left: Vec<_> = std::fs::read_dir(w.dir.path().join("data").join("ask"))
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "leftover checkouts: {left:?}");
+}

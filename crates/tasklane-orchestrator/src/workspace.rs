@@ -408,6 +408,48 @@ impl Workspaces {
         })
     }
 
+    /// A read-only checkout of one exact commit already in the mirror (the head a reviewer looks at), detached so it
+    /// cannot move any branch. Nothing is fetched.
+    pub async fn prepare_readonly_at(
+        &self,
+        service: &str,
+        commit: &str,
+        run_id: i64,
+    ) -> Result<Prepared, Error> {
+        if commit.len() < 7 || commit.len() > 64 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Git("not a commit id".into()));
+        }
+        let mirror = self.ensure_mirror(service).await?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let worktree = self.root.join("ask").join(format!("{run_id}-{nonce}"));
+        tokio::fs::create_dir_all(worktree.parent().unwrap())
+            .await
+            .map_err(|e| Error::Git(e.to_string()))?;
+        git(
+            &mirror,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                worktree.to_str().unwrap(),
+                commit,
+            ],
+        )
+        .await?;
+        let gitdir = self.worktree_gitdir(&worktree).await?;
+        Ok(Prepared {
+            mirror,
+            worktree,
+            gitdir,
+            branch: String::new(),
+            adopted: false,
+        })
+    }
+
     /// Commit everything the agent changed. Returns false if nothing changed.
     /// Runs with an explicit, trusted git directory; see the module notes.
     /// Commit everything. `author` ("Name <email>") is whom the commit is credited to; the committer is always tasklane.

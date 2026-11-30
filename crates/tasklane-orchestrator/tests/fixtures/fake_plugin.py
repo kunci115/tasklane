@@ -158,7 +158,9 @@ def _run(params):
         with open(os.path.join(STATE, "review_diffs.log"), "a") as f:
             f.write(params.get("diff", "") + "\n")
         with open(os.path.join(STATE, "review_calls.log"), "a") as f:
-            f.write(json.dumps({"round": params.get("round"), "previous": params.get("previous_findings")}) + "\n")
+            ws = params.get("workspace")
+            f.write(json.dumps({"round": params.get("round"), "previous": params.get("previous_findings"),
+                                "workspace": bool(ws), "sees_the_change": bool(ws) and os.path.exists(os.path.join(ws, "fix.txt"))}) + "\n")
         blocker = lambda cat, issue: {"verdict": "changes", "notes": issue, "findings": [{"category": cat, "severity": "blocker", "file": "app.py", "issue": issue}]}
         if "always-test" in ref:
             return blocker("missing_tests", "add a test for the new branch")
