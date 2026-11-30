@@ -282,8 +282,10 @@ def handle(op, params):
         json.dump(left, open(os.path.join(STATE, "left.json"), "w"))
         return {}
     if op == "create_item":
+        if flag("create_fail"):
+            raise ValueError("Resource not accessible by integration")
         n = len(read_json("created.json", [])) + 100
-        made = read_json("created.json", []) + [{"title": params["title"], "body": params["body"], "labels": params.get("labels")}]
+        made = read_json("created.json", []) + [{"service": params.get("service"), "title": params["title"], "body": params["body"], "labels": params.get("labels")}]
         json.dump(made, open(os.path.join(STATE, "created.json"), "w"))
         return {"ref": str(n)}
     if op == "verify_webhook":

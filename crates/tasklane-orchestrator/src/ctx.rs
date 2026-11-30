@@ -268,7 +268,7 @@ pub const MARKER: &str = "<!-- tasklane -->";
 
 pub(crate) type Tx = Transaction<'static, Postgres>;
 
-pub(crate) const KINDS: [&str; 6] = ["triage", "develop", "pr", "ci", "review", "merge"];
+pub(crate) const KINDS: [&str; 7] = ["triage", "develop", "pr", "ci", "review", "merge", "gc"];
 
 impl Orchestrator {
     pub fn new(
@@ -424,6 +424,7 @@ impl Orchestrator {
                 "ci" => steps::ci::run(self, &job).await,
                 "review" => steps::review::run(self, &job).await,
                 "merge" => steps::merge::run(self, &job).await,
+                "gc" => self.gc_job(&job).await,
                 other => Err(Error::Fatal(format!("unknown job kind {other}"))),
             }
         };

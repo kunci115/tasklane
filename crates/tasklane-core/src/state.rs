@@ -152,6 +152,8 @@ const EDGES: &[(State, State, &[Actor])] = &[
     // A person with a say asked for changes on the pull request: the developer works on it again.
     (PrOpen, Developing, &[Orchestrator]),
     (MergeReady, Developing, &[Orchestrator]),
+    // an operations ticket (a disk cleanup) has no code to merge: when its approved work is done it is done
+    (Queued, ClosedDone, &[Orchestrator]),
     (Failed, Queued, &[Approver]),
     (Failed, ClosedRejected, &[Approver]),
     // the work turned out to be done already

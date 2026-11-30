@@ -15,6 +15,7 @@ pub use planner::{
 pub mod disk;
 pub mod executor;
 pub mod level;
+pub mod ops;
 
 pub use executor::{run_pass, GcError, PassOpts, PassOutcome, PassResult, LOCK_KEY};
 

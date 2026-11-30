@@ -53,14 +53,19 @@ impl Orchestrator {
         opts.mode = gc.mode.as_str().into();
         opts.pause = gc.pause;
         opts.df_path = self.gc_df_path();
+        // With an operations repository a plan that finds something becomes an issue, and what needs a
+        // person waits for the approval (docs/design/08, part D). A plan-only pass never deletes either way.
+        if opts.execute && gc.ops_repo.is_some() {
+            return self.gc_pass_ops(opts, stop).await;
+        }
         run_pass(&self.pool, &gc.docker, &gc.policy, &opts, stop).await
     }
 
     /// Old plans: a plan nobody executed is kept three days, a pass that deleted something thirty.
     pub(crate) async fn gc_forget_old_runs(&self) {
         let _ = sqlx::query(
-            "DELETE FROM gc_runs WHERE started_at < now() - interval '30 days'
-             OR (NOT executed AND started_at < now() - interval '3 days')",
+            "DELETE FROM gc_runs WHERE status <> 'awaiting' AND (started_at < now() - interval '30 days'
+             OR (NOT executed AND started_at < now() - interval '3 days'))",
         )
         .execute(&self.pool)
         .await;
@@ -86,11 +91,19 @@ impl Orchestrator {
                 let state = o.gc_look().await;
                 let worse = state.is_some_and(|s| s > prev && s >= DiskState::Soft);
                 let due = last_pass.is_none_or(|t| t.elapsed() >= hourly);
+                if o.cfg.gc.ops_repo.is_some() {
+                    // results and closings that did not reach an issue yet
+                    o.gc_settle_issues().await;
+                }
                 if worse || due {
                     let trigger = if worse { "watermark" } else { "hourly" };
                     last_pass = Some(Instant::now());
                     match o.gc_pass(None, trigger, "gc", false, Some(&stop)).await {
                         Ok(PassOutcome::Ran(r)) => {
+                            if r.status == "failed" && o.cfg.gc.ops_repo.is_some() {
+                                // the issue could not be opened: nothing was deleted, try again on the next tick
+                                last_pass = None;
+                            }
                             if r.deleted + r.failed + r.skipped > 0 || r.status == "failed" {
                                 eprintln!(
                                     "gc ({trigger}, disk {}): {} planned, {} deleted, {} skipped, {} failed, {}",

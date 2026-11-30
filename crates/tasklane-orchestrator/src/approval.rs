@@ -100,6 +100,8 @@ pub async fn decide(
     if current_hash.as_deref() != Some(plan_hash) {
         return Err(ApprovalError::StalePlan);
     }
+    // A disk cleanup ticket (docs/design/08, part D) has no branch to develop: its approved work is the `gc` job.
+    let is_gc = is_gc_ticket(&mut tx, ticket_id).await?;
     let (to, kind) = match decision {
         Decision::Reject => (State::ClosedRejected, None),
         Decision::Approve => {
@@ -129,7 +131,7 @@ pub async fn decide(
                 reviewed.as_deref(),
                 green.as_deref(),
             );
-            (State::Queued, Some(kind))
+            (State::Queued, Some(if is_gc { "gc" } else { kind }))
         }
     };
     transition(State::AwaitingApproval, to, Actor::Approver)?;
@@ -138,6 +140,13 @@ pub async fn decide(
         .bind(to.as_str())
         .execute(&mut *tx)
         .await?;
+    if is_gc {
+        sqlx::query("UPDATE gc_runs SET status = $2, finished_at = CASE WHEN $2 = 'rejected' THEN now() ELSE finished_at END WHERE ticket_id = $1 AND status = 'awaiting'")
+            .bind(ticket_id)
+            .bind(if decision == Decision::Approve { "approved" } else { "rejected" })
+            .execute(&mut *tx)
+            .await?;
+    }
     sqlx::query("INSERT INTO approvals (ticket_id, level, plan_hash, approver, decision, via) VALUES ($1,$2,$3,$4,$5,$6)")
         .bind(ticket_id)
         .bind(i16::from(u8::from(level)))
@@ -163,6 +172,17 @@ pub async fn decide(
     }
     tx.commit().await?;
     Ok(to)
+}
+
+/// Whether a stored cleanup plan belongs to this ticket (see `gc::ops`).
+async fn is_gc_ticket(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ticket_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM gc_runs WHERE ticket_id = $1)")
+        .bind(ticket_id)
+        .fetch_one(&mut **tx)
+        .await
 }
 
 /// Which job continues the work after an approval or a retry. Work that exists
@@ -270,7 +290,10 @@ async fn retry_inner(
         let start_over = branch.as_deref().is_some_and(|b| {
             crate::branch::outdated(&profile, &facts, ticket_id, &issue, b, base.as_deref())
         });
-        let kind = if start_over {
+        let is_gc = is_gc_ticket(&mut tx, ticket_id).await?;
+        let kind = if is_gc {
+            "gc"
+        } else if start_over {
             sqlx::query(
                 "UPDATE tickets SET superseded_pr = COALESCE(pr_ref, superseded_pr), pr_ref = NULL, branch = NULL, base_branch = NULL,
                  head_sha = NULL, pushed_head = NULL, reviewed_head = NULL WHERE id = $1",
