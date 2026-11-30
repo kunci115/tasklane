@@ -21,6 +21,21 @@ TOKEN = "123456:SECRET-TOKEN-FOR-TESTS"
 
 class Daemon(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path.split("?")[0] == "/metrics":
+            self.server.metrics_hits = getattr(self.server, "metrics_hits", 0) + 1
+            text = getattr(self.server, "metrics", None)
+            want = getattr(self.server, "metrics_token", None)
+            if text is None:
+                self.send_response(404)
+            elif want and self.headers.get("Authorization") != "Bearer " + want:
+                self.send_response(401)
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(text.encode())
+                return
+            self.end_headers()
+            return
         self.send_response(self.server.status)
         self.end_headers()
         self.wfile.write(b"x")
@@ -189,6 +204,132 @@ class Backup(Case):
         self.run_at(0)
         self.run_at(5)
         self.assertEqual(self.said(), [])
+
+
+def metrics_text(oldest=0, running=0, paused=0, gc="on", gc_secs=100, tokens=None):
+    """What the daemon's /metrics says, with only the series the watchdog reads."""
+    lines = [
+        "tasklane_up 1",
+        "tasklane_queue_oldest_ready_seconds %d" % oldest,
+        "tasklane_paused %d" % paused,
+        'tasklane_jobs{status="running"} %d' % running,
+        'tasklane_gc_mode{mode="%s"} 1' % gc,
+    ]
+    if gc != "off" and gc_secs is not None:
+        lines.append("tasklane_gc_last_good_pass_seconds %d" % gc_secs)
+    for role, n in (tokens or {}).items():
+        lines.append('tasklane_role_tokens_24h{role="%s"} %d' % (role, n))
+    return "\n".join(lines) + "\n"
+
+
+class Metrics(Case):
+    def setUp(self):
+        super().setUp()
+        self.env["WATCHDOG_METRICS"] = "1"
+
+    def serve(self, **kw):
+        self.daemon.server.metrics = metrics_text(**kw)
+
+    def twice(self, **env):
+        self.run_at(0, **env)
+        self.run_at(5, **env)
+
+    def test_the_numbers_are_not_read_unless_the_watchdog_is_asked_to(self):
+        self.serve(oldest=100_000)
+        self.twice(WATCHDOG_METRICS="")
+        self.assertEqual(self.said(), [])
+        self.assertEqual(getattr(self.daemon.server, "metrics_hits", 0), 0)
+
+    def test_a_queue_that_stopped_is_said_after_two_runs_and_its_end_once(self):
+        self.serve(oldest=25 * 60, running=0)
+        self.twice()
+        self.assertEqual(len(self.said()), 1)
+        self.assertTrue(
+            self.said()[0].startswith("⚠️ work queue: a job has waited 25 minutes and nothing is running (the limit is 10) ["),
+            self.said(),
+        )
+        self.serve(oldest=3, running=1)
+        self.run_at(10)
+        self.assertTrue(self.said()[-1].startswith("✅ work queue: ok again ["), self.said())
+        self.run_at(15)
+        self.assertEqual(len(self.said()), 2)
+
+    def test_a_queue_that_waits_its_turn_or_is_paused_or_is_young_is_not_stopped(self):
+        for kw in (
+            dict(oldest=40 * 60, running=2),  # every worker is busy: the job waits its turn
+            dict(oldest=40 * 60, running=0, paused=1),  # paused on purpose
+            dict(oldest=9 * 60, running=0),  # not long enough yet
+            dict(oldest=0, running=0),
+        ):
+            self.serve(**kw)
+            self.twice()
+        self.assertEqual(self.said(), [])
+        self.serve(oldest=40 * 60, running=0)
+        self.twice(WATCHDOG_QUEUE_MINUTES="60")
+        self.assertEqual(self.said(), [], "the limit is a setting")
+
+    def test_a_disk_cleaner_that_stopped_is_said_and_one_that_is_off_or_has_not_spoken_is_not(self):
+        self.serve(gc="on", gc_secs=5 * 3600)
+        self.twice()
+        self.assertEqual(len(self.said()), 1)
+        self.assertIn("disk cleaner: the disk cleaner has not finished a pass for 5.0 hours (the limit is 4)", self.said()[0])
+        os.remove(self.env["WATCHDOG_STATE"])
+        self.telegram.server.received.clear()
+        for kw in (dict(gc="off"), dict(gc="on", gc_secs=None), dict(gc="dry", gc_secs=3600)):
+            self.serve(**kw)
+            self.twice()
+        self.assertEqual(self.said(), [])
+
+    def test_the_tokens_of_the_day_are_watched_only_when_a_limit_is_set(self):
+        self.serve(tokens={"dev": 6_000_000, "triage": 1_000_000})
+        self.twice()
+        self.assertEqual(self.said(), [])
+        self.twice(WATCHDOG_TOKENS_24H="5000000")
+        self.assertEqual(len(self.said()), 1)
+        self.assertIn("model tokens: 7.0 M model tokens in the last 24 hours (the limit is 5.0 M)", self.said()[0])
+        self.serve(tokens={"dev": 100})
+        self.run_at(10, WATCHDOG_TOKENS_24H="5000000")
+        self.assertTrue(self.said()[-1].startswith("✅ model tokens: ok again"), self.said())
+
+    def test_numbers_that_cannot_be_read_are_said_and_a_daemon_that_does_not_know_them_is_not(self):
+        self.daemon.server.metrics = None
+        self.twice()
+        self.assertEqual(len(self.said()), 1)
+        self.assertIn("metrics: cannot be read (answered 404)", self.said()[0])
+        # a bearer token the daemon wants
+        os.remove(self.env["WATCHDOG_STATE"])
+        self.telegram.server.received.clear()
+        self.serve()
+        self.daemon.server.metrics_token = "secret-metrics-token"
+        self.twice()
+        self.assertIn("cannot be read (answered 401)", " ".join(self.said()))
+        self.telegram.server.received.clear()
+        os.remove(self.env["WATCHDOG_STATE"])
+        self.twice(WATCHDOG_METRICS_TOKEN="secret-metrics-token")
+        self.assertEqual(self.said(), [])
+        # an older daemon that serves /metrics without the new series: nothing to judge, nothing to say
+        self.daemon.server.metrics_token = None
+        self.daemon.server.metrics = "tasklane_up 1\n"
+        self.twice(WATCHDOG_TOKENS_24H="1")
+        self.assertEqual(self.said(), [])
+
+    def test_a_daemon_that_is_down_is_said_by_the_daemon_check_alone(self):
+        self.serve(oldest=100_000)
+        self.daemon.server.status = 503
+        self.twice()
+        self.assertEqual(len(self.said()), 1)
+        self.assertIn("tasklane daemon: not ready", self.said()[0])
+        self.assertEqual(getattr(self.daemon.server, "metrics_hits", 0), 0, "its numbers are not asked for")
+
+    def test_what_is_read_is_only_numbers_in_the_prometheus_text(self):
+        m = watchdog.parse_metrics(
+            '# HELP a b\n# TYPE a gauge\na 1\nb{role="dev",x="y z"} 2.5\nnot a series\nc NaN\nd{} 3\n'
+        )
+        self.assertEqual(watchdog.value(m, "a"), 1.0)
+        self.assertEqual(watchdog.value(m, "b", role="dev", x="y z"), 2.5)
+        self.assertIsNone(watchdog.value(m, "b", role="dev"), "labels must match exactly")
+        self.assertEqual(watchdog.value(m, "d"), 3.0)
+        self.assertNotIn("not", {k[0] for k in m})
 
 
 class Delivery(Case):

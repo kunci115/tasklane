@@ -90,7 +90,16 @@ async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respons
         out.push_str(&format!("tasklane_tickets{{state=\"{state}\"}} {n}\n"));
     }
     out.push_str("# HELP tasklane_jobs Queue jobs by status.\n# TYPE tasklane_jobs gauge\n");
-    for (status, n) in rows("SELECT status, count(*) FROM jobs GROUP BY status").await {
+    let mut by_status = rows("SELECT status, count(*) FROM jobs GROUP BY status").await;
+    // every status is always there, 0 included: a rule that asks whether anything is running needs the series to exist
+    // while nothing is
+    for status in ["queued", "running", "done", "failed", "stopped"] {
+        if !by_status.iter().any(|(s, _)| s == status) {
+            by_status.push((status.to_string(), 0));
+        }
+    }
+    by_status.sort();
+    for (status, n) in by_status {
         out.push_str(&format!("tasklane_jobs{{status=\"{status}\"}} {n}\n"));
     }
     out.push_str(
@@ -116,6 +125,8 @@ async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respons
 # HELP tasklane_model_runs_total Model runs recorded.\n# TYPE tasklane_model_runs_total counter\ntasklane_model_runs_total {runs}\n"
     ));
     out.push_str(&outcome_metrics(pool).await);
+    let paused = st.orch.is_paused().await.unwrap_or(false);
+    out.push_str(&crate::ops::collect(pool, paused).await.prometheus());
     out.push_str(&st.orch.gc_metrics().await);
     (
         [(

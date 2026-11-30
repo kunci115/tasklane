@@ -161,23 +161,19 @@ pub async fn health(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         .is_ok();
     let q = sqlx::query(
         "SELECT count(*) FILTER (WHERE status='queued') AS queued, count(*) FILTER (WHERE status='running') AS running,
-                count(*) FILTER (WHERE status='failed') AS failed,
-                coalesce(max(extract(epoch FROM now()-run_after)) FILTER (WHERE status='queued' AND run_after <= now()),0)::bigint AS oldest
+                count(*) FILTER (WHERE status='failed') AS failed
          FROM jobs",
     )
     .fetch_one(pool)
     .await;
-    let (queued, running, failed, oldest): (i64, i64, i64, i64) = q
-        .map(|r| {
-            (
-                r.get("queued"),
-                r.get("running"),
-                r.get("failed"),
-                r.get("oldest"),
-            )
-        })
-        .unwrap_or((0, 0, 0, 0));
+    let (queued, running, failed): (i64, i64, i64) = q
+        .map(|r| (r.get("queued"), r.get("running"), r.get("failed")))
+        .unwrap_or((0, 0, 0));
     let paused = st.orch.is_paused().await.unwrap_or(false);
+    // the same numbers `/metrics` gives, and the age of the oldest job a worker could take now (not one of a repository in
+    // watch mode, which is left alone on purpose)
+    let ops = crate::ops::collect(pool, paused).await;
+    let oldest = ops.oldest_ready_secs;
 
     let plug = |label: &str, v: &Option<Value>| -> String {
         match v {
@@ -227,6 +223,7 @@ pub async fn health(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         if paused { "Work is paused." } else { "" }
     ));
     b.push_str(&super::results::card(pool).await);
+    b.push_str(&ops.card());
     b.push_str(&super::disk::card(&st, sess.role == "owner", &sess.csrf).await);
     // recent failures
     let rows = sqlx::query("SELECT t.id, t.title, t.external_ref, s.external_id, t.last_error, t.updated_at FROM tickets t JOIN services s ON s.id=t.service_id WHERE t.state='failed' AND NOT (s.hidden OR s.external_id = ANY($1)) ORDER BY t.updated_at DESC LIMIT 5").bind(super::repos::hidden_repos()).fetch_all(pool).await.unwrap_or_default();

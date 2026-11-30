@@ -1269,3 +1269,67 @@ async fn the_token_budget_counts_cost_weighted_tokens_and_a_retry_starts_a_fresh
     retry_or_close(&w.pool, t, &who, false).await.unwrap();
     assert!(w.orch.check_budget(t).await.is_ok());
 }
+
+#[tokio::test]
+async fn an_old_finished_job_that_had_a_run_is_pruned_and_the_run_is_kept() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    let t = ticket(&w, "T-plain").await;
+    let old: i64 = sqlx::query_scalar("INSERT INTO jobs (ticket_id, kind, status, created_at) VALUES ($1, 'triage', 'done', now() - interval '31 days') RETURNING id")
+        .bind(t)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    let young: i64 = sqlx::query_scalar("INSERT INTO jobs (ticket_id, kind, status, created_at) VALUES ($1, 'triage', 'done', now() - interval '2 days') RETURNING id")
+        .bind(t)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    for job in [old, young] {
+        sqlx::query("INSERT INTO runs (job_id, actor, engine, outcome, usage) VALUES ($1, 'triage', 'engine', 'ok', '{\"tokens_in\": 5}')")
+            .bind(job)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    // a console session that ran out is deleted after the jobs: the delete of the jobs must not stop the rest
+    sqlx::query("INSERT INTO console_sessions (id, csrf, expires_at) VALUES ('old-session', 'x', now() - interval '1 day')")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.orch
+        .prune_old_rows(365)
+        .await
+        .expect("an old job that had a run is no reason to stop");
+    let jobs: Vec<i64> = sqlx::query_scalar("SELECT id FROM jobs WHERE id = ANY($1)")
+        .bind(vec![old, young])
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs,
+        vec![young],
+        "the old one is gone, the young one stays"
+    );
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 2, "a run is history that outlives its job");
+    let orphan: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE job_id IS NULL")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(orphan, 1);
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM console_sessions WHERE id = 'old-session'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        sessions, 0,
+        "what comes after the jobs in the housekeeping was reached"
+    );
+}

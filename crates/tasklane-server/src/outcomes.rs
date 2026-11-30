@@ -142,7 +142,7 @@ pub(crate) fn dur(secs: f64) -> String {
 }
 
 /// Tokens as a person says them: "950", "363k", "1.3 M". O(1).
-fn tokens(n: f64) -> String {
+pub(crate) fn tokens(n: f64) -> String {
     let n = n.max(0.0);
     if n < 1_000.0 {
         format!("{}", n.round() as i64)

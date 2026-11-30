@@ -3035,6 +3035,133 @@ async fn metrics_tell_first_try_merges_from_ones_that_needed_another_round() {
 }
 
 #[tokio::test]
+async fn metrics_say_how_long_the_oldest_job_a_worker_could_take_has_waited_and_what_the_runs_of_the_day_did(
+) {
+    let Some(e) = env().await else { return };
+    let scrape = || async {
+        let req = Request::get("/metrics")
+            .header(header::AUTHORIZATION, "Bearer metrics-token-for-tests-1234")
+            .body(Body::empty())
+            .unwrap();
+        send(&e.app, req).await.2
+    };
+    let number = |body: &str, series: &str| -> f64 {
+        body.lines()
+            .find_map(|l| l.strip_prefix(series).and_then(|r| r.trim().parse().ok()))
+            .unwrap_or_else(|| panic!("{series} is not in\n{body}"))
+    };
+    // nothing queued: every series is there, at zero, so a rule on "nothing is running" has something to read
+    let body = scrape().await;
+    for line in [
+        "tasklane_queue_oldest_ready_seconds 0",
+        "tasklane_paused 0",
+        "tasklane_jobs{status=\"queued\"} 0",
+        "tasklane_jobs{status=\"running\"} 0",
+        "tasklane_jobs{status=\"failed\"} 0",
+    ] {
+        assert!(body.lines().any(|l| l == line), "{line} in\n{body}");
+    }
+    // a job due 20 minutes ago, one that is not due yet, and an old one of a repository in watch mode (left alone on
+    // purpose: it is not "waiting")
+    let t = seed_ticket(&e, "71", "Due", "queued", 1).await;
+    let watched: i64 = sqlx::query_scalar("INSERT INTO tickets (service_id, external_ref, title, state, level, updated_at) SELECT id, '72', 'Watched', 'queued', 1, now() FROM services WHERE external_id = 'org/watched' RETURNING id")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let job: i64 = sqlx::query_scalar("INSERT INTO jobs (ticket_id, kind, status, run_after) VALUES ($1, 'develop', 'queued', now() - interval '20 minutes') RETURNING id")
+        .bind(t)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    for (ticket, run_after) in [(t, "1 hour ago"), (watched, "3 days ago")] {
+        let sql = if run_after == "1 hour ago" {
+            "INSERT INTO jobs (ticket_id, kind, status, run_after) VALUES ($1, 'review', 'queued', now() + interval '1 hour')"
+        } else {
+            "INSERT INTO jobs (ticket_id, kind, status, run_after) VALUES ($1, 'develop', 'queued', now() - interval '3 days')"
+        };
+        sqlx::query(sql)
+            .bind(ticket)
+            .execute(&e.pool)
+            .await
+            .unwrap();
+    }
+    let body = scrape().await;
+    let waited = number(&body, "tasklane_queue_oldest_ready_seconds");
+    assert!(
+        (1195.0..1300.0).contains(&waited),
+        "20 minutes, not the 3 days of the watched one: {waited}"
+    );
+    assert_eq!(number(&body, "tasklane_jobs{status=\"queued\"}"), 3.0);
+    // paused is said
+    sqlx::query("INSERT INTO sync_state (key, value) VALUES ('paused', '1') ON CONFLICT (key) DO UPDATE SET value = '1'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    assert!(scrape().await.lines().any(|l| l == "tasklane_paused 1"));
+    // the runs of the last 24 hours, by role; one from 30 hours ago is not counted
+    for (actor, ago, secs, usage) in [
+        (
+            "dev",
+            "2 hours",
+            600,
+            r#"{"tokens_weighted": 1000, "tokens_in": 9, "tokens_out": 9}"#,
+        ),
+        (
+            "dev",
+            "3 hours",
+            1200,
+            r#"{"tokens_in": 300, "tokens_out": 200}"#,
+        ),
+        (
+            "triage",
+            "1 hour",
+            40,
+            r#"{"tokens_in": 50, "tokens_out": 10}"#,
+        ),
+        (
+            "dev",
+            "30 hours",
+            900,
+            r#"{"tokens_in": 777, "tokens_out": 0}"#,
+        ),
+    ] {
+        sqlx::query(&format!("INSERT INTO runs (job_id, actor, engine, started_at, ended_at, outcome, usage) VALUES ($1, $2, 'engine', now() - interval '{ago}', now() - interval '{ago}' + make_interval(secs => {secs}), 'ok', $3::jsonb)"))
+            .bind(job)
+            .bind(actor)
+            .bind(usage)
+            .execute(&e.pool)
+            .await
+            .unwrap();
+    }
+    let body = scrape().await;
+    for line in [
+        "tasklane_runs_24h{role=\"dev\"} 2",
+        "tasklane_runs_24h{role=\"triage\"} 1",
+        "tasklane_run_seconds_median{role=\"dev\"} 900",
+        "tasklane_run_seconds_p95{role=\"dev\"} 1170",
+        "tasklane_run_seconds_max{role=\"dev\"} 1200",
+        "tasklane_role_tokens_24h{role=\"dev\"} 1500",
+        "tasklane_role_tokens_24h{role=\"triage\"} 60",
+    ] {
+        assert!(body.lines().any(|l| l == line), "{line} in\n{body}");
+    }
+    // the Health page shows the same: the card, the median of the developer, and the queue card says what waits
+    let (st, _, page) = send(&e.app, get("/health", Some(e.cookie.clone()))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(page.contains("Last 24 hours"), "{page}");
+    assert!(
+        page.contains("<td>dev</td><td>2</td><td>15 min</td>"),
+        "{page}"
+    );
+    assert!(page.contains("<td>triage</td><td>1</td>"), "{page}");
+    assert!(
+        page.contains("The oldest waiting job has waited 20"),
+        "{page}"
+    );
+    assert!(page.contains("Work is paused."), "{page}");
+}
+
+#[tokio::test]
 async fn a_pipeline_column_scrolls_inside_and_links_to_the_rest_when_it_is_long() {
     let Some(e) = env().await else { return };
     for i in 0..43 {
