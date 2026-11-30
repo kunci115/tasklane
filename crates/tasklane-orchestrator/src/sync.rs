@@ -210,8 +210,8 @@ impl Orchestrator {
         if !self.cfg.cleanup_ended {
             return;
         }
-        let rows: Vec<(i64, Option<String>, Option<String>, i16)> = sqlx::query_as(
-            "SELECT t.id, t.pr_ref, t.pushed_head, t.cleanup_tries
+        let rows: Vec<Leftover> = sqlx::query_as(
+            "SELECT t.id, t.pr_ref, t.pushed_head, t.cleanup_tries, t.person_pushed
              FROM tickets t JOIN services s ON s.id = t.service_id
              WHERE s.source = $1 AND NOT s.archived
                AND t.state IN ('closed_done', 'closed_rejected', 'closed_stale', 'closed_duplicate')
@@ -224,7 +224,14 @@ impl Orchestrator {
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
-        for (id, pr, head, tries) in rows {
+        for Leftover {
+            id,
+            pr_ref: pr,
+            pushed_head: head,
+            cleanup_tries: tries,
+            person_pushed,
+        } in rows
+        {
             let _ = sqlx::query(
                 "UPDATE tickets SET cleanup_tried_at = now(), cleanup_tries = cleanup_tries + 1 WHERE id = $1",
             )
@@ -233,6 +240,9 @@ impl Orchestrator {
             .await;
             let detail = match (pr, head) {
                 (None, _) => Ok(json!({"left": "no pull request"})),
+                (Some(_), _) if person_pushed => {
+                    Ok(json!({"left": "a person pushed to the branch, so their work stays"}))
+                }
                 (Some(_), None) => Ok(
                     json!({"left": "no recorded head, so nothing is known about who changed it"}),
                 ),
@@ -730,6 +740,16 @@ impl Orchestrator {
         tx.commit().await?;
         Ok(Noted::Resumed)
     }
+}
+
+/// An ended ticket that may still have something left on the ticket source.
+#[derive(sqlx::FromRow)]
+struct Leftover {
+    id: i64,
+    pr_ref: Option<String>,
+    pushed_head: Option<String>,
+    cleanup_tries: i16,
+    person_pushed: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -298,6 +298,10 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             t.id
         );
         o.ws.remove_worktree(&prepared).await;
+        sqlx::query("UPDATE tickets SET person_pushed = true WHERE id = $1")
+            .bind(t.id)
+            .execute(&o.pool)
+            .await?;
         (
             "A person pushed to this branch; the work goes on from their commit.".to_string(),
             false,

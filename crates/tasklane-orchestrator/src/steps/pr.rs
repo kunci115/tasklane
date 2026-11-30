@@ -26,7 +26,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     // A person may have fixed the branch by hand since: their commit is the head now, and the push of an
     // older copy would be refused.
     if let Some(head) = o.ws.adopt_remote_tip(&t.service, &url, &branch).await? {
-        sqlx::query("UPDATE tickets SET head_sha = $2 WHERE id = $1")
+        sqlx::query("UPDATE tickets SET head_sha = $2, person_pushed = true WHERE id = $1")
             .bind(t.id)
             .bind(&head)
             .execute(&o.pool)

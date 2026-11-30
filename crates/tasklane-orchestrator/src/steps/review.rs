@@ -29,11 +29,22 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     let url = o.repo_url(&t, Some(&token)).await?;
     o.ws.fetch_branch(&t.service, &url, &branch).await?;
     let head_now = o.ws.head(&t.service, &branch).await?;
-    if head_now != reviewed_head {
-        return Err(Error::Fatal(format!(
-            "the branch moved after the pull request was opened ({reviewed_head} -> {head_now})"
-        )));
-    }
+    // A person pushed to the branch since (a fix by hand): their commit is the one to review, not a failure.
+    // It was neither reviewed nor passed by CI, and the branch now holds work that is not tasklane's.
+    let reviewed_head = if head_now != reviewed_head {
+        sqlx::query("UPDATE tickets SET head_sha = $2, reviewed_head = NULL, ci_green_head = NULL, person_pushed = true WHERE id = $1")
+            .bind(t.id)
+            .bind(&head_now)
+            .execute(&o.pool)
+            .await?;
+        eprintln!(
+            "ticket {}: the branch moved ({reviewed_head} -> {head_now}); reviewing the new commit",
+            t.id
+        );
+        head_now.clone()
+    } else {
+        reviewed_head
+    };
     let (diff, files) = o.ws.diff(&t.service, &t.base_branch(), &branch).await?;
     // The same deterministic rules as at development time, on the diff of the pull request.
     // A diff that needs a person and was not approved as this exact diff goes back to a person.

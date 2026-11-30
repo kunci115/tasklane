@@ -397,11 +397,18 @@ async fn an_ended_ticket_gets_its_pull_request_and_branch_taken_away_once_and_on
     let without_pr = ticket(&w, "T-none").await;
     let fresh = ticket(&w, "T-fresh").await;
     let unknown_head = ticket(&w, "T-nohead").await;
+    let by_hand = ticket(&w, "T-hand").await;
+    sqlx::query("UPDATE tickets SET person_pushed = true WHERE id = $1")
+        .bind(by_hand)
+        .execute(&w.pool)
+        .await
+        .unwrap();
     for (id, pr, head, ago) in [
         (with_pr, Some("7"), Some("abc123"), "1 hour"),
         (without_pr, None, None, "1 hour"),
         (fresh, Some("8"), Some("def456"), "1 minute"),
         (unknown_head, Some("9"), None, "1 hour"),
+        (by_hand, Some("10"), Some("fed789"), "1 hour"),
     ] {
         sqlx::query(&format!(
             "UPDATE tickets SET state = 'closed_rejected', pr_ref = $2, pushed_head = $3, updated_at = now() - interval '{ago}' WHERE id = $1"
@@ -437,6 +444,11 @@ async fn an_ended_ticket_gets_its_pull_request_and_branch_taken_away_once_and_on
     assert_eq!(cleaned(with_pr).await, 1);
     assert_eq!(cleaned(without_pr).await, 1);
     assert_eq!(cleaned(unknown_head).await, 1);
+    assert_eq!(
+        cleaned(by_hand).await,
+        1,
+        "marked done, but nothing was removed"
+    );
     assert_eq!(cleaned(fresh).await, 0, "ten minutes have not passed");
     assert!(audit_actions(&w.pool, with_pr)
         .await

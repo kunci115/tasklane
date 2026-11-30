@@ -2053,3 +2053,70 @@ async fn a_merged_ticket_learns_which_release_tag_holds_its_change() {
     w.orch.sync_once().await.unwrap();
     assert_eq!(w.read_state("release_calls.log").lines().count(), 2);
 }
+
+#[tokio::test]
+async fn a_person_who_pushes_during_the_review_gets_their_commit_reviewed_instead_of_a_failure() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    let t = ticket(&w, "T-plain").await;
+    for _ in 0..60 {
+        w.orch.run_one().await.unwrap();
+        if state(&w.pool, t).await == "reviewing" {
+            break;
+        }
+    }
+    assert_eq!(state(&w.pool, t).await, "reviewing");
+
+    // a person fixes the branch by hand before the reviewer looks at it
+    let clone = w.dir.path().join("person");
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=p", "-c", "user.email=p@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(
+        w.dir.path(),
+        &["clone", "-q", w.remote().to_str().unwrap(), "person"],
+    );
+    let branch = format!("tasklane/{t}");
+    git(
+        &clone,
+        &["checkout", "-q", "-B", &branch, &format!("origin/{branch}")],
+    );
+    std::fs::write(clone.join("hand-fix.txt"), "fixed by a person\n").unwrap();
+    git(&clone, &["add", "-A"]);
+    git(&clone, &["commit", "-q", "-m", "fix by hand"]);
+    git(&clone, &["push", "-q", "origin", &branch]);
+    let theirs = git(&clone, &["rev-parse", "HEAD"]);
+
+    drive(&w).await;
+    assert_eq!(
+        state(&w.pool, t).await,
+        "merged",
+        "{:?}",
+        audit_actions(&w.pool, t).await
+    );
+    let head: String = sqlx::query_scalar("SELECT head_sha FROM tickets WHERE id = $1")
+        .bind(t)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(head, theirs);
+    let touched: bool = sqlx::query_scalar("SELECT person_pushed FROM tickets WHERE id = $1")
+        .bind(t)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert!(touched);
+}
