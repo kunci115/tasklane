@@ -323,6 +323,58 @@ async fn a_level_one_plan_runs_at_once_and_is_recorded_on_its_issue() {
 }
 
 #[tokio::test]
+async fn with_leftovers_switched_on_an_anonymous_volume_is_level_one_and_a_named_one_still_waits() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    // on: the volume is a leftover (30 days old, nobody named it), so the plan needs no approval
+    let e = env(pool.clone(), true, |c| {
+        c.gc.policy.leftover_volume_hours = 24
+    })
+    .await;
+    volume(&e.docker, &anon('a'));
+    let r = pass(&e).await;
+    assert_eq!((r.status.as_str(), r.planned, r.deleted), ("done", 4, 4));
+    assert!(
+        e.docker
+            .calls()
+            .contains(&format!("volume rm {}", anon('a'))),
+        "{:?}",
+        e.docker.calls()
+    );
+    let t = ops_tickets(&e.w.pool).await;
+    assert_eq!(t.len(), 1);
+    assert_eq!((t[0].1.as_str(), t[0].2), ("closed_done", 1));
+    let made = created(&e.w);
+    let body = made[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains("**Level 1**") && body.contains("| Volumes | 1 |"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn with_leftovers_switched_on_a_named_volume_on_the_owners_list_still_needs_an_approval() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let e = env(pool, true, |c| {
+        c.gc.policy.leftover_volume_hours = 24;
+        c.gc.policy.volume_patterns = vec!["*_db-data".into()];
+    })
+    .await;
+    volume(&e.docker, "lane7_db-data");
+    let r = pass(&e).await;
+    assert_eq!(r.status, "awaiting");
+    assert!(
+        !e.docker.calls().iter().any(|c| c.starts_with("volume rm")),
+        "nothing is deleted before an approval"
+    );
+    let t = ops_tickets(&e.w.pool).await;
+    assert_eq!((t[0].1.as_str(), t[0].2), ("awaiting_approval", 2));
+}
+
+#[tokio::test]
 async fn a_plan_over_the_budget_is_level_two_and_waits_even_with_images_only() {
     let Some(pool) = test_pool().await else {
         return;

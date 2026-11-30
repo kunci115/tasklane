@@ -50,6 +50,16 @@ async fn env_with(mode: GcMode, ops: bool) -> Option<Env> {
 
 /// `steward`: `TASKLANE_STEWARD=on`.
 async fn env_full(mode: GcMode, ops: bool, steward: bool) -> Option<Env> {
+    env_cfg(mode, ops, steward, |_| {}).await
+}
+
+/// `tweak`: a change to the configuration before the daemon is made.
+async fn env_cfg(
+    mode: GcMode,
+    ops: bool,
+    steward: bool,
+    tweak: impl FnOnce(&mut Config),
+) -> Option<Env> {
     let Ok(url) = std::env::var("TASKLANE_TEST_DATABASE_URL") else {
         if std::env::var("TASKLANE_REQUIRE_DB").as_deref() == Ok("1") {
             panic!("TASKLANE_REQUIRE_DB=1 but TASKLANE_TEST_DATABASE_URL is not set");
@@ -137,6 +147,7 @@ async fn env_full(mode: GcMode, ops: bool, steward: bool) -> Option<Env> {
     cfg.gc.docker = AnyDocker::Fake(docker.clone());
     cfg.gc.pause = Duration::ZERO;
     cfg.steward.on = steward;
+    tweak(&mut cfg);
     if ops {
         cfg.gc.ops_repo = Some("org/ops".into());
         sqlx::query("INSERT INTO services (kind, source, external_id, mode) VALUES ('repo', 'test', 'org/ops', 'triage')")
@@ -218,6 +229,68 @@ fn get(path: &str, cookie: Option<String>) -> Request<Body> {
         r = r.header(header::COOKIE, c);
     }
     r.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn the_disk_card_says_in_plain_words_how_much_room_there_is_what_the_cleaner_does_and_when_it_starts(
+) {
+    let Some(on) = env(GcMode::On).await else {
+        return;
+    };
+    let (_, _, page) = send(&on.app, get("/health", Some(on.cookie.clone()))).await;
+    assert!(
+        ["Enough room", "Getting low", ">Low<", "Almost full"]
+            .iter()
+            .any(|w| page.contains(w)),
+        "{page}"
+    );
+    assert!(
+        page.contains("cleaner: removes old things by itself"),
+        "{page}"
+    );
+    assert!(
+        page.contains("Below 100 GB free the cleaner removes old images. Below 50 GB it also trims the build cache and new development work waits. Below 20 GB the disk is critical."),
+        "{page}"
+    );
+    // the words of the machine are gone
+    for old in ["state (soft", "planning only", ">deleting<", "50.0 GB"] {
+        assert!(!page.contains(old), "{old}: {page}");
+    }
+    let Some(dry) = env(GcMode::Dry).await else {
+        return;
+    };
+    let (_, _, page) = send(&dry.app, get("/health", Some(dry.cookie.clone()))).await;
+    assert!(
+        page.contains("Dry run") && page.contains("cleaner: only plans, deletes nothing"),
+        "{page}"
+    );
+}
+
+#[tokio::test]
+async fn the_disk_card_says_so_when_leftover_volumes_are_cleaned_and_says_nothing_when_they_are_not(
+) {
+    let Some(off) = env(GcMode::On).await else {
+        return;
+    };
+    let (_, _, page) = send(&off.app, get("/health", Some(off.cookie.clone()))).await;
+    assert!(
+        page.contains("<h2>Disk</h2>") && !page.contains("Leftover volumes"),
+        "{page}"
+    );
+    let Some(on) = env_cfg(GcMode::On, false, false, |c| {
+        c.gc.policy.leftover_volume_hours = 24
+    })
+    .await
+    else {
+        return;
+    };
+    let (_, _, page) = send(&on.app, get("/health", Some(on.cookie.clone()))).await;
+    assert!(
+        page.contains(
+            "Leftover volumes: an anonymous volume no container has, older than 24 hours"
+        ) && page.contains("without an approval"),
+        "{page}"
+    );
 }
 
 #[tokio::test]

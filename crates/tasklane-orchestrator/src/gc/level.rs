@@ -37,6 +37,18 @@ pub fn rebuildable(class: &str) -> bool {
     class == Class::Image.as_str() || class == Class::BuildCache.as_str()
 }
 
+/// The 64-hex name Docker gives a volume nobody named. Cost: O(1).
+fn anonymous_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A volume the cleaner takes without a person: an anonymous one, when the owner switched leftovers on
+/// (`Policy::leftover_volume_hours` above 0). Nobody named it, so nobody chose to keep it; any other volume may hold data
+/// and goes through an approval. Cost: O(1).
+fn routine_leftover(name: &str, policy: &Policy) -> bool {
+    policy.leftover_volume_hours > 0 && anonymous_name(name)
+}
+
 /// Why an item must not be in an automatic plan at all, if so: a class the cleaner does not know, a volume
 /// whose name is no longer on the throw-away list, or a name the owner has protected since the plan was made.
 pub fn outside_policy(line: &Line, policy: &Policy) -> Option<String> {
@@ -54,8 +66,7 @@ pub fn outside_policy(line: &Line, policy: &Policy) -> Option<String> {
         ));
     }
     if line.class == Class::Volume.as_str() {
-        let anonymous =
-            line.reference.len() == 64 && line.reference.bytes().all(|b| b.is_ascii_hexdigit());
+        let anonymous = anonymous_name(line.reference);
         if !anonymous
             && !policy
                 .volume_patterns
@@ -75,8 +86,8 @@ pub fn outside_policy(line: &Line, policy: &Policy) -> Option<String> {
     None
 }
 
-/// The level of a plan. L1: only rebuildable classes and no more than `budget` bytes, so no approval is needed.
-/// L2: any volume, or more than `budget`. L3: more than 100 GB, or any item outside policy.
+/// The level of a plan. L1: only rebuildable classes (and routine leftover volumes, when they are switched on) and no more
+/// than `budget` bytes, so no approval is needed. L2: any other volume, or more than `budget`. L3: more than 100 GB, or any item outside policy.
 /// Returns the level and the reasons, in words for the issue.
 pub fn level_for(lines: &[Line], budget: u64, policy: &Policy) -> (Level, Vec<String>) {
     let mut level = Level::L1;
@@ -103,7 +114,7 @@ pub fn level_for(lines: &[Line], budget: u64, policy: &Policy) -> (Level, Vec<St
     }
     let volumes = lines
         .iter()
-        .filter(|l| l.class == Class::Volume.as_str())
+        .filter(|l| l.class == Class::Volume.as_str() && !routine_leftover(l.reference, policy))
         .count();
     if volumes > 0 {
         raise(Level::L2, format!("the plan holds {volumes} volume(s)"));
@@ -211,6 +222,50 @@ mod tests {
         let anon = "ab".repeat(32);
         let (l, _) = level_for(&[line("volume", &anon, 1)], BUDGET, &policy());
         assert_eq!(l, Level::L2);
+    }
+
+    #[test]
+    fn a_leftover_volume_is_l1_once_switched_on_and_only_an_anonymous_one() {
+        let anon = "ab".repeat(32);
+        let on = Policy {
+            leftover_volume_hours: 24,
+            ..policy()
+        };
+        let (l, why) = level_for(&[line("volume", &anon, 5 * GB)], BUDGET, &on);
+        assert_eq!(l, Level::L1);
+        assert!(why.is_empty(), "{why:?}");
+        // with the rubbish of the images, still under the budget
+        let (l, _) = level_for(
+            &[
+                line("volume", &anon, 5 * GB),
+                line("image", "app:t7", 5 * GB),
+            ],
+            BUDGET,
+            &on,
+        );
+        assert_eq!(l, Level::L1);
+        // a named volume on the owner's list may hold data: still a person
+        let (l, _) = level_for(&[line("volume", "x_db-data", 1)], BUDGET, &on);
+        assert_eq!(l, Level::L2);
+        // a lot of leftovers at once (the first pass of a host with a backlog) is over the budget and waits
+        let (l, why) = level_for(&[line("volume", &anon, BUDGET + 1)], BUDGET, &on);
+        assert_eq!(l, Level::L2);
+        assert!(why[0].contains("over the 20.0 GB"), "{why:?}");
+        // off, it is as it was
+        let (l, _) = level_for(&[line("volume", &anon, 1)], BUDGET, &policy());
+        assert_eq!(l, Level::L2);
+    }
+
+    #[test]
+    fn a_leftover_the_owner_protected_after_the_plan_was_made_is_outside_policy() {
+        let anon = "ab".repeat(32);
+        let p = Policy {
+            leftover_volume_hours: 24,
+            protect: vec![format!("{}*", &anon[..8])],
+            ..policy()
+        };
+        let (l, _) = level_for(&[line("volume", &anon, 1)], BUDGET, &p);
+        assert_eq!(l, Level::L3);
     }
 
     #[test]

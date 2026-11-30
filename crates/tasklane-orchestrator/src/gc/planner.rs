@@ -27,7 +27,8 @@ impl Class {
     }
 }
 
-/// How much a pass may touch. `Safe` is dangling and superseded images only; `All` adds build cache and volumes.
+/// How much a pass may touch. `Safe` is dangling and superseded images, and the leftover volumes when they are switched on
+/// (`Policy::leftover_volume_hours`); `All` adds build cache and every other volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Safe,
@@ -57,6 +58,10 @@ pub struct Policy {
     pub volume_min_age_days: u64,
     /// Globs of named volumes that may be deleted when unused and old enough. Empty: named volumes are only reported.
     pub volume_patterns: Vec<String>,
+    /// Leftovers: an anonymous volume that no container has and that is older than this many hours is routine rubbish (the
+    /// Postgres service container of a CI job leaves one each). With a number above 0 a safe pass takes it, in place of the
+    /// `volume_min_age_days` that holds for every other volume, and it needs no approval (`level.rs`). 0: off.
+    pub leftover_volume_hours: u64,
     /// Image globs (`repo` or `repo:tag`) that are never deleted. Also matched against volume names.
     pub protect: Vec<String>,
 }
@@ -70,6 +75,7 @@ impl Default for Policy {
             cache_until_hours: 168,
             volume_min_age_days: 7,
             volume_patterns: vec![],
+            leftover_volume_hours: 0,
             protect: vec![],
         }
     }
@@ -338,7 +344,10 @@ pub fn plan(
 
     // ---- volumes
     let vmin = policy.volume_min_age_days as i64 * DAY;
-    let mut volume_items = vec![];
+    let lmin = policy.leftover_volume_hours as i64 * 3600;
+    // each item with whether it is a leftover, which a safe pass may take
+    let mut volume_items: Vec<(Item, bool)> = vec![];
+    let mut leftover_planned = Bucket::default();
     for v in &inv.volumes {
         report.volumes.add(v.size);
         if !v.used_by.is_empty() || protected.volumes.contains(&v.name) {
@@ -365,27 +374,41 @@ pub fn plan(
             ));
             continue;
         };
-        if now - v.created < vmin {
+        let leftover = policy.leftover_volume_hours > 0 && v.anonymous();
+        if now - v.created < if leftover { lmin } else { vmin } {
             report.volumes_young.add(v.size);
             continue;
         }
         report.volumes_planned.add(v.size);
-        volume_items.push(Item {
-            class: Class::Volume,
-            reference: v.name.clone(),
-            image_id: String::new(),
-            tags: vec![],
-            bytes: v.size,
-            reason: format!("{why}, older than {} days", policy.volume_min_age_days),
-            created: v.created,
-            keep_bytes: 0,
-        });
+        if leftover {
+            leftover_planned.add(v.size);
+        }
+        volume_items.push((
+            Item {
+                class: Class::Volume,
+                reference: v.name.clone(),
+                image_id: String::new(),
+                tags: vec![],
+                bytes: v.size,
+                reason: if leftover {
+                    format!(
+                        "{why}, a leftover older than {} hours",
+                        policy.leftover_volume_hours
+                    )
+                } else {
+                    format!("{why}, older than {} days", policy.volume_min_age_days)
+                },
+                created: v.created,
+                keep_bytes: 0,
+            },
+            leftover,
+        ));
     }
     report
         .volumes_report_only
         .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     report.volumes_report_only.truncate(10);
-    volume_items.sort_by(|a, b| {
+    volume_items.sort_by(|(a, _), (b, _)| {
         a.created
             .cmp(&b.created)
             .then_with(|| a.reference.cmp(&b.reference))
@@ -422,11 +445,17 @@ pub fn plan(
 
     if scope == Scope::All {
         items.extend(cache_items);
-        items.extend(volume_items);
+        items.extend(volume_items.into_iter().map(|(item, _)| item));
     } else {
-        // a safe pass plans no cache or volumes; the report must not claim it does
+        // a safe pass plans no cache and no volume but the leftovers; the report must not claim more
         report.build_cache_planned = Bucket::default();
-        report.volumes_planned = Bucket::default();
+        report.volumes_planned = leftover_planned;
+        items.extend(
+            volume_items
+                .into_iter()
+                .filter(|(_, leftover)| *leftover)
+                .map(|(item, _)| item),
+        );
     }
     Plan { items, report }
 }
@@ -676,6 +705,83 @@ mod tests {
             .volumes_report_only
             .iter()
             .any(|v| v.0 == "app-pgdata"));
+    }
+
+    #[test]
+    fn leftovers_are_off_unless_the_owner_switched_them_on() {
+        let mut i = inv(vec![]);
+        i.volumes = vec![vol(&"ab".repeat(32), 3, 600)];
+        // off (the default): an anonymous volume waits the 7 days, and a safe pass takes no volume at all
+        assert!(run(&i, &Policy::default(), Scope::Safe).items.is_empty());
+        assert!(run(&i, &Policy::default(), Scope::All).items.is_empty());
+        assert_eq!(
+            run(&i, &Policy::default(), Scope::All)
+                .report
+                .volumes_young
+                .count,
+            1
+        );
+    }
+
+    #[test]
+    fn a_safe_pass_takes_the_leftover_volumes_and_no_other_volume() {
+        let anon = "ab".repeat(32);
+        let mut i = inv(vec![]);
+        i.volumes = vec![
+            vol(&anon, 2, 600),            // a leftover: anonymous, unused, two days
+            vol(&"cd".repeat(32), 0, 700), // anonymous but a few hours: the job may still be running
+            {
+                let mut v = vol(&"01".repeat(32), 5, 800);
+                v.used_by = vec!["ci-db".into()]; // anonymous and a container has it
+                v
+            },
+            vol("lane7_db-data", 30, 5_000), // named, matches the pattern: only a full pass
+            vol("app-pgdata", 90, 9_000),    // named, no pattern: report only
+        ];
+        i.volumes[1].created = NOW - 5 * 3600;
+        let pol = Policy {
+            leftover_volume_hours: 24,
+            volume_patterns: vec!["*_db-data".into()],
+            ..Policy::default()
+        };
+        let safe = run(&i, &pol, Scope::Safe);
+        assert_eq!(refs(&safe), vec![anon.clone()]);
+        assert!(safe.items[0]
+            .reason
+            .contains("a leftover older than 24 hours"));
+        assert_eq!(
+            safe.report.volumes_planned,
+            Bucket {
+                count: 1,
+                bytes: 600
+            }
+        );
+        assert_eq!(safe.report.volumes_young.count, 1);
+        assert_eq!(safe.report.volumes_in_use.count, 1);
+        // a full pass also takes the named one the owner listed, and still not the one nobody listed
+        let all = run(&i, &pol, Scope::All);
+        let mut got = refs(&all);
+        got.sort();
+        let mut want = vec![anon, "lane7_db-data".to_string()];
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(all.report.volumes_planned.count, 2);
+        assert_eq!(all.report.volumes_report_only[0].0, "app-pgdata");
+    }
+
+    #[test]
+    fn a_protected_name_is_never_a_leftover() {
+        let anon = "ab".repeat(32);
+        let mut i = inv(vec![]);
+        i.volumes = vec![vol(&anon, 4, 600)];
+        let pol = Policy {
+            leftover_volume_hours: 1,
+            protect: vec![format!("{}*", &anon[..8])],
+            ..Policy::default()
+        };
+        let p = run(&i, &pol, Scope::Safe);
+        assert!(p.items.is_empty());
+        assert_eq!(p.report.volumes_protected.count, 1);
     }
 
     #[test]

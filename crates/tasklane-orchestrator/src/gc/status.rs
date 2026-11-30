@@ -69,6 +69,8 @@ pub struct DiskStatus {
     pub ops_repo: Option<String>,
     /// The cleanup ticket still open, if any.
     pub open: Option<OpenCleanup>,
+    /// `TASKLANE_GC_LEFTOVER_VOLUME_HOURS`: anonymous unused volumes older than this are cleaned in every pass (0: off).
+    pub leftover_volume_hours: u64,
 }
 
 fn u(v: Option<i64>) -> Option<u64> {
@@ -170,6 +172,7 @@ impl Orchestrator {
             items,
             ops_repo: gc.ops_repo.clone(),
             open,
+            leftover_volume_hours: gc.policy.leftover_volume_hours,
         }
     }
 

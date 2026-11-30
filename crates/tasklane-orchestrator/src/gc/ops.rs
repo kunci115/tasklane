@@ -106,7 +106,7 @@ pub(crate) fn issue_body(i: &BodyIn) -> String {
     b.push_str("A disk cleanup plan from tasklane. ");
     match (i.level, i.emergency) {
         (Level::L1, _) => b.push_str(&format!(
-            "**Level 1**: rebuildable items only and within the {} that may run without a person, so it runs now and this issue is the record.\n\n",
+            "**Level 1**: rebuildable items (and the leftover volumes, when they are switched on) only and within the {} that may run without a person, so it runs now and this issue is the record.\n\n",
             gb(i.budget)
         )),
         (_, true) => b.push_str(&format!(

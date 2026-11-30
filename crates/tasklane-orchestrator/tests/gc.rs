@@ -360,6 +360,102 @@ async fn the_all_scope_prunes_cache_and_removes_old_anonymous_volumes_only() {
 }
 
 #[tokio::test]
+async fn a_safe_pass_removes_the_leftover_volumes_once_switched_on_and_no_other_volume() {
+    let Some(pool) = common::test_pool().await else {
+        return;
+    };
+    let f = FakeDocker::default();
+    let anon = "ab".repeat(32);
+    f.with(|s| {
+        s.volumes = vec![
+            VolumeRow {
+                name: anon.clone(),
+                size: 100,
+                created: NOW - 2 * DAY,
+                used_by: vec![],
+            },
+            // a few hours old: the CI job that made it may still be running
+            VolumeRow {
+                name: "cd".repeat(32),
+                size: 100,
+                created: NOW - 3 * 3600,
+                used_by: vec![],
+            },
+            // a container holds it
+            VolumeRow {
+                name: "ef".repeat(32),
+                size: 100,
+                created: NOW - 5 * DAY,
+                used_by: vec![],
+            },
+            // named, on the owner's list: only a full pass, and then only with an approval
+            VolumeRow {
+                name: "lane7_db-data".into(),
+                size: 100,
+                created: NOW - 30 * DAY,
+                used_by: vec![],
+            },
+        ];
+        s.containers = vec![ContainerRef {
+            id: "c".into(),
+            name: "ci-db".into(),
+            image_id: "sha256:zz".into(),
+            image_name: "x".into(),
+            volumes: vec!["ef".repeat(32)],
+        }];
+    });
+    // off (the default): a safe pass takes no volume
+    let off = ran(run_pass(
+        &pool,
+        &f,
+        &Policy::default(),
+        &opts(true, Scope::Safe),
+        None,
+    )
+    .await
+    .unwrap())
+    .await;
+    assert_eq!(off.planned, 0);
+    assert!(f.calls().is_empty());
+    // on: the one leftover goes, and the rest stays
+    let pol = Policy {
+        leftover_volume_hours: 24,
+        volume_patterns: vec!["*_db-data".into()],
+        ..Policy::default()
+    };
+    let r = ran(run_pass(&pool, &f, &pol, &opts(true, Scope::Safe), None)
+        .await
+        .unwrap())
+    .await;
+    assert_eq!((r.planned, r.deleted), (1, 1));
+    assert_eq!(f.calls(), vec![format!("volume rm {anon}")]);
+    assert_eq!(f.with(|s| s.volumes.len()), 3);
+    let reason: String = sqlx::query_scalar("SELECT reason FROM gc_items WHERE run_id = $1")
+        .bind(r.run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        reason.contains("a leftover older than 24 hours"),
+        "{reason}"
+    );
+    // the next hour has nothing to do, and the report says what is held
+    let again = ran(run_pass(&pool, &f, &pol, &opts(true, Scope::Safe), None)
+        .await
+        .unwrap())
+    .await;
+    assert_eq!(again.planned, 0);
+    assert_eq!(f.calls().len(), 1);
+    let report: serde_json::Value = sqlx::query_scalar("SELECT report FROM gc_runs WHERE id = $1")
+        .bind(again.run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(report["volumes_young"]["count"], 1);
+    assert_eq!(report["volumes_in_use"]["count"], 1);
+}
+
+#[tokio::test]
 async fn a_docker_that_cannot_be_read_ends_the_pass_as_failed_without_deleting() {
     let Some(pool) = common::test_pool().await else {
         return;

@@ -28,6 +28,21 @@ fn human(n: u64) -> String {
     }
 }
 
+/// How the disk is doing, in the words a person uses, and the colour of its pill. Cost: O(1).
+fn state_words(state: DiskState) -> (&'static str, &'static str) {
+    match state {
+        DiskState::Ok => ("ok", "Enough room"),
+        DiskState::Soft => ("warn", "Getting low"),
+        DiskState::Hard => ("bad", "Low"),
+        DiskState::Critical => ("bad", "Almost full"),
+    }
+}
+
+/// A limit as a whole number of gigabytes: `100 GB`, not `100 GB` here and `50.0 GB` there. Cost: O(1).
+fn whole_gb(n: u64) -> String {
+    format!("{} GB", n / 1_000_000_000)
+}
+
 pub(super) async fn card(st: &AppState, owner: bool, csrf: &str) -> String {
     let s = st.orch.gc_status().await;
     let mut h = String::from("<div class=\"card\" id=\"disk\"><h2>Disk</h2>");
@@ -41,22 +56,28 @@ pub(super) async fn card(st: &AppState, owner: bool, csrf: &str) -> String {
         h.push_str("</p></div>");
         return h;
     }
-    let pill = match s.state {
-        DiskState::Ok => "ok",
-        DiskState::Soft => "warn",
-        DiskState::Hard | DiskState::Critical => "bad",
+    let (pill, room) = state_words(s.state);
+    let (cleaner, cleaner_does) = if s.mode == GcMode::On {
+        ("On", "removes old things by itself")
+    } else {
+        ("Dry run", "only plans, deletes nothing")
     };
     h.push_str(&format!(
         "<div class=\"grid g3\"><div class=\"stat\"><span class=\"n\">{}</span><span class=\"l\">free</span></div>\
-<div class=\"stat\"><span class=\"n\"><span class=\"pill {pill}\">{}</span></span><span class=\"l\">state (soft {}, hard {}, critical {})</span></div>\
-<div class=\"stat\"><span class=\"n\">{}</span><span class=\"l\">cleaner</span></div></div>",
+<div class=\"stat\"><span class=\"n\"><span class=\"pill {pill}\">{room}</span></span><span class=\"l\">disk</span></div>\
+<div class=\"stat\"><span class=\"n\">{cleaner}</span><span class=\"l\">cleaner: {cleaner_does}</span></div></div>\
+<p class=\"muted small\" style=\"margin-top:.8rem\">Below {} free the cleaner removes old images. Below {} it also trims the build cache and new development work waits. Below {} the disk is critical.</p>",
         s.free.map(human).unwrap_or_else(|| "?".into()),
-        s.state.as_str(),
-        human(s.marks.soft),
-        human(s.marks.hard),
-        human(s.marks.critical),
-        if s.mode == GcMode::On { "deleting" } else { "planning only" },
+        whole_gb(s.marks.soft),
+        whole_gb(s.marks.hard),
+        whole_gb(s.marks.critical),
     ));
+    if s.leftover_volume_hours > 0 {
+        h.push_str(&format!(
+            "<p class=\"muted small\" style=\"margin-top:.8rem\">Leftover volumes: an anonymous volume no container has, older than {} hours (the test database a CI job leaves behind), is cleaned in every pass without an approval. Other volumes still wait for one.</p>",
+            s.leftover_volume_hours
+        ));
+    }
     if let Some(repo) = &s.ops_repo {
         h.push_str(&format!(
             "<p class=\"muted small\" style=\"margin-top:.8rem\">Deletions go through an issue in <code>{}</code> first; what needs a person waits for the approval of that exact plan.</p>",

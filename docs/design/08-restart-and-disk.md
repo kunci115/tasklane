@@ -85,7 +85,7 @@ flowchart LR
 2. **Policy** (a config file, defaults in code):
    - images: keep the newest N tags per repository (default 5), never delete an image in use or younger than 7 days; drop untagged and superseded.
    - build cache: keep a cap (default 30 GB), prune oldest first, `filter until=168h`.
-   - volumes: only anonymous volumes unused for more than 7 days and whose name matches a configured throw-away pattern (`*_db-data` from test lanes). Everything else is report-only.
+   - volumes: only anonymous volumes unused for more than 7 days and whose name matches a configured throw-away pattern (`*_db-data` from test lanes). Everything else is report-only. (Leftovers, added 2026-11-30: see *Leftover volumes* below.)
    - workspaces: sandbox and worktree directories of closed tickets older than 3 days.
    - cargo `target` of repositories: report-only unless the owner enables it.
 3. **Watermarks** on free space, in order: **soft** (below 100 GB: run a plan for the safest class on the next housekeeping tick), **hard** (below 50 GB: run all deletable classes, and hold new dev runs), **critical** (below 20 GB: the existing brake, no new runs, owner alert). Hysteresis so the state does not flap.
@@ -124,6 +124,27 @@ One standing, read-only agent role (`steward`) answers for everything that runs 
 
 ### Build order
 D1 ops repository setting, plan-to-issue and result-to-issue with the L1/L2/L3 rule and plan-hash approval. **Built**: `TASKLANE_OPS_REPO`, `TASKLANE_GC_AUTO_GB`, `gc/level.rs` (the level rule and the plan hash, unit tested), `gc/ops.rs` (issue, ticket, one open issue at a time, result and close), migration 0036. The L1 ticket is created `queued` (nothing waits) and ends `closed_done` through one new edge `queued -> closed_done` for the orchestrator. D2 executor runs only an approved hash. **Built**: the approval enqueues a `gc` job instead of `develop`; the job recomputes the hash from `gc_items`, needs an `approvals` row for exactly that hash when the recomputed level is above L1, re-checks protection before each item and fails the ticket on a failed item. Not built: the L3 reason "critical disk state with a protected item in the way" (a protected item is simply skipped), and no public link to the console in the issue body. D3 steward role. **Built** (branch `ops-steward`): the `steward` role of engine-claude (read-only, same tool rules as triage and reviewer, JSON schema `recommendation`, `summary`, `risks`, `anomalies`, `questions`), six cases in `evals/cases/steward.jsonl`, `steward/plan.rs` (facts, run, comment, two fixed rules that can only raise the answer), migration 0037 (columns on `gc_runs`), the approval hidden from Needs you, the ticket list and the chat announcement while the review runs, the advice on the ticket page, `TASKLANE_STEWARD` (default off) and `TASKLANE_STEWARD_SECS`. A failure or a timeout never blocks the approval. Not built: a steward comment on level 1 plans (they run at once, so a comment would come after the deletion and add a model run to every hourly pass), and no run against a real model has been made. D4 daily report. **Built**: `steward/report.rs` and the leader loop `spawn_report` (`TASKLANE_REPORT_HOUR`, one issue a day, the previous one closed, a retry after 15 minutes, follow-up issues by stable key, at most 3 a day, `ops_reports` and `ops_followups` in migration 0037). Not built: audit events for restarts, drains, leader changes and plug-in errors (the report says "none recorded" until something writes them), and no run against a real model or a real GitHub. Until D1 and D2 ship, `TASKLANE_GC=on` (switched on by the owner on 2026-11-20 after reading the first plan) deletes by policy on its own, every hour and when free space drops under a watermark, and records each pass in `gc_runs`; D1 and D2 put the approval in front of it.
+
+### Leftover volumes (added 2026-11-30)
+
+**Why.** The rule above is right for a volume somebody may have wanted, and wrong for the one rubbish the host makes every hour: each CI job of the orchestrator runs a Postgres service container, and the runner removes the container without its anonymous volume. 203 of them, 63 GB, built up in a week; the pass that runs every hour plans no volume at all (a safe pass is images only) and a volume was always level 2, so nothing took them unless the disk fell below the hard mark and a person approved. A systemd timer that ran `docker volume prune` was the first answer; the owner asked for it to be part of the Health page's cleaner instead, so that one place decides what may be deleted and shows what was.
+
+**What.** `TASKLANE_GC_LEFTOVER_VOLUME_HOURS` (default 0 = off). With a number above 0 a volume that is **anonymous** (a 64-hex name, so nobody chose to keep it), that **no container has** (running or stopped) and that is older than that many hours (instead of `TASKLANE_GC_VOLUME_MIN_AGE_DAYS`) is a *leftover*:
+
+- the planner puts it in every pass, safe ones included, so the hourly pass takes it at any free space; every other volume is as it was (a full pass, a pattern, level 2);
+- it is **level 1** (`level_for`): no approval, inside the `TASKLANE_GC_AUTO_GB` budget (a first pass over a backlog bigger than that is level 2 and waits, once);
+- the executor is unchanged: it asks Docker again before each delete and skips what a container has meanwhile, and Docker itself refuses a volume in use;
+- the Disk card says that leftovers are cleaned, and its Volumes row counts them like any other plan.
+
+**What it does not do.** A named volume is never a leftover, whatever its age: a database volume, say, and the volumes of a build lane keep their old rules. A protected name (`TASKLANE_GC_PROTECT`) is never planned, and one that became protected after a plan was made makes the plan level 3.
+
+| What | Cost |
+|---|---|
+| Planning leftovers | nothing beyond the volume list the pass already reads: O(V) for V volumes, one comparison each |
+| The level | O(L) for the L lines of the plan, one name check each |
+| Deleting one | one `docker volume rm`, as for every volume |
+
+Tests: `gc/planner.rs` (off by default; a safe pass takes the leftovers and no other volume; young, in use and protected are kept), `gc/level.rs` (level 1 when on and anonymous, level 2 for a named volume or over the budget, level 3 for a protected name), `tests/gc.rs` (a safe pass removes the one leftover through the fake Docker, the next hour has nothing to do) and `tests/gc_ops.rs` (the issue says level 1 and the plan runs at once; a named volume on the owner's list still waits).
 
 ### Done when
 - A plan with a volume cannot execute until a person with the right role approves that exact plan; a test changes the plan after approval and sees it refused.

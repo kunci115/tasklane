@@ -168,6 +168,11 @@ impl GcConfig {
                 d.policy.volume_min_age_days,
             )?,
             volume_patterns: list(vars.get("TASKLANE_GC_VOLUME_PATTERNS")),
+            leftover_volume_hours: number(
+                vars,
+                "TASKLANE_GC_LEFTOVER_VOLUME_HOURS",
+                d.policy.leftover_volume_hours,
+            )?,
             protect: list(vars.get("TASKLANE_GC_PROTECT")),
         };
         if policy.keep_tags == 0 {
@@ -230,6 +235,10 @@ mod config_tests {
         assert_eq!(c.policy.cache_cap_bytes, 30_000_000_000);
         assert_eq!(c.policy.cache_until_hours, 168);
         assert!(c.policy.volume_patterns.is_empty());
+        assert_eq!(
+            c.policy.leftover_volume_hours, 0,
+            "leftovers are off by default"
+        );
         assert_eq!(c.marks, Marks::from_gb(100, 50, 20, 10));
         assert_eq!(GcConfig::default().mode, GcMode::Off);
     }
@@ -242,8 +251,10 @@ mod config_tests {
             ("TASKLANE_GC_VOLUME_PATTERNS", "*_db-data"),
             ("TASKLANE_SANDBOX_IMAGE", "tasklane-sandbox:1"),
             ("TASKLANE_GC_KEEP_TAGS", "3"),
+            ("TASKLANE_GC_LEFTOVER_VOLUME_HOURS", "24"),
         ]))
         .unwrap();
+        assert_eq!(c.policy.leftover_volume_hours, 24);
         assert_eq!(c.mode, GcMode::On);
         assert_eq!(
             c.policy.protect,
