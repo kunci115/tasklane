@@ -4435,6 +4435,70 @@ async fn being_asked_about_risk_is_a_per_repository_choice_that_is_off_by_defaul
 }
 
 #[tokio::test]
+async fn review_rules_and_the_categories_the_reviewer_may_not_block_on_are_set_per_repository() {
+    let Some(e) = env().await else { return };
+    let id: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let url = format!("/services/{id}/profile");
+    let base = format!(
+        "csrf={}&system=&test_command=&preview_command=&preview_port=&target_branch=&branch_pattern=",
+        e.csrf
+    );
+    let (st, _, msg) = send(
+        &e.app,
+        form(
+            &url,
+            format!("{base}&review_skip=performance%2C+style"),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        msg.contains("\"style\"") && msg.contains("missing_tests"),
+        "{msg}"
+    );
+    let many = (1..=14)
+        .map(|n| format!("rule+{n}"))
+        .collect::<Vec<_>>()
+        .join("%0A");
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &url,
+            format!("{base}&review_rules={many}%0A%0A&review_skip=performance%2C+missing_tests%2C+performance"),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert!(st.is_redirection());
+    let p: serde_json::Value =
+        sqlx::query_scalar("SELECT agent_profile FROM services WHERE id = $1")
+            .bind(id)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        p["review_rules"].as_array().unwrap().len(),
+        10,
+        "ten rules at most"
+    );
+    assert_eq!(p["review_rules"][0], "rule 1");
+    assert_eq!(
+        p["review_skip"],
+        serde_json::json!(["performance", "missing_tests"])
+    );
+    let (_, _, page) = send(&e.app, get("/services", Some(e.cookie.clone()))).await;
+    assert!(
+        page.contains("Review rules for this repository")
+            && page.contains("performance, missing_tests"),
+        "the saved choice is shown"
+    );
+}
+
+#[tokio::test]
 async fn an_approver_sets_the_priority_of_a_ticket_and_takes_it_back() {
     let Some(e) = env().await else { return };
     let id: i64 = sqlx::query_scalar(

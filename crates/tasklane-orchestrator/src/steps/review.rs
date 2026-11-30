@@ -119,7 +119,19 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     // only a blocking finding in that list sends the work back, and the last round cannot, unless
     // it is a bug or a security problem. Nobody is asked in full mode: a reviewer who wants a
     // person to decide is treated like one who asks for changes.
-    let findings = findings_of(&out, &verdict, &notes);
+    let mut findings = findings_of(&out, &verdict, &notes);
+    // categories this repository does not let the reviewer block on stay as notes
+    let skipped: Vec<&str> = t
+        .agent_profile
+        .get("review_skip")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    for f in findings.iter_mut() {
+        if skipped.contains(&f.category.as_str()) {
+            f.severity = "note".into();
+        }
+    }
     let mut verdict = verdict;
     let mut left: Vec<Finding> = Vec::new();
     let mut blockers: Vec<Finding> = Vec::new();

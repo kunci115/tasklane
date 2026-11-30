@@ -130,6 +130,8 @@ On **Repositories**, open a repository's settings to record short notes ("the st
 
 The reviewer agent may hold a change back for seven things only, and only in the lines the change adds or edits: `ticket_mismatch` (it does something other than the ticket and the team's messages say; a decision in a team message wins over the ticket text), `bug`, `security`, `missing_tests`, `breaks_existing`, `repo_rules` (a written rule of the repository) and `performance` (a new path worse than linear on data that grows). Style, names, another design, extra scope, future work and "ask the author first" are **not** reasons: they are kept as notes that people can read on the issue and never stop the change. The reviewer reports each point as a finding with a category, a file and one sentence; the orchestrator, not the model, decides what a finding does.
 
+Each repository can change this under **Repositories > Settings**: **Review rules for this repository** (one rule per line, up to 10, for example "Every new table has a migration"; the reviewer checks them besides its fixed list and a broken rule is a `repo_rules` finding) and **The reviewer may not block on** (categories, separated by commas, that are only noted on the issue and never sent back, for example `performance, missing_tests`). The categories themselves cannot be extended: the fixed list is what keeps the review from asking for anything.
+
 The review cannot go round for ever:
 
 - Only a *blocking* finding in the list sends the work back to the developer, and the developer is told that short list and nothing else.

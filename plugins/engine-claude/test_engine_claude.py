@@ -190,6 +190,21 @@ class Roles(Fixture):
         self.assertNotIn("findings", r["result"])
         self.assertIn("<round>0</round>", self.record()["stdin"])
 
+    def test_a_repository_can_add_rules_for_the_reviewer_and_only_the_reviewer(self):
+        profile = {"review_rules": ["Every new table has a migration", "  ", 5, "x" * 500] + ["r"] * 20}
+        self.behave(result='{"verdict": "approve", "notes": "ok"}')
+        self.run_role("reviewer", extra={"profile": profile})
+        system = flag(self.record()["argv"], "--append-system-prompt") or self.record().get("system", "")
+        text = system + self.record()["stdin"]
+        self.assertIn("- Every new table has a migration", text)
+        self.assertIn("repo_rules finding", text)
+        self.assertNotIn("x" * 201, text, "a rule is cut to 200 characters")
+        self.assertLessEqual(text.count("\n- r"), 8, "at most ten rules are used")
+        self.behave(result="done")
+        self.run_role("dev", extra={"profile": profile})
+        rec = self.record()
+        self.assertNotIn("Every new table has a migration", " ".join(rec["argv"]) + rec["stdin"], "the developer is not given the reviewer's rules")
+
     @unittest.skipUnless(shutil.which("node"), "node is needed for the MCP shim")
     def test_granted_tools_reach_the_agent_through_a_broker_that_lasts_for_the_run(self):
         import test_tool_broker as ttb

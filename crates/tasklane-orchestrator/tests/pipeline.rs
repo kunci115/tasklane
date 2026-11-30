@@ -1862,6 +1862,34 @@ async fn a_reviewer_who_always_asks_for_the_same_thing_is_heard_twice_and_then_t
 }
 
 #[tokio::test]
+async fn a_category_the_repository_does_not_let_the_reviewer_block_on_is_only_a_note() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    sqlx::query("UPDATE services SET agent_profile = '{\"review_skip\": [\"missing_tests\"]}'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let t = ticket(&w, "T-always-test").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    assert_eq!(reviews(&w, t).await, vec![("approve".to_string(), 0)]);
+    assert_eq!(w.read_state("dev_calls.log").lines().count(), 1);
+    // a bug can still block: that category was not skipped
+    let w = world(test_pool().await.unwrap(), |_| {}).await;
+    hands_off(&w).await;
+    sqlx::query("UPDATE services SET agent_profile = '{\"review_skip\": [\"missing_tests\"]}'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let b = ticket(&w, "T-always-bug").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, b).await, "failed");
+}
+
+#[tokio::test]
 async fn a_bug_the_reviewer_keeps_seeing_after_the_last_round_stops_the_ticket_for_a_person() {
     let Some(pool) = test_pool().await else {
         return;
