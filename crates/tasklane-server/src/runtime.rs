@@ -136,6 +136,7 @@ pub fn spawn_background(
     tasks.push(spawn_reaper(orch, stop));
     tasks.push(spawn_housekeeping(orch, b.retention_days, &leader, stop));
     tasks.push(spawn_sync(orch, b.sync_every, &leader, stop));
+    tasks.push(spawn_report(orch, Duration::from_secs(60), &leader, stop));
     if let Some(bridge) = b.chat {
         tasks.push(spawn_chat(bridge, &leader, stop));
     }
@@ -272,6 +273,36 @@ pub fn spawn_sync(
                     }
                     Ok(_) => {}
                     Err(e) => eprintln!("sync: {e}"),
+                }
+            }
+            if sleep_or_stop(every, &mut stop).await {
+                return;
+            }
+        }
+    })
+}
+
+/// The daily operations report (docs/design/08-restart-and-disk.md, D4). Only the leader looks at the clock:
+/// the first tick after `TASKLANE_REPORT_HOUR` opens the day's issue (and nothing else does while the steward
+/// or `TASKLANE_OPS_REPO` is not set). A failed attempt is tried again after 15 minutes, never sooner.
+pub fn spawn_report(
+    orch: &Arc<Orchestrator>,
+    every: Duration,
+    leader: &Leadership,
+    stop: &watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let (orch, mut leader, mut stop) = (orch.clone(), leader.clone(), stop.clone());
+    tokio::spawn(async move {
+        loop {
+            if !leader.wait_leader(&mut stop).await {
+                return;
+            }
+            if leader.is_leader() {
+                use tasklane_orchestrator::steward::report::ReportOutcome;
+                match orch.report_tick().await {
+                    ReportOutcome::Opened(issue) => eprintln!("ops report: opened issue {issue}"),
+                    ReportOutcome::Failed(why) => eprintln!("ops report: {why}"),
+                    _ => {}
                 }
             }
             if sleep_or_stop(every, &mut stop).await {

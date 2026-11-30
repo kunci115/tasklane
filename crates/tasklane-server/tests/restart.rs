@@ -134,6 +134,25 @@ impl Db {
         ))
     }
 
+    /// A daemon that makes the daily report (steward on, an operations repository, any hour will do); its source
+    /// plug-in logs every call into `<state>/ops.log`.
+    fn orch_reporting(&self, owner: &str, state: &str) -> Arc<Orchestrator> {
+        let spec = self.spec_in(state, &[("FAKE_LOG_OPS", "1")]);
+        let mut cfg = Config::new(owner, self.dir.path().join("data"));
+        cfg.source_name = "test".into();
+        cfg.call_timeout = Duration::from_secs(10);
+        cfg.gc.ops_repo = Some("org/ops".into());
+        cfg.steward.on = true;
+        cfg.steward.report_hour = 0;
+        Arc::new(Orchestrator::new(
+            self.pool.clone(),
+            Queue::new(self.pool.clone(), 3),
+            PluginClient::spawn(&spec).unwrap(),
+            PluginClient::spawn(&self.spec()).unwrap(),
+            cfg,
+        ))
+    }
+
     /// How many times the source plug-in of the daemon with this state directory was asked for `op`.
     fn calls(&self, state: &str, op: &str) -> usize {
         std::fs::read_to_string(self.dir.path().join(state).join("ops.log"))
@@ -460,4 +479,119 @@ async fn the_worker_and_all_roles_claim_jobs_and_one_of_them_leads() {
     assert_eq!(locks, 1, "exactly one process holds the leader lock");
     let report = runtime::drain(&w, &stop_tx, tasks, Duration::from_secs(20)).await;
     assert!(!report.interrupted, "{report:?}");
+}
+
+#[tokio::test]
+async fn the_daily_report_is_made_only_by_the_leader_and_only_once() {
+    let Some(d) = db().await else { return };
+    sqlx::query("INSERT INTO services (kind, source, external_id, mode) VALUES ('repo','test','org/ops','triage')")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let (oa, ob) = (
+        d.orch_reporting("host-1-aaaaaaaa", "state-a"),
+        d.orch_reporting("host-2-bbbbbbbb", "state-b"),
+    );
+    let (a, b) = (contender(&d), contender(&d));
+    // a ticks every 100 ms, so the loop would make a report every tick if nothing held it back
+    let (ra, rb) = (
+        runtime::spawn_report(
+            &oa,
+            Duration::from_millis(100),
+            &a.leader,
+            &a.stop.subscribe(),
+        ),
+        runtime::spawn_report(
+            &ob,
+            Duration::from_millis(100),
+            &b.leader,
+            &b.stop.subscribe(),
+        ),
+    );
+    until("one leader", || {
+        a.leader.is_leader() || b.leader.is_leader()
+    })
+    .await;
+    let (lead, stand) = if a.leader.is_leader() {
+        ("state-a", "state-b")
+    } else {
+        ("state-b", "state-a")
+    };
+    until("the leader opens the report", || {
+        d.calls(lead, "create_item") >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        d.calls(lead, "create_item"),
+        1,
+        "one report, however often the loop ticks"
+    );
+    assert_eq!(
+        d.calls(stand, "create_item"),
+        0,
+        "the standby never makes it"
+    );
+    assert_eq!(
+        d.calls(stand, "describe") + d.calls(stand, "get_item"),
+        0,
+        "and does not touch the source"
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM ops_reports WHERE issue_ref IS NOT NULL")
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    for c in [a, b] {
+        c.stop.send(true).unwrap();
+        c.task.await.unwrap();
+    }
+    let _ = tokio::join!(ra, rb);
+}
+
+#[tokio::test]
+async fn a_process_that_is_not_the_leader_makes_no_report_and_does_not_even_look() {
+    use sqlx::Connection;
+    let Some(d) = db().await else { return };
+    sqlx::query("INSERT INTO services (kind, source, external_id, mode) VALUES ('repo','test','org/ops','triage')")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    // somebody else holds the leader lock
+    let mut other = sqlx::PgConnection::connect(&d.url).await.unwrap();
+    let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(KEY)
+        .fetch_one(&mut other)
+        .await
+        .unwrap();
+    assert!(got);
+    let o = d.orch_reporting("host-3-cccccccc", "state-c");
+    let c = contender(&d);
+    let r = runtime::spawn_report(
+        &o,
+        Duration::from_millis(100),
+        &c.leader,
+        &c.stop.subscribe(),
+    );
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(!c.leader.is_leader());
+    assert_eq!(d.calls("state-c", "create_item"), 0);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM ops_reports")
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "a standby does not even claim the day");
+    // when the lock is free it takes over and makes the report
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(KEY)
+        .execute(&mut other)
+        .await
+        .unwrap();
+    until("the standby leads and reports", || {
+        d.calls("state-c", "create_item") >= 1
+    })
+    .await;
+    c.stop.send(true).unwrap();
+    c.task.await.unwrap();
+    let _ = r.await;
 }

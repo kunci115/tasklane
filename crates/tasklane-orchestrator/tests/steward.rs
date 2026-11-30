@@ -442,3 +442,492 @@ async fn a_plan_three_times_the_usual_size_is_held_and_the_last_five_passes_are_
         .unwrap()
         .contains("times the usual size"));
 }
+
+// ---- D4: the daily report --------------------------------------------------------------------------------
+
+use tasklane_orchestrator::steward::report::ReportOutcome;
+
+fn created(w: &World) -> Vec<Value> {
+    serde_json::from_str(&w.read_state("created.json")).unwrap_or_default()
+}
+
+fn closed(w: &World) -> Vec<String> {
+    w.read_state("closed.log")
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// What the (fake) steward answers to the report.
+fn report_answer(w: &World, keys: &[&str]) {
+    let anomalies: Vec<Value> = keys
+        .iter()
+        .map(|k| serde_json::json!({"key": k, "text": format!("evidence for {k}")}))
+        .collect();
+    let a = serde_json::json!({"recommendation": "approve", "summary": "Disk is fine. Jobs are moving.",
+        "risks": ["Tickets are failed."], "anomalies": anomalies, "questions": []});
+    std::fs::write(
+        w.state_dir().join("steward_answer_report.json"),
+        a.to_string(),
+    )
+    .unwrap();
+}
+
+async fn failed_ticket(w: &World, svc: &str, reference: &str) -> i64 {
+    let sid: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = $1")
+        .bind(svc)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query_scalar(
+        "INSERT INTO tickets (service_id, external_ref, title, state, last_error) VALUES ($1, $2, 'x', 'failed', 'the developer gave up') RETURNING id",
+    )
+    .bind(sid)
+    .bind(reference)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap()
+}
+
+async fn add_service(w: &World, name: &str, hidden: bool) {
+    sqlx::query("INSERT INTO services (kind, source, external_id, mode, hidden) VALUES ('repo', 'test', $1, 'triage', $2)")
+        .bind(name)
+        .bind(hidden)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+fn last_report_facts(w: &World) -> Value {
+    steward_calls(w)
+        .into_iter()
+        .rev()
+        .find(|c| c["mode"] == "report")
+        .expect("the steward was asked for a report")["facts"]
+        .clone()
+}
+
+#[tokio::test]
+async fn the_report_opens_one_issue_a_day_and_closes_yesterdays() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let e = env(pool, true, |_| {}).await;
+    let o = &e.w.orch;
+    report_answer(&e.w, &[]);
+    assert_eq!(
+        o.report_tick_at("2026-11-20", 6).await,
+        ReportOutcome::NotYet,
+        "before 07:00"
+    );
+    assert!(created(&e.w).is_empty());
+
+    assert_eq!(
+        o.report_tick_at("2026-11-20", 7).await,
+        ReportOutcome::Opened("100".into())
+    );
+    assert_eq!(
+        o.report_tick_at("2026-11-20", 7).await,
+        ReportOutcome::Waiting
+    );
+    assert_eq!(
+        o.report_tick_at("2026-11-20", 23).await,
+        ReportOutcome::Waiting,
+        "one a day"
+    );
+    let made = created(&e.w);
+    assert_eq!(made.len(), 1);
+    assert_eq!(
+        (made[0]["service"].as_str(), made[0]["title"].as_str()),
+        (Some(OPS), Some("Operations report 2026-11-20"))
+    );
+    let body = made[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains("What is fine.") && body.contains("Disk is fine."),
+        "{body}"
+    );
+    assert!(
+        body.contains("The facts") && body.contains("Jobs waiting: 0"),
+        "{body}"
+    );
+    assert!(closed(&e.w).is_empty());
+    // the issue is a closed record: the sync must not triage it
+    let (state, jobs): (String, i64) = (
+        sqlx::query_scalar("SELECT t.state FROM tickets t JOIN services s ON s.id = t.service_id WHERE s.external_id = $1 AND t.external_ref = '100'")
+            .bind(OPS).fetch_one(&e.w.pool).await.unwrap(),
+        count(&e.w.pool, "SELECT count(*) FROM jobs").await,
+    );
+    assert_eq!((state.as_str(), jobs), ("closed_done", 0));
+    assert_eq!(
+        count(
+            &e.w.pool,
+            "SELECT count(*) FROM runs WHERE actor = 'steward' AND job_id IS NULL"
+        )
+        .await,
+        1
+    );
+
+    // the next day: a new issue, and yesterday's is closed
+    assert_eq!(
+        o.report_tick_at("2026-11-21", 8).await,
+        ReportOutcome::Opened("101".into())
+    );
+    assert_eq!(closed(&e.w), vec!["100".to_string()]);
+    assert_eq!(created(&e.w).len(), 2);
+    assert_eq!(
+        o.report_tick_at("2026-11-21", 9).await,
+        ReportOutcome::Waiting
+    );
+    assert_eq!(closed(&e.w), vec!["100".to_string()], "closed once");
+    assert_eq!(
+        count(&e.w.pool, "SELECT count(*) FROM ops_reports WHERE closed").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_reported_with_the_steward_off_or_without_an_operations_repository() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let e = env(pool, false, |_| {}).await;
+    assert_eq!(
+        e.w.orch.report_tick_at("2026-11-20", 12).await,
+        ReportOutcome::Off
+    );
+    assert!(created(&e.w).is_empty());
+    assert_eq!(
+        count(&e.w.pool, "SELECT count(*) FROM ops_reports").await,
+        0
+    );
+
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let e = env(pool, true, |c| c.gc.ops_repo = None).await;
+    assert_eq!(
+        e.w.orch.report_tick_at("2026-11-20", 12).await,
+        ReportOutcome::Off
+    );
+    assert!(created(&e.w).is_empty());
+}
+
+#[tokio::test]
+async fn an_issue_that_cannot_be_opened_is_recorded_and_tried_again_after_fifteen_minutes() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let e = env(pool, true, |_| {}).await;
+    let o = &e.w.orch;
+    e.w.set_flag("create_fail");
+    assert!(matches!(
+        o.report_tick_at("2026-11-20", 7).await,
+        ReportOutcome::Failed(_)
+    ));
+    let (attempts, err): (i32, Option<String>) =
+        sqlx::query_as("SELECT attempts, last_error FROM ops_reports")
+            .fetch_one(&e.w.pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 1);
+    assert!(err.unwrap().contains("could not open the report issue"));
+    std::fs::remove_file(e.w.state_dir().join("create_fail")).unwrap();
+    // the next minute's tick does nothing; the daily tick plus the 15 minute retry is all there is
+    assert_eq!(
+        o.report_tick_at("2026-11-20", 7).await,
+        ReportOutcome::Waiting
+    );
+    assert!(created(&e.w).is_empty());
+    sqlx::query("UPDATE ops_reports SET last_attempt_at = now() - interval '16 minutes'")
+        .execute(&e.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        o.report_tick_at("2026-11-20", 7).await,
+        ReportOutcome::Opened("100".into())
+    );
+    let attempts: i32 = sqlx::query_scalar("SELECT attempts FROM ops_reports")
+        .fetch_one(&e.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 2);
+}
+
+#[tokio::test]
+async fn no_steward_answer_still_gives_a_report_of_the_facts_without_follow_ups() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let e = env(pool, true, |_| {}).await;
+    failed_ticket(&e.w, "org/repo", "f1").await;
+    e.w.set_flag("steward_fail");
+    assert_eq!(
+        e.w.orch.report_tick_at("2026-11-20", 7).await,
+        ReportOutcome::Opened("100".into())
+    );
+    let made = created(&e.w);
+    assert_eq!(made.len(), 1, "no follow-up without an answer");
+    let body = made[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains("No steward review was available") && body.contains("Failed tickets: 1"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn follow_ups_are_capped_at_three_a_day_and_one_per_key_while_it_is_open() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let e = env(pool, true, |_| {}).await;
+    let o = &e.w.orch;
+    let mut ids = vec![];
+    for n in 0..4 {
+        ids.push(failed_ticket(&e.w, "org/repo", &format!("f{n}")).await);
+    }
+    let keys: Vec<String> = ids.iter().map(|i| format!("failed:{i}")).collect();
+    // the steward flags all four, one twice, and one key nobody offered
+    let mut flagged: Vec<&str> = keys.iter().map(String::as_str).collect();
+    flagged.insert(1, &keys[0]);
+    flagged.push("made-up-key");
+    report_answer(&e.w, &flagged);
+
+    assert_eq!(
+        o.report_tick_at("2026-11-20", 7).await,
+        ReportOutcome::Opened("100".into())
+    );
+    let made = created(&e.w);
+    assert_eq!(
+        made.len(),
+        1 + 3,
+        "the report and at most three follow-ups: {made:?}"
+    );
+    for m in &made[1..] {
+        let body = m["body"].as_str().unwrap();
+        assert!(
+            body.contains("Evidence:") && body.contains("the developer gave up"),
+            "{body}"
+        );
+        assert_eq!(m["service"], OPS);
+    }
+    assert_eq!(
+        count(&e.w.pool, "SELECT count(*) FROM ops_followups").await,
+        3
+    );
+    assert!(comments(&e.w).iter().any(|c| c["ref"] == "100"
+        && c["body"]
+            .as_str()
+            .unwrap()
+            .contains("Follow-up issues opened")));
+    assert!(
+        !made[1..]
+            .iter()
+            .any(|m| m["body"].as_str().unwrap().contains("made-up-key")),
+        "no issue for a key nobody offered"
+    );
+
+    // day two: the three open ones are not repeated; the fourth key gets its issue now
+    assert_eq!(
+        o.report_tick_at("2026-11-21", 7).await,
+        ReportOutcome::Opened("104".into())
+    );
+    let made = created(&e.w);
+    assert_eq!(made.len(), 4 + 1 + 1, "{} issues", made.len());
+    assert_eq!(
+        count(&e.w.pool, "SELECT count(*) FROM ops_followups").await,
+        4
+    );
+    // day three: all four are still open
+    o.report_tick_at("2026-11-22", 7).await;
+    assert_eq!(created(&e.w).len(), 6 + 1, "only the report itself");
+
+    // when the follow-up of one key is closed (its ticket ended) and the problem is still there, it gets a new one
+    let (key, issue): (String, String) =
+        sqlx::query_as("SELECT key, issue_ref FROM ops_followups ORDER BY key LIMIT 1")
+            .fetch_one(&e.w.pool)
+            .await
+            .unwrap();
+    let ops_id: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = $1")
+        .bind(OPS)
+        .fetch_one(&e.w.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tickets (service_id, external_ref, title, state) VALUES ($1, $2, 'x', 'closed_done')")
+        .bind(ops_id)
+        .bind(&issue)
+        .execute(&e.w.pool)
+        .await
+        .unwrap();
+    let before = created(&e.w).len();
+    o.report_tick_at("2026-11-23", 7).await;
+    let made = created(&e.w);
+    assert_eq!(
+        made.len(),
+        before + 2,
+        "the report and one new follow-up for {key}"
+    );
+    assert!(made.last().unwrap()["body"]
+        .as_str()
+        .unwrap()
+        .contains(&key));
+}
+
+#[tokio::test]
+async fn hidden_repositories_are_not_counted_and_get_no_follow_ups() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let e = env(pool, true, |c| {
+        c.hidden_repos = vec!["org/listed-hidden".into()]
+    })
+    .await;
+    add_service(&e.w, "org/flagged-hidden", true).await;
+    add_service(&e.w, "org/listed-hidden", false).await;
+    let visible = failed_ticket(&e.w, "org/repo", "v1").await;
+    let h1 = failed_ticket(&e.w, "org/flagged-hidden", "h1").await;
+    let h2 = failed_ticket(&e.w, "org/listed-hidden", "h2").await;
+    // old and stuck, and a job that waits, in the hidden ones too
+    let stuck_visible: i64 = sqlx::query_scalar("INSERT INTO tickets (service_id, external_ref, state, updated_at) SELECT id, 's1', 'queued', now() - interval '5 days' FROM services WHERE external_id = 'org/repo' RETURNING id")
+        .fetch_one(&e.w.pool).await.unwrap();
+    for t in [visible, h1, h2] {
+        sqlx::query("UPDATE tickets SET updated_at = now() - interval '5 days' WHERE id = $1")
+            .bind(t)
+            .execute(&e.w.pool)
+            .await
+            .unwrap();
+    }
+    for r in ["h3", "h4"] {
+        for svc in ["org/flagged-hidden", "org/listed-hidden"] {
+            let sid: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = $1")
+                .bind(svc)
+                .fetch_one(&e.w.pool)
+                .await
+                .unwrap();
+            let t: i64 = sqlx::query_scalar("INSERT INTO tickets (service_id, external_ref, state, updated_at) VALUES ($1, $2, 'queued', now() - interval '6 days') RETURNING id")
+                .bind(sid).bind(format!("{svc}{r}")).fetch_one(&e.w.pool).await.unwrap();
+            sqlx::query("INSERT INTO jobs (ticket_id, kind, run_after) VALUES ($1, 'develop', now() - interval '9 hours')").bind(t).execute(&e.w.pool).await.unwrap();
+        }
+    }
+    sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) SELECT 'worker', 'ticket.failed', id, '{\"reason\": \"gave up\"}' FROM tickets WHERE state = 'failed'")
+        .execute(&e.w.pool).await.unwrap();
+    let all: Vec<String> = [visible, h1, h2]
+        .iter()
+        .map(|i| format!("failed:{i}"))
+        .collect();
+    report_answer(&e.w, &all.iter().map(String::as_str).collect::<Vec<_>>());
+
+    e.w.orch.report_tick_at("2026-11-20", 7).await;
+    let f = last_report_facts(&e.w);
+    assert_eq!(f["failed_tickets"]["count"], 1, "{f}");
+    assert_eq!(f["gave_up_last_24h"]["count"], 1);
+    assert_eq!(f["stuck_tickets"]["count"], 1, "{f}");
+    assert_eq!(f["stuck_tickets"]["tickets"][0]["ticket"], stuck_visible);
+    assert_eq!(
+        f["jobs_waiting"]["count"], 0,
+        "no job of a hidden repository is counted: {f}"
+    );
+    let by = f["open_tickets_by_state"].as_object().unwrap();
+    assert_eq!(
+        by.get("queued"),
+        Some(&serde_json::json!(1)),
+        "only the visible queued ticket counts: {by:?}"
+    );
+    assert_eq!(by.get("failed"), Some(&serde_json::json!(1)), "{by:?}");
+    let cands: Vec<String> = f["anomaly_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["key"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        cands.contains(&format!("failed:{visible}"))
+            && !cands.contains(&format!("failed:{h1}"))
+            && !cands.contains(&format!("failed:{h2}")),
+        "{cands:?}"
+    );
+    let made = created(&e.w);
+    assert_eq!(
+        made.len(),
+        2,
+        "the report and one follow-up, for the visible failed ticket only: {made:?}"
+    );
+    assert!(!serde_json::to_string(&made).unwrap().contains("hidden"));
+}
+
+#[tokio::test]
+async fn a_job_that_has_waited_for_hours_is_in_the_facts_as_an_anomaly_candidate() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let e = env(pool, true, |_| {}).await;
+    let t = ticket(&e.w, "slow-1").await;
+    sqlx::query("UPDATE jobs SET run_after = now() - interval '26 hours', kind = 'develop' WHERE ticket_id = $1")
+        .bind(t)
+        .execute(&e.w.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE tickets SET state = 'queued', updated_at = now() - interval '4 days' WHERE id = $1",
+    )
+    .bind(t)
+    .execute(&e.w.pool)
+    .await
+    .unwrap();
+    report_answer(&e.w, &["oldest-job-waiting", &format!("stuck:{t}")]);
+    e.w.orch.report_tick_at("2026-11-20", 7).await;
+    let f = last_report_facts(&e.w);
+    assert_eq!(f["jobs_waiting"]["count"], 1);
+    assert!(f["jobs_waiting"]["oldest_age_secs"].as_i64().unwrap() >= 26 * 3600);
+    assert_eq!(f["jobs_waiting"]["oldest_kind"], "develop");
+    assert_eq!(f["stuck_tickets"]["tickets"][0]["ticket"], t);
+    assert!(f["restarts_and_leader_changes"]
+        .as_str()
+        .unwrap()
+        .starts_with("none recorded"));
+    let made = created(&e.w);
+    assert_eq!(
+        made.len(),
+        3,
+        "the report, the waiting job and the stuck ticket"
+    );
+    assert!(
+        made[1]["title"]
+            .as_str()
+            .unwrap()
+            .contains("waiting for hours"),
+        "{made:?}"
+    );
+    assert!(made[1]["body"]
+        .as_str()
+        .unwrap()
+        .contains("has waited 1.1 days"));
+}
+
+#[tokio::test]
+async fn closing_yesterdays_issue_is_retried_after_fifteen_minutes_not_every_tick() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let e = env(pool, true, |_| {}).await;
+    let o = &e.w.orch;
+    o.report_tick_at("2026-11-20", 7).await;
+    e.w.set_flag("close_fail");
+    assert_eq!(
+        o.report_tick_at("2026-11-21", 7).await,
+        ReportOutcome::Opened("101".into())
+    );
+    assert!(closed(&e.w).is_empty(), "the source refused");
+    std::fs::remove_file(e.w.state_dir().join("close_fail")).unwrap();
+    assert_eq!(
+        o.report_tick_at("2026-11-21", 8).await,
+        ReportOutcome::Waiting
+    );
+    assert!(closed(&e.w).is_empty(), "not retried on the next tick");
+    sqlx::query("UPDATE ops_reports SET close_attempt_at = now() - interval '16 minutes'")
+        .execute(&e.w.pool)
+        .await
+        .unwrap();
+    o.report_tick_at("2026-11-21", 8).await;
+    assert_eq!(closed(&e.w), vec!["100".to_string()]);
+    assert_eq!(created(&e.w).len(), 2, "no third issue");
+}

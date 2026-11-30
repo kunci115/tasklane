@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS ops_reports (
   attempts        integer NOT NULL DEFAULT 0,
   last_attempt_at timestamptz,
   last_error      text,
+  close_attempt_at timestamptz,                     -- the last try to close this issue
   facts           jsonb,
   result          jsonb,
   created_at      timestamptz NOT NULL DEFAULT now()
