@@ -82,7 +82,7 @@ class Handler(BaseHTTPRequestHandler):
             status, headers, body = 404, {}, {"message": "Not Found"}
         else:
             status, headers, body = route(req) if callable(route) else route
-        data = b"" if body is None else json.dumps(body).encode()
+        data = b"" if body is None else body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(status)
         for k, v in headers.items():
             self.send_header(k, v)
@@ -326,6 +326,79 @@ class Reading(Base):
         self.assertNotIn("output", by["lint"])
         self.assertEqual(by["legacy"]["output"], "build broke")
 
+    def failed_actions_job(self, **more):
+        R = self.fake.routes
+        R[("GET", "/repos/acme/one/pulls/3")] = (200, {}, {"head": {"sha": "abc"}})
+        R[("GET", "/repos/acme/one/commits/abc/check-runs")] = (200, {}, {"check_runs": [
+            {"id": 501, "name": "The branch name declares its base", "status": "completed", "conclusion": "failure",
+             "app": {"slug": "github-actions"}, "output": {"title": None, "summary": None, "text": None}, **more}]})
+        R[("GET", "/repos/acme/one/commits/abc/status")] = (200, {}, {"statuses": []})
+
+    def test_get_checks_reads_the_end_of_a_failed_actions_job_log(self):
+        self.failed_actions_job()
+        R = self.fake.routes
+        R[("GET", "/repos/acme/one/actions/jobs/501/logs")] = (
+            302, {"Location": self.fake.url + "/blob/501?sig=s"}, None)
+        log = ("2026-11-12T03:00:01.1234567Z ##[group]Run python check_branch.py\n"
+               "2026-11-12T03:00:01.2234567Z \x1b[36;1mpython check_branch.py\x1b[0m\n"
+               "2026-11-12T03:00:01.3234567Z ##[endgroup]\n"
+               "2026-11-12T03:00:02.1234567Z FAIL branch 'tasklane/288' is not feature/<issue>-<slug>\n"
+               "2026-11-12T03:00:02.1334567Z token ghp_abcdefghijklmnopqrstuvwxyz0123456789\n"
+               "2026-11-12T03:00:02.2234567Z ##[error]Process completed with exit code 1.\n"
+               "2026-11-12T03:00:03.1234567Z Post job cleanup.\n").encode()
+        R[("GET", "/blob/501")] = (200, {"Content-Type": "text/plain"}, log)
+        r = self.ok("get_checks", {"service": "acme/one", "pr": "3"})
+        (c,) = r["checks"]
+        self.assertEqual(c["output"].splitlines()[0], "python check_branch.py")
+        self.assertIn("FAIL branch 'tasklane/288' is not feature/<issue>-<slug>", c["output"])
+        self.assertTrue(c["output"].endswith("##[error]Process completed with exit code 1."), c["output"])
+        self.assertNotIn("ghp_abcdefghijklmnopqrstuvwxyz0123456789", c["output"])
+        self.assertNotIn("logs_refused", r)
+        # the signed link is fetched without the App's token
+        self.assertIsNone(self.auth_of("GET", "/blob/501"))
+        self.assertEqual(self.auth_of("GET", "/repos/acme/one/actions/jobs/501/logs"), "Bearer " + INST_TOKEN)
+
+    def test_get_checks_says_when_the_app_may_not_read_job_logs(self):
+        self.failed_actions_job()
+        self.fake.routes[("GET", "/repos/acme/one/actions/jobs/501/logs")] = (
+            403, {}, {"message": "Resource not accessible by integration"})
+        r = self.ok("get_checks", {"service": "acme/one", "pr": "3"})
+        self.assertEqual(r["checks"], [{"name": "The branch name declares its base", "state": "failure"}])
+        self.assertIs(r["logs_refused"], True)
+        self.assertEqual(r["state"], "failure")
+
+    def test_get_checks_leaves_a_job_log_alone_when_it_is_gone_or_points_elsewhere(self):
+        self.failed_actions_job()
+        R = self.fake.routes
+        for answer in [(404, {}, {"message": "Not Found"}), (410, {}, {"message": "Gone"}),
+                       (302, {"Location": "http://169.254.169.254/latest"}, None)]:
+            R[("GET", "/repos/acme/one/actions/jobs/501/logs")] = answer
+            r = self.ok("get_checks", {"service": "acme/one", "pr": "3"})
+            self.assertEqual(r["checks"], [{"name": "The branch name declares its base", "state": "failure"}])
+            self.assertNotIn("logs_refused", r)
+
+    def test_get_checks_asks_for_no_log_when_the_check_says_why_or_is_not_an_actions_job(self):
+        R = self.fake.routes
+        R[("GET", "/repos/acme/one/pulls/3")] = (200, {}, {"head": {"sha": "abc"}})
+        R[("GET", "/repos/acme/one/commits/abc/check-runs")] = (200, {}, {"check_runs": [
+            {"id": 1, "name": "told", "status": "completed", "conclusion": "failure",
+             "app": {"slug": "github-actions"}, "output": {"title": "2 failed"}},
+            {"id": 2, "name": "other-app", "status": "completed", "conclusion": "failure", "app": {"slug": "circleci"}},
+            {"id": 3, "name": "green", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}]})
+        R[("GET", "/repos/acme/one/commits/abc/status")] = (200, {}, {"statuses": []})
+        self.ok("get_checks", {"service": "acme/one", "pr": "3"})
+        self.assertEqual([r["path"] for r in self.fake.log if "/actions/jobs/" in r["path"]], [])
+
+    def test_get_checks_reads_a_few_job_logs_only(self):
+        R = self.fake.routes
+        R[("GET", "/repos/acme/one/pulls/3")] = (200, {}, {"head": {"sha": "abc"}})
+        R[("GET", "/repos/acme/one/commits/abc/check-runs")] = (200, {}, {"check_runs": [
+            {"id": n, "name": f"job{n}", "status": "completed", "conclusion": "failure",
+             "app": {"slug": "github-actions"}} for n in range(1, 7)]})
+        R[("GET", "/repos/acme/one/commits/abc/status")] = (200, {}, {"statuses": []})
+        self.ok("get_checks", {"service": "acme/one", "pr": "3"})
+        self.assertEqual(len([r for r in self.fake.log if "/actions/jobs/" in r["path"]]), 3)
+
     def test_list_pulls_shows_open_pull_requests_and_marks_the_ones_tasklane_made(self):
         self.fake.routes[("GET", "/repos/acme/one/pulls")] = (200, {}, [
             {"number": 5, "title": "Fix login", "user": {"login": "nabil", "type": "User"}, "draft": True,
@@ -551,6 +624,75 @@ class RunTokens(Base):
 
     def test_open_pr_without_token_never_falls_back(self):
         e = self.err("open_pr", {"service": "acme/one", "branch": "f", "base": "m", "title": "t"})
+        self.assertEqual(e["kind"], "permanent")
+        self.assertEqual(self.fake.log, [])
+
+    def own_pr(self, **over):
+        pr = {"number": 8, "state": "open", "merged": False, "user": {"login": "t[bot]", "type": "Bot"},
+              "head": {"ref": "tasklane/288", "sha": "aaa", "repo": {"full_name": "acme/one"}},
+              "base": {"ref": "main", "repo": {"full_name": "acme/one", "default_branch": "main"}}}
+        pr.update(over)
+        R = self.fake.routes
+        R[("GET", "/app")] = (200, {}, {"slug": "t"})
+        R[("GET", "/repos/acme/one/pulls/8")] = (200, {}, pr)
+        R[("POST", "/repos/acme/one/issues/8/comments")] = (201, {}, {"id": 1})
+        R[("PATCH", "/repos/acme/one/pulls/8")] = (200, {}, {"state": "closed"})
+        R[("DELETE", "/repos/acme/one/git/refs/heads/tasklane/288")] = (204, {}, None)
+
+    def writes(self):
+        return [(r["method"], r["path"]) for r in self.fake.log if r["method"] not in ("GET",)
+                and not r["path"].startswith("/app/")]
+
+    def test_close_pr_closes_its_own_pull_request_and_removes_the_branch(self):
+        self.own_pr()
+        r = self.ok("close_pr", {"service": "acme/one", "pr": "8", "token": PASSED_TOKEN,
+                                 "comment": "Continued on feature/818-card-member."})
+        self.assertEqual(r, {"closed": True, "branch_removed": True})
+        self.assertEqual(self.writes(), [("POST", "/repos/acme/one/issues/8/comments"),
+                                         ("PATCH", "/repos/acme/one/pulls/8"),
+                                         ("DELETE", "/repos/acme/one/git/refs/heads/tasklane/288")])
+        self.assertEqual(self.fake.seen("POST", "/repos/acme/one/issues/8/comments")[0]["body"],
+                         {"body": "Continued on feature/818-card-member."})
+        self.assertEqual(self.fake.seen("PATCH", "/repos/acme/one/pulls/8")[0]["body"], {"state": "closed"})
+        for method, path in self.writes() + [("GET", "/repos/acme/one/pulls/8")]:
+            self.assertEqual(self.auth_of(method, path), "Bearer " + PASSED_TOKEN)
+
+    def test_close_pr_leaves_a_pull_request_of_a_person_or_from_a_fork_alone(self):
+        for over in [{"user": {"login": "alice", "type": "User"}},
+                     {"user": {"login": "other[bot]", "type": "Bot"}},
+                     {"head": {"ref": "tasklane/288", "sha": "aaa", "repo": {"full_name": "stranger/one"}}},
+                     {"head": {"ref": "tasklane/288", "sha": "aaa", "repo": None}}]:
+            self.fake.log.clear()
+            self.own_pr(**over)
+            r = self.ok("close_pr", {"service": "acme/one", "pr": "8", "token": PASSED_TOKEN, "comment": "x"})
+            self.assertEqual(r, {"closed": False, "reason": "not_ours"}, over)
+            self.assertEqual(self.writes(), [], over)
+
+    def test_close_pr_leaves_a_merged_pull_request_alone(self):
+        self.own_pr(state="closed", merged=True)
+        r = self.ok("close_pr", {"service": "acme/one", "pr": "8", "token": PASSED_TOKEN})
+        self.assertEqual(r, {"closed": False, "reason": "merged"})
+        self.assertEqual(self.writes(), [])
+
+    def test_close_pr_again_only_removes_what_is_left(self):
+        self.own_pr(state="closed")
+        self.fake.routes[("DELETE", "/repos/acme/one/git/refs/heads/tasklane/288")] = (
+            422, {}, {"message": "Reference does not exist"})
+        r = self.ok("close_pr", {"service": "acme/one", "pr": "8", "token": PASSED_TOKEN, "comment": "x"})
+        self.assertEqual(r, {"closed": True, "branch_removed": False})
+        self.assertEqual(self.writes(), [("DELETE", "/repos/acme/one/git/refs/heads/tasklane/288")])
+
+    def test_close_pr_never_removes_the_base_or_the_default_branch(self):
+        for ref in ["main", "dev"]:
+            self.fake.log.clear()
+            self.own_pr(head={"ref": ref, "sha": "aaa", "repo": {"full_name": "acme/one"}},
+                        base={"ref": "dev", "repo": {"full_name": "acme/one", "default_branch": "main"}})
+            r = self.ok("close_pr", {"service": "acme/one", "pr": "8", "token": PASSED_TOKEN})
+            self.assertEqual(r, {"closed": True, "branch_removed": False}, ref)
+            self.assertEqual(self.writes(), [("PATCH", "/repos/acme/one/pulls/8")], ref)
+
+    def test_close_pr_without_token_never_falls_back(self):
+        e = self.err("close_pr", {"service": "acme/one", "pr": "8"})
         self.assertEqual(e["kind"], "permanent")
         self.assertEqual(self.fake.log, [])
 

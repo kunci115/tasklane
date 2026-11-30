@@ -57,7 +57,9 @@ pub fn manifest(name: &str, base: &str) -> Value {
         "public": false,
         "default_permissions": {
             "issues": "write", "pull_requests": "write", "contents": "write",
-            "metadata": "read", "checks": "read", "statuses": "read"
+            "metadata": "read", "checks": "read", "statuses": "read",
+            // the text of a failed GitHub Actions job is in its log, not on its check
+            "actions": "read"
         },
         "default_events": []
     });
@@ -241,7 +243,7 @@ pub async fn github_form(State(st): State<Arc<AppState>>, headers: HeaderMap) ->
 <div class=\"field\"><label for=\"org\">Organization name (only if you chose organization)</label><input id=\"org\" type=\"text\" name=\"org\" maxlength=\"60\" placeholder=\"my-company or https://github.com/my-company\"></div>\
 <button class=\"btn primary\">{} Continue to GitHub</button></form></div>\
 <div class=\"card\"><h2>What happens</h2><ol class=\"small\" style=\"padding-left:1.2rem;margin:0\"><li>GitHub opens with the App already filled in. You press <strong>Create GitHub App</strong>.</li><li>You come back here. tasklane stores the App's credentials on the server.</li><li>GitHub asks where to install it. Choose <strong>only the repositories</strong> tasklane should work on.</li></ol>\
-<p class=\"hint\">The App gets: issues, pull requests and code (read and write), checks and statuses (read). It does <strong>not</strong> get permission to change CI workflow files. {}</p>\
+<p class=\"hint\">The App gets: issues, pull requests and code (read and write), checks, statuses and CI job logs (read). It does <strong>not</strong> get permission to change CI workflow files. {}</p>\
 <p class=\"hint\">GitHub sends you back to <span class=\"mono\">{}</span>. If that address is not reachable from your browser, set TASKLANE_PUBLIC_URL on the server first.</p></div></div>",
         sess.csrf,
         &random_hex()[..4],
@@ -878,6 +880,7 @@ mod tests {
             ),
             (Some("read"), Some("read"), Some("read"))
         );
+        assert_eq!(p["actions"].as_str(), Some("read"));
         assert!(
             p.get("workflows").is_none() && p.get("administration").is_none(),
             "no more than needed"

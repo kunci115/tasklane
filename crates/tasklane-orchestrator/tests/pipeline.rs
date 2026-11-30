@@ -4,7 +4,7 @@
 mod common;
 use common::*;
 
-use tasklane_orchestrator::approval::{decide, ApprovalError, Decision, Principal};
+use tasklane_orchestrator::approval::{decide, retry_or_close, ApprovalError, Decision, Principal};
 use tasklane_orchestrator::RunResult;
 
 fn console(who: &str) -> Principal {
@@ -1233,4 +1233,216 @@ async fn a_message_reaches_the_next_run_once_and_a_stopped_run_starts_again_with
 
 fn read_state_contains(w: &World, name: &str, needle: &str) -> bool {
     w.read_state(name).contains(needle)
+}
+
+#[tokio::test]
+async fn a_repository_s_branch_pattern_names_the_branch_and_the_developer_is_told() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    sqlx::query(
+        "UPDATE services SET agent_profile = '{\"branch_pattern\":\"{type}/{issue}-{slug}\"}'",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let t = ticket(&w, "T-plain").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let name = "feature/Tplain-fix-t-plain";
+    assert!(remote_has_branch(&w, name), "the pattern names the branch");
+    assert!(!remote_has_branch(&w, &format!("tasklane/{t}")));
+    let calls = w.read_state("dev_calls.log");
+    assert!(
+        calls.contains(&format!("\"branch\": \"{name}\", \"base\": \"main\"")),
+        "the developer is told which branch it is on: {calls}"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_after_the_target_branch_and_the_name_pattern_changed_starts_the_work_again() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    add_principal(&w.pool, "boss", "owner").await;
+    w.set_flag("ci_always_red");
+    let t = ticket(&w, "T-plain").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "failed");
+    let old = format!("tasklane/{t}");
+    assert!(remote_has_branch(&w, &old));
+
+    // The person sees why CI refused it, sets what the repository asks for, and retries.
+    std::fs::remove_file(w.state_dir().join("ci_always_red")).unwrap();
+    sh(&w.remote(), "git branch dev main");
+    sqlx::query("UPDATE services SET agent_profile = '{\"target_branch\":\"dev\",\"branch_pattern\":\"{type}/{issue}-{slug}\"}'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    retry_or_close(&w.pool, t, &console("boss"), false)
+        .await
+        .unwrap();
+    let (branch, pr, waiting): (Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT branch, pr_ref, superseded_pr FROM tickets WHERE id = $1")
+            .bind(t)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (branch, pr, waiting.as_deref()),
+        (None, None, Some("7")),
+        "the old branch and pull request are let go"
+    );
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+
+    let name = "feature/Tplain-fix-t-plain";
+    let (branch, base, pr, waiting): (String, String, String, Option<String>) = sqlx::query_as(
+        "SELECT branch, base_branch, pr_ref, superseded_pr FROM tickets WHERE id = $1",
+    )
+    .bind(t)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (branch.as_str(), base.as_str(), pr.as_str(), waiting),
+        (name, "dev", "8", None)
+    );
+    assert!(remote_has_branch(&w, name));
+    assert!(!remote_has_branch(&w, &old), "the old branch is removed");
+    assert_eq!(w.read_state("pr_base"), "dev");
+    let closed = w.read_state("closed_prs.json");
+    assert!(
+        closed.contains("\"pr\": \"7\"") && closed.contains(&old),
+        "{closed}"
+    );
+    assert!(
+        closed.contains(name),
+        "the closing note says where the work went: {closed}"
+    );
+    let detail: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.retried_by_person'",
+    )
+    .bind(t)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(detail["started_over"], true, "{detail}");
+    assert_eq!(detail["was_pr"], "7");
+}
+
+#[tokio::test]
+async fn a_retry_with_nothing_changed_keeps_the_branch_and_the_pull_request() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    add_principal(&w.pool, "boss", "owner").await;
+    w.set_flag("ci_always_red");
+    let t = ticket(&w, "T-plain").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "failed");
+    std::fs::remove_file(w.state_dir().join("ci_always_red")).unwrap();
+    retry_or_close(&w.pool, t, &console("boss"), false)
+        .await
+        .unwrap();
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let (branch, pr): (String, String) =
+        sqlx::query_as("SELECT branch, pr_ref FROM tickets WHERE id = $1")
+            .bind(t)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!((branch, pr.as_str()), (format!("tasklane/{t}"), "7"));
+    assert!(w.read_state("closed_prs.json").is_empty());
+}
+
+#[tokio::test]
+async fn a_replaced_pull_request_that_cannot_be_closed_is_named_for_a_person() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    add_principal(&w.pool, "boss", "owner").await;
+    w.set_flag("ci_always_red");
+    let t = ticket(&w, "T-plain").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "failed");
+    std::fs::remove_file(w.state_dir().join("ci_always_red")).unwrap();
+    // a ticket source without the optional close_pr; the fake refuses a second pull request
+    // while the first is open, so let that one go by hand as GitHub would not need
+    w.set_flag("no_close_pr");
+    std::fs::remove_file(w.state_dir().join("pr_branch")).unwrap();
+    sqlx::query("UPDATE services SET agent_profile = '{\"branch_pattern\":\"bot/{id}\"}'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    retry_or_close(&w.pool, t, &console("boss"), false)
+        .await
+        .unwrap();
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    assert!(remote_has_branch(&w, &format!("bot/{t}")));
+    let said = w.read_state("comments.log");
+    assert!(
+        said.contains("replaces pull request 7, which I could not close"),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn a_developer_sent_back_who_changes_nothing_stops_instead_of_waiting_for_the_same_red_ci() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    w.arm("ci_red");
+    w.set_flag("dev_idle_second_time");
+    let t = ticket(&w, "T-plain").await;
+    for _ in 0..3 {
+        sqlx::query("UPDATE jobs SET run_after = now() WHERE status = 'queued'")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        drive(&w).await;
+    }
+    assert_eq!(state(&w.pool, t).await, "failed");
+    let (err, ci_runs): (String, i16) =
+        sqlx::query_as("SELECT last_error, ci_runs FROM tickets WHERE id = $1")
+            .bind(t)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(err.contains("changed nothing"), "{err}");
+    assert_eq!(ci_runs, 1, "the same commit's red CI is not counted twice");
+}
+
+#[tokio::test]
+async fn a_failed_check_that_says_nothing_still_reaches_the_developer_and_the_person_by_name() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    w.set_flag("ci_logs_refused");
+    let t = ticket(&w, "T-plain").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "failed");
+    let calls = w.read_state("dev_calls.log");
+    assert!(
+        calls.contains("[The branch name declares its base]")
+            && calls.contains("Find the job with this name"),
+        "the developer is told which check failed and where to look: {calls}"
+    );
+    let err: String = sqlx::query_scalar("SELECT last_error FROM tickets WHERE id = $1")
+        .bind(t)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert!(
+        err.contains("The branch name declares its base") && err.contains("Actions, read-only"),
+        "the person is told what to grant: {err}"
+    );
 }

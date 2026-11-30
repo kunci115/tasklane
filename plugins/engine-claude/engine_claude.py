@@ -183,6 +183,13 @@ def build_prompt(role, params):
         parts += ["", "An earlier run on this ticket was cut off before it finished. The working directory may already "
                   "contain part of the work. Run git status and git diff first, keep what is correct, and continue "
                   "from there instead of starting over."]
+    branch, base = (re.sub(r"[^A-Za-z0-9._/-]", "", str(params.get(k) or ""))[:200] for k in ("branch", "base"))
+    if role == "dev" and branch:
+        # engine text: which branch this is, so the developer does not make one of its own
+        parts += ["", "The working directory is already on the branch `%s`%s, made for this ticket. Work on it "
+                  "as it is: do not create, rename or switch branches. The orchestrator commits, pushes and opens "
+                  "the pull request%s." % (branch, " (cut from `%s`)" % base if base else "",
+                                           " into `%s`" % base if base else "")]
     fb = params.get("feedback")
     if role == "dev" and isinstance(fb, str) and fb.strip():
         # why the last attempt did not finish (failed checks, a reviewer, people on the pull request):

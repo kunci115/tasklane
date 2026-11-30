@@ -680,7 +680,7 @@ async fn a_retry_never_merges_a_head_the_reviewer_did_not_approve() {
     let w = world(pool, |_| {}).await;
     add_principal(&w.pool, "boss", "owner").await;
     let t = ticket(&w, "T-plain").await;
-    sqlx::query("UPDATE tickets SET state = 'failed', branch = 'b', pr_ref = '7', head_sha = 'h1', pushed_head = 'h1', reviewed_head = NULL WHERE id = $1")
+    sqlx::query("UPDATE tickets SET state = 'failed', branch = 'tasklane/' || id, pr_ref = '7', head_sha = 'h1', pushed_head = 'h1', reviewed_head = NULL WHERE id = $1")
         .bind(t)
         .execute(&w.pool)
         .await

@@ -23,6 +23,43 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         .run_token(&t, &["contents:write", "pull_requests:write"])
         .await?;
     let url = o.repo_url(&t, Some(&token)).await?;
+    // Work that was started over (see approval::retry_or_close): the pull request it replaces is
+    // closed and its branch removed first, so the new branch may even carry the same name.
+    let superseded: Option<String> =
+        sqlx::query_scalar("SELECT superseded_pr FROM tickets WHERE id = $1")
+            .bind(t.id)
+            .fetch_one(&o.pool)
+            .await?;
+    let mut left_open = None;
+    if let Some(old) = superseded
+        .as_deref()
+        .filter(|p| t.pr_ref.as_deref() != Some(p))
+    {
+        let note = format!(
+            "Closed: the work on #{} starts again on the branch `{branch}`, going to `{}`. A new pull request follows.\n\n{}",
+            t.external_ref,
+            t.base_branch(),
+            crate::MARKER
+        );
+        let closed = o
+            .source
+            .call(
+                "close_pr",
+                json!({"service": t.service, "pr": old, "comment": note, "token": token}),
+                o.cfg.call_timeout,
+            )
+            .await;
+        // Closed now, closed before (a retry of this step), or merged meanwhile: nothing is left open.
+        let done = matches!(&closed, Ok(v) if v.get("closed").and_then(Value::as_bool) == Some(true)
+            || v.get("reason").and_then(Value::as_str) == Some("merged"));
+        if !done {
+            eprintln!(
+                "ticket {}: could not close the replaced pull request {old}: {closed:?}",
+                t.id
+            );
+            left_open = Some(old.to_string());
+        }
+    }
     if let Err(e) = o.ws.push(&t.service, &url, &branch).await {
         let msg = e.to_string();
         if msg.to_lowercase().contains("workflow") && msg.to_lowercase().contains("permission") {
@@ -91,7 +128,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         Actor::Runner,
     )
     .await?;
-    sqlx::query("UPDATE tickets SET pr_ref = $2, pushed_head = head_sha WHERE id = $1")
+    sqlx::query("UPDATE tickets SET pr_ref = $2, pushed_head = head_sha, superseded_pr = NULL WHERE id = $1")
         .bind(t.id)
         .bind(&pr_ref)
         .execute(&mut *tx)
@@ -100,7 +137,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         &mut tx,
         t.id,
         "ticket.pr_opened",
-        json!({"pr": pr_ref, "branch": branch}),
+        json!({"pr": pr_ref, "branch": branch, "base": t.base_branch(), "replaces": superseded}),
     )
     .await?;
     o.enqueue(&mut tx, t.id, "ci", o.cfg.ci_poll_secs).await?;
@@ -108,7 +145,10 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     tx.commit().await?;
     o.say(
         &t,
-        &format!("Opened pull request {pr_ref}. Waiting for CI."),
+        &match left_open {
+            None => format!("Opened pull request {pr_ref}. Waiting for CI."),
+            Some(old) => format!("Opened pull request {pr_ref}. Waiting for CI. It replaces pull request {old}, which I could not close: please close that one by hand."),
+        },
     )
     .await;
     Ok(RunResult::Moved {

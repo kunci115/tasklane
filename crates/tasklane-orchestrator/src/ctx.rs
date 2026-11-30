@@ -189,15 +189,7 @@ impl Ticket {
         if let Some(b) = self.stored_base.as_deref().filter(|b| !b.is_empty()) {
             return b.to_string();
         }
-        if let Some(b) = self
-            .agent_profile
-            .get("target_branch")
-            .and_then(Value::as_str)
-            .filter(|b| !b.is_empty())
-        {
-            return b.to_string();
-        }
-        self.default_branch()
+        self.wanted_base()
     }
     pub fn default_branch(&self) -> String {
         self.facts
@@ -206,8 +198,9 @@ impl Ticket {
             .unwrap_or("main")
             .to_string()
     }
-    pub fn work_branch(&self) -> String {
-        format!("tasklane/{}", self.id)
+    /// The branch this repository wants pull requests on now, whatever this ticket started with.
+    pub fn wanted_base(&self) -> String {
+        crate::branch::wanted_base(&self.agent_profile, &self.facts)
     }
 }
 

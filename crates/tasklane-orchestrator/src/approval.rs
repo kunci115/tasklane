@@ -202,20 +202,45 @@ pub async fn retry_or_close(
         .bind(to.as_str())
         .execute(&mut *tx)
         .await?;
+    let mut detail = json!({});
     if !close {
-        // A retry never skips the review: only a head a reviewer approved may go straight to merge.
-        let reviewed: Option<String> =
-            sqlx::query_scalar("SELECT reviewed_head FROM tickets WHERE id = $1")
-                .bind(ticket_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let head = head.filter(|h| reviewed.as_deref() == Some(h.as_str()));
-        let kind = resume_kind(
-            branch.as_deref(),
-            pr_ref.as_deref(),
-            head.as_deref(),
-            pushed.as_deref(),
-        );
+        // The repository's target branch or branch name pattern changed since this work started:
+        // the old branch cannot become right, so the work starts again from the new base. The
+        // old pull request is closed once the new one exists (see steps/pr.rs).
+        let (base, issue, profile, facts): (Option<String>, String, serde_json::Value, serde_json::Value) = sqlx::query_as(
+            "SELECT t.base_branch, t.external_ref, s.agent_profile, s.facts FROM tickets t JOIN services s ON s.id = t.service_id WHERE t.id = $1",
+        )
+        .bind(ticket_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let start_over = branch.as_deref().is_some_and(|b| {
+            crate::branch::outdated(&profile, &facts, ticket_id, &issue, b, base.as_deref())
+        });
+        let kind = if start_over {
+            sqlx::query(
+                "UPDATE tickets SET superseded_pr = COALESCE(pr_ref, superseded_pr), pr_ref = NULL, branch = NULL, base_branch = NULL,
+                 head_sha = NULL, pushed_head = NULL, reviewed_head = NULL WHERE id = $1",
+            )
+            .bind(ticket_id)
+            .execute(&mut *tx)
+            .await?;
+            detail = json!({"started_over": true, "was_branch": branch, "was_base": base, "was_pr": pr_ref});
+            "develop"
+        } else {
+            // A retry never skips the review: only a head a reviewer approved may go straight to merge.
+            let reviewed: Option<String> =
+                sqlx::query_scalar("SELECT reviewed_head FROM tickets WHERE id = $1")
+                    .bind(ticket_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let head = head.filter(|h| reviewed.as_deref() == Some(h.as_str()));
+            resume_kind(
+                branch.as_deref(),
+                pr_ref.as_deref(),
+                head.as_deref(),
+                pushed.as_deref(),
+            )
+        };
         sqlx::query("INSERT INTO jobs (ticket_id, kind) VALUES ($1, $2)")
             .bind(ticket_id)
             .bind(kind)
@@ -223,7 +248,7 @@ pub async fn retry_or_close(
             .await?;
     }
     sqlx::query(
-        "INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ($1, $2, $3, '{}')",
+        "INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ($1, $2, $3, $4)",
     )
     .bind(format!("{}:{}", who.channel, who.reference))
     .bind(if close {
@@ -232,6 +257,7 @@ pub async fn retry_or_close(
         "ticket.retried_by_person"
     })
     .bind(ticket_id)
+    .bind(detail)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

@@ -115,6 +115,8 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             } else {
                 format!("{reason}\n\n{said}")
             };
+            // The ticket source could not read the CI logs: the developer worked from check names only.
+            let blind = r.get("logs_refused").and_then(Value::as_bool) == Some(true);
             let mut tx = o.begin(job).await?;
             sqlx::query("UPDATE tickets SET ci_runs = $2, last_error = $3 WHERE id = $1")
                 .bind(t.id)
@@ -125,7 +127,12 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             if runs >= o.cfg.max_ci_runs {
                 // Out of CI runs: a person takes over. The job's end state is handled by the caller.
                 tx.commit().await?;
-                return Err(Error::Fatal(format!("{reason} ({runs} runs)")));
+                let hint = if blind {
+                    ". The ticket source may not read the CI logs, so the developer saw only the names of the failed checks: give it that permission (GitHub App: Actions, read-only) and retry"
+                } else {
+                    ""
+                };
+                return Err(Error::Fatal(format!("{reason} ({runs} runs){hint}")));
             }
             o.set_state(
                 &mut tx,
@@ -154,6 +161,10 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     }
 }
 
+/// What the developer reads for a failed check that said nothing about itself: the name is all there
+/// is, and the repository's own CI configuration says what a check of that name runs.
+const NO_TEXT: &str = "(this check gave no text. Find the job with this name in the repository's CI configuration, read what it runs and what it requires, and make the change pass it.)";
+
 /// The text failed checks reported, one block per check, cut to a size a prompt can hold.
 fn failure_report(r: &Value) -> String {
     const CAP: usize = 6000;
@@ -166,10 +177,8 @@ fn failure_report(r: &Value) -> String {
         .filter(|c| c.get("state").and_then(Value::as_str) == Some("failure"))
     {
         let text = c.get("output").and_then(Value::as_str).unwrap_or("").trim();
-        if text.is_empty() {
-            continue;
-        }
         let name = c.get("name").and_then(Value::as_str).unwrap_or("check");
+        let text = if text.is_empty() { NO_TEXT } else { text };
         if !out.is_empty() {
             out.push_str("\n\n");
         }
@@ -194,7 +203,7 @@ mod tests {
             {"name": "docs", "state": "failure", "output": "  broken link  "}]});
         assert_eq!(
             failure_report(&r),
-            "[tests]\n2 failed: test_a\n\n[docs]\nbroken link"
+            format!("[tests]\n2 failed: test_a\n\n[build]\n{NO_TEXT}\n\n[docs]\nbroken link")
         );
     }
 

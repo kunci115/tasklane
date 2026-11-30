@@ -2639,6 +2639,60 @@ async fn the_branch_pull_requests_go_to_is_set_per_repository_and_checked() {
 }
 
 #[tokio::test]
+async fn the_branch_name_pattern_is_set_per_repository_and_checked() {
+    let Some(e) = env().await else { return };
+    let id: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let url = format!("/services/{id}/profile");
+    let body = |p: &str| {
+        format!(
+            "csrf={}&system=&test_command=&preview_command=&preview_port=&target_branch=&branch_pattern={p}",
+            e.csrf
+        )
+    };
+    // no ticket number in it, a name git refuses, a placeholder that does not exist
+    for bad in ["feature/%7Bslug%7D", "-x/%7Bid%7D", "x/%7Bid%7D%7Bwho%7D"] {
+        let (st, _, msg) = send(&e.app, form(&url, body(bad), Some(e.cookie.clone()))).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        assert!(msg.contains("branch name pattern"), "{msg}");
+    }
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &url,
+            body("%7Btype%7D/%7Bissue%7D-%7Bslug%7D"),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert!(st.is_redirection());
+    let p: String =
+        sqlx::query_scalar("SELECT agent_profile->>'branch_pattern' FROM services WHERE id = $1")
+            .bind(id)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(p, "{type}/{issue}-{slug}");
+    let (_, _, page) = send(&e.app, get("/services", Some(e.cookie.clone()))).await;
+    assert!(
+        page.contains("Branch name pattern") && page.contains("value=\"{type}/{issue}-{slug}\""),
+        "the saved pattern is shown"
+    );
+    // left empty, the repository goes back to the default name
+    let (st, _, _) = send(&e.app, form(&url, body(""), Some(e.cookie.clone()))).await;
+    assert!(st.is_redirection());
+    let p: Option<String> =
+        sqlx::query_scalar("SELECT agent_profile->>'branch_pattern' FROM services WHERE id = $1")
+            .bind(id)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert!(p.is_none_or(|p| p.is_empty()));
+}
+
+#[tokio::test]
 async fn a_ticket_that_stopped_with_nothing_to_change_can_be_closed_as_done() {
     let Some(e) = env().await else { return };
     let (t,): (i64,) = sqlx::query_as("INSERT INTO tickets (service_id, external_ref, state, last_error) SELECT id, '31', 'failed', 'Nothing to change: the development agent made no edit. The agent said: it exists' FROM services WHERE external_id = 'org/repo' RETURNING id")
@@ -3800,12 +3854,16 @@ async fn the_merge_button_appears_only_for_an_approved_commit_in_a_switched_on_r
 async fn the_live_map_ties_pull_requests_to_their_repository_ticket_and_review() {
     let Some(e) = env().await else { return };
     let tid = seed_ticket(&e, "7", "Ours", "ci_running", 1).await;
+    // the ticket knows its pull request; the branch may carry any name the repository asks for
+    sqlx::query("UPDATE tickets SET pr_ref = '10', branch = 'feature/7-ours' WHERE id = $1")
+        .bind(tid)
+        .execute(&e.pool)
+        .await
+        .unwrap();
     std::fs::write(
         e.dir.path().join("state/pulls_org_repo.json"),
-        format!(
-            r#"[{{"number":"9","title":"By a person","author":"nabil","bot":false,"draft":false,"branch":"fix","base":"dev","head_sha":"a","url":"https://github.com/org/repo/pull/9","updated_at":"t","ours":false}},
-                {{"number":"10","title":"By tasklane","author":"app","bot":true,"draft":false,"branch":"tasklane/{tid}","base":"dev","head_sha":"b","url":"https://github.com/org/repo/pull/10","updated_at":"t","ours":true}}]"#
-        ),
+        r#"[{"number":"9","title":"By a person","author":"alice","bot":false,"draft":false,"branch":"fix","base":"dev","head_sha":"a","url":"https://github.com/org/repo/pull/9","updated_at":"t","ours":false},
+                {"number":"10","title":"By tasklane","author":"app","bot":true,"draft":false,"branch":"feature/7-ours","base":"dev","head_sha":"b","url":"https://github.com/org/repo/pull/10","updated_at":"t","ours":false}]"#,
     )
     .unwrap();
     sqlx::query("INSERT INTO audit_events (actor, action, detail) VALUES ('console:admin','pull.reviewed','{\"service\":\"org/repo\",\"pr\":\"9\",\"verdict\":\"changes\",\"notes\":\"n\",\"head_sha\":\"a\"}')")

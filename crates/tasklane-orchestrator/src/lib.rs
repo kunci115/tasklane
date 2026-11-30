@@ -14,6 +14,7 @@ pub mod approval;
 mod ask;
 mod attachments;
 mod attribution;
+pub mod branch;
 mod converse;
 mod ctx;
 mod duplicates;

@@ -119,9 +119,12 @@ def _run(params):
         if flag("feedback_log") is False:
             pass
         with open(os.path.join(STATE, "dev_calls.log"), "a") as f:
-            f.write(json.dumps({"ref": ref, "feedback": params.get("feedback")}) + "\n")
+            f.write(json.dumps({"ref": ref, "feedback": params.get("feedback"),
+                                "branch": params.get("branch"), "base": params.get("base")}) + "\n")
         if "nochange" in ref:
             return {"summary": "did nothing"}
+        if flag("dev_idle_second_time") and params.get("feedback"):
+            return {"summary": "could not see what to fix"}
         if "protected" in ref:
             os.makedirs(os.path.join(ws, ".github", "workflows"), exist_ok=True)
             open(os.path.join(ws, ".github", "workflows", "ci.yml"), "w").write(f"changed {time.time()}\n")
@@ -338,12 +341,28 @@ def handle(op, params):
             raise ValueError("A pull request already exists")
         open(os.path.join(STATE, "pr_branch"), "w").write(params["branch"])
         open(os.path.join(STATE, "pr_body"), "w").write(params.get("body") or "")
-        return {"pr": "7"}
+        open(os.path.join(STATE, "pr_base"), "w").write(params.get("base") or "")
+        return {"pr": str(7 + len(read_json("closed_prs.json", [])))}
+    if op == "close_pr":
+        if flag("no_close_pr"):
+            raise KeyError(op)
+        # like source-github: the pull request is closed and its branch removed
+        branch = open(os.path.join(STATE, "pr_branch")).read()
+        os.remove(os.path.join(STATE, "pr_branch"))
+        subprocess.run(["git", f"--git-dir={REMOTE}/{params['service']}.git", "branch", "-q", "-D", branch],
+                       capture_output=True)
+        closed = read_json("closed_prs.json", []) + [{"pr": params["pr"], "branch": branch, "comment": params.get("comment")}]
+        json.dump(closed, open(os.path.join(STATE, "closed_prs.json"), "w"))
+        return {"closed": True, "branch_removed": True}
     if op == "get_checks":
         branch = open(os.path.join(STATE, "pr_branch")).read()
         head = remote_head(params["service"], branch)
         if once("ci_pending"):
             return {"head_sha": head, "state": "pending", "checks": []}
+        if flag("ci_logs_refused"):
+            # GitHub Actions: a failed job says nothing on its check, and the App may not read the log
+            return {"head_sha": head, "state": "failure", "logs_refused": True,
+                    "checks": [{"name": "The branch name declares its base", "state": "failure"}]}
         if once("ci_red") or flag("ci_always_red"):
             return {"head_sha": head, "state": "failure", "checks": [{"name": "tests", "state": "failure", "output": "FAILED test_login: expected 200, got 500"}]}
         return {"head_sha": head, "state": "success", "checks": [{"name": "tests", "state": "success"}]}

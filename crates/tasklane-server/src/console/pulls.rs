@@ -171,13 +171,29 @@ pub async fn fragment(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Re
     let verdicts = last_reviews(&st).await;
     let rules = merge_rules(&st).await;
     let busy = busy_for(&st);
+    let own = ticket_pulls(&st).await;
     Html(list_html(
-        &repos, skipped, &sess.csrf, &verdicts, &rules, &busy,
+        &repos, skipped, &sess.csrf, &verdicts, &rules, &busy, &own,
     ))
     .into_response()
 }
 
 type Key = (String, String);
+
+/// The pull requests tasklane opened itself, each with its ticket. The branch name does not say
+/// it: a repository can set its own name pattern.
+async fn ticket_pulls(st: &AppState) -> HashMap<Key, i64> {
+    sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT s.external_id, t.pr_ref, t.id FROM tickets t JOIN services s ON s.id = t.service_id
+         WHERE t.pr_ref IS NOT NULL ORDER BY t.id",
+    )
+    .fetch_all(st.orch.pool())
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|(repo, pr, id)| ((repo, pr), id))
+    .collect()
+}
 /// What the AI said about a pull request: verdict (or `failed`), its notes, the commit it looked at.
 type Review = (String, String, String);
 /// Per repository: is it in full mode, is merging from here switched on, and which branch is the default one.
@@ -267,6 +283,7 @@ pub(super) async fn map_state(st: &Arc<AppState>, repo_ids: &HashMap<String, i64
     };
     let verdicts = last_reviews(st).await;
     let busy = busy_for(st);
+    let own = ticket_pulls(st).await;
     list.into_iter()
         .take(120)
         .filter_map(|p| {
@@ -279,12 +296,10 @@ pub(super) async fn map_state(st: &Arc<AppState>, repo_ids: &HashMap<String, i64
             } else {
                 verdicts.get(&key).map(|v| v.0.clone()).unwrap_or_else(|| "open".into())
             };
-            let ticket = text(&p, "branch")
-                .strip_prefix("tasklane/")
-                .and_then(|t| t.parse::<i64>().ok());
+            let ticket = own.get(&key).copied();
             Some(json!({
                 "key": format!("{repo}#{num}"), "repo": id, "num": num, "title": text(&p, "title"),
-                "author": text(&p, "author"), "ours": p.get("ours").and_then(Value::as_bool).unwrap_or(false),
+                "author": text(&p, "author"), "ours": ticket.is_some() || p.get("ours").and_then(Value::as_bool).unwrap_or(false),
                 "ticket": ticket, "state": state, "url": text(&p, "url"),
             }))
         })
@@ -334,6 +349,7 @@ fn list_html(
     verdicts: &HashMap<Key, Review>,
     rules: &MergeRules,
     busy: &HashSet<Key>,
+    own: &HashMap<Key, i64>,
 ) -> String {
     let total: usize = repos.iter().map(|r| r.pulls.len()).sum();
     let mut b = String::new();
@@ -361,7 +377,9 @@ fn list_html(
                     format!("{base}/pull/{num}")
                 }
             };
-            let who = if p.get("ours").and_then(Value::as_bool) == Some(true) {
+            let who = if own.contains_key(&(r.repo.clone(), num.to_string()))
+                || p.get("ours").and_then(Value::as_bool) == Some(true)
+            {
                 "<span class=\"pill info\">tasklane</span>".to_string()
             } else if p.get("bot").and_then(Value::as_bool) == Some(true) {
                 format!("<span class=\"pill\">bot</span> {}", esc(text(p, "author")))

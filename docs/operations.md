@@ -178,7 +178,7 @@ Pages refresh by themselves every few seconds while the tab is open. Without Jav
 GitHub: Settings, Developer settings, GitHub Apps, New. Then:
 
 - Webhook URL: `https://<your host>/api/v1/webhook/source`, with a random webhook secret (`GITHUB_WEBHOOK_SECRET`).
-- Repository permissions: Issues (read and write), Pull requests (read and write), Contents (read and write), Metadata (read), Checks (read), Commit statuses (read). Environments/Administration (read) is optional.
+- Repository permissions: Issues (read and write), Pull requests (read and write), Contents (read and write), Metadata (read), Checks (read), Commit statuses (read), Actions (read). Environments/Administration (read) is optional. Actions (read) is what lets the developer agent see why a GitHub Actions job failed: the text is in the job log, not on the check. An App made before this permission was added does not have it: add it under the App's settings (Permissions & events → Repository permissions → Actions: Read-only) and accept the new permission on the installation. Until then a ticket whose CI stays red says so in its failure text.
 - Subscribe to: Issues, Issue comment, Pull request, Check suite.
 - Generate a private key (PEM) and note the App id; install the App on your organization or account and note the installation id (the number in the installation URL).
 
@@ -229,6 +229,10 @@ The agent-engine plug-in has its own switch, `TASKLANE_ALLOW_UNSANDBOXED=1`, exp
 4. Change a repository's mode at any time in the console, under "Repositories". **watch** stops all activity for it.
 
 **Which branch, and when the issue closes.** Pull requests go to the repository's default branch unless you set "Branch pull requests go to" (for example `dev`) in its Settings. After the merge the ticket is `merged`. The issue is closed (with a note) only when the merged commit is part of the default branch, so a repository that requires the change to reach `main` first keeps the issue open until then. The check runs on each sync pass.
+
+**How the branch is named.** tasklane works on a branch of its own, `tasklane/<ticket number>` unless the repository's Settings give a **Branch name pattern**. Set one when the repository's CI checks branch names: `{type}/{issue}-{slug}` gives `feature/123-short-title` (`fix/...` for an issue with a bug label). The placeholders are `{id}` (ticket number), `{issue}` (issue number), `{slug}` (the title in short) and `{type}`; a pattern needs `{id}` or `{issue}`. The agent is told which branch it is on and does not make one itself.
+
+**Changing the branch settings for a ticket that failed.** A ticket keeps the branch and target it started with. If it failed because of them (CI refused the branch name, or the pull request went to the wrong branch), change the settings and press **Try again**: the work starts again on a new branch cut from the new target, and when the new pull request opens tasklane closes the old one with a note and removes its branch. If the old pull request could not be closed (a ticket source without `close_pr`), the ticket says so and you close it by hand.
 
 Issues that existed before you installed the App are not imported on their own (the first poll only sets a baseline, so the agent does not comment on years of old issues). To bring them in, press **Import open issues** on the repository's card under "Repositories"; each open issue becomes a ticket. Or create a new issue, or use the report button.
 

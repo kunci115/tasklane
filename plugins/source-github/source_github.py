@@ -1012,6 +1012,57 @@ def failure_text(output):
     return "\n".join(parts)[:CHECK_OUTPUT_CAP]
 
 
+JOB_LOG_READ = 8 * 1024 * 1024  # a longer log is not read to its end, so it gives nothing
+JOB_LOG_KEPT = 64 * 1024
+JOB_LOGS_PER_CALL = 3
+_LOG_STAMP = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ")
+_LOG_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_LOG_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")
+
+
+def log_tail(raw):
+    """The end of a job log up to its last error line, without timestamps and colour codes."""
+    lines = [_LOG_ANSI.sub("", _LOG_STAMP.sub("", l)).rstrip()
+             for l in raw.decode("utf-8", "replace").splitlines()]
+    last = max((i for i, l in enumerate(lines) if "##[error]" in l), default=len(lines) - 1)
+    kept = [l for l in lines[:last + 1] if l and not l.startswith(("##[group]", "##[endgroup]"))]
+    # Actions masks the secrets it knows; a token printed some other way is masked here
+    return _LOG_TOKEN.sub("***", redact("\n".join(kept)))[-CHECK_OUTPUT_CAP:].strip()
+
+
+def job_log_tail(svc, job_id):
+    """What a failed GitHub Actions job printed last. A check run of Actions carries no output of its
+    own; the text is in the job log, which GitHub serves from a signed link on another host. That link
+    is fetched once, without the token. Any failure (log gone, too long) gives ""; a refusal because
+    the App lacks the `actions: read` permission gives None, so the caller can say so."""
+    try:
+        try:
+            r = app_api("GET", f"/repos/{svc}/actions/jobs/{job_id}/logs", allow=(302,))
+        except PluginError as e:
+            if e.status == 403 and e.kind == "unauthorized":
+                return None
+            raise
+        loc = r.headers.get("location") if r.status == 302 else None
+        if not loc:
+            return ""
+        if not loc.startswith("https://") and not loc.startswith(api_base() + "/"):
+            return ""
+        req = urllib.request.Request(loc, headers={"User-Agent": "tasklane-source-github/" + VERSION})
+        tail, read = b"", 0
+        with OPENER.open(req, timeout=TIMEOUT) as resp:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                read += len(chunk)
+                if read > JOB_LOG_READ:
+                    return ""
+                tail = (tail + chunk)[-JOB_LOG_KEPT:]
+        return log_tail(tail)
+    except (PluginError, urllib.error.URLError, OSError, http.client.HTTPException, ValueError):
+        return ""
+
+
 def op_get_checks(params):
     svc, pr = p_service(params), p_num(params, "pr")
     sha = ((app_api("GET", f"/repos/{svc}/pulls/{pr}").data or {}).get("head") or {}).get("sha")
@@ -1019,6 +1070,7 @@ def op_get_checks(params):
         raise PluginError("transient", "pull request has no head sha")
     runs = app_paginate(f"/repos/{svc}/commits/{sha}/check-runs?per_page=100", key="check_runs")
     checks = []
+    logs_read, logs_refused = 0, False
     for c in runs:
         if c.get("status") != "completed":
             st = "pending"
@@ -1029,6 +1081,12 @@ def op_get_checks(params):
         check = {"name": c.get("name", ""), "state": st}
         if st == "failure":
             out = failure_text(c.get("output"))
+            actions = (c.get("app") or {}).get("slug") == "github-actions"
+            if (not out and actions and isinstance(c.get("id"), int) and not logs_refused
+                    and logs_read < JOB_LOGS_PER_CALL):
+                logs_read += 1
+                out = job_log_tail(svc, c["id"])
+                logs_refused = out is None
             if out:
                 check["output"] = out
         checks.append(check)
@@ -1041,7 +1099,10 @@ def op_get_checks(params):
         checks.append(check)
     states = {c["state"] for c in checks}
     state = "failure" if "failure" in states else "pending" if "pending" in states else "success"
-    return {"head_sha": sha, "state": state, "checks": checks}
+    out = {"head_sha": sha, "state": state, "checks": checks}
+    if logs_refused:
+        out["logs_refused"] = True  # the App may not read job logs (needs the Actions: read permission)
+    return out
 
 
 PULLS_LISTED = 50
@@ -1062,7 +1123,8 @@ def op_get_pull(params):
 
 def op_list_pulls(params):
     """The open pull requests of one repository, newest activity first (read only). `ours` marks the
-    ones tasklane opened itself (branch `tasklane/<ticket>`); `truncated` says there were more."""
+    ones on a branch with tasklane's default name (`tasklane/<ticket>`); the console also knows its own
+    pull requests from its tickets, whatever the branch is called. `truncated` says there were more."""
     svc = p_service(params)
     raw = app_api("GET", f"/repos/{svc}/pulls?state=open&sort=updated&direction=desc&per_page={PULLS_LISTED}").data or []
     pulls = []
@@ -1193,6 +1255,38 @@ def op_merge_pr(params):
 BRANCH_RE = re.compile(r"[A-Za-z0-9._/-]{1,100}")
 
 
+def op_close_pr(params):
+    """Close a pull request tasklane opened itself and remove its branch, because the work starts
+    again on another branch. Refuses a pull request of a person or from a fork (`not_ours`) and one
+    that was merged. Closing twice is fine: a retry finds it closed and only removes the branch."""
+    svc, pr, tok = p_service(params), p_num(params, "pr"), need_token(params)
+    d = api("GET", f"/repos/{svc}/pulls/{pr}", auth=tok).data or {}
+    if d.get("merged"):
+        return {"closed": False, "reason": "merged"}
+    head, user = d.get("head") or {}, d.get("user") or {}
+    same_repo = str((head.get("repo") or {}).get("full_name") or "").lower() == svc.lower()
+    try:
+        mine = own_bot_login()
+    except PluginError:
+        mine = ""
+    if not same_repo or user.get("type") != "Bot" or (mine and user.get("login") != mine):
+        return {"closed": False, "reason": "not_ours"}
+    if d.get("state") == "open":
+        note = params.get("comment")
+        if isinstance(note, str) and note.strip():
+            api("POST", f"/repos/{svc}/issues/{pr}/comments", auth=tok, body={"body": note})
+        api("PATCH", f"/repos/{svc}/pulls/{pr}", auth=tok, body={"state": "closed"})
+    branch = str(head.get("ref") or "")
+    base = str((d.get("base") or {}).get("ref") or "")
+    default = str(((d.get("base") or {}).get("repo") or {}).get("default_branch") or "")
+    removed = False
+    if BRANCH_RE.fullmatch(branch) and branch not in (base, default):
+        ref = urllib.parse.quote(branch, safe="/")
+        r = api("DELETE", f"/repos/{svc}/git/refs/heads/{ref}", auth=tok, allow=(404, 422))
+        removed = r.status not in (404, 422)
+    return {"closed": True, "branch_removed": removed}
+
+
 def op_in_branch(params):
     """Is this commit part of that branch? (Promotion check: a change merged into dev is 'in' main once main has it.)"""
     svc, sha, branch = p_service(params), p_str(params, "sha"), p_str(params, "branch")
@@ -1285,7 +1379,7 @@ OPS = {
     "set_labels": op_set_labels, "detect_facts": op_detect_facts, "read_overrides": op_read_overrides,
     "repo_url": op_repo_url, "mint_run_token": op_mint_run_token,
     "open_pr": op_open_pr, "get_checks": op_get_checks, "get_user": op_get_user, "list_pulls": op_list_pulls, "get_pull": op_get_pull, "create_repo": op_create_repo,
-    "merge_pr": op_merge_pr, "list_pr_feedback": op_list_pr_feedback, "verify_webhook": op_verify_webhook,
+    "merge_pr": op_merge_pr, "close_pr": op_close_pr, "list_pr_feedback": op_list_pr_feedback, "verify_webhook": op_verify_webhook,
     "app_manifest_convert": op_app_manifest_convert, "list_installations": op_list_installations,
     "claim_repo": op_claim_repo, "release_repo": op_release_repo, "takeover_repo": op_takeover_repo,
 }

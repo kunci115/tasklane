@@ -220,6 +220,15 @@ impl Workspaces {
         let _ = git(mirror, &["worktree", "prune"]).await;
     }
 
+    /// Forget the local copy of `branch`: work on it starts again from the base. Nothing happens
+    /// if there is none.
+    pub async fn drop_branch(&self, service: &str, branch: &str) {
+        if let Ok(mirror) = self.ensure_mirror(service).await {
+            self.clear_branch(&mirror, branch).await;
+            let _ = git(&mirror, &["branch", "-q", "-D", "--", branch]).await;
+        }
+    }
+
     /// Update the mirror from `url` and make a worktree on `branch`, starting
     /// from the branch itself if it exists in the mirror, else from `base`.
     pub async fn prepare(
@@ -232,7 +241,7 @@ impl Workspaces {
     ) -> Result<Prepared, Error> {
         let mirror = self.ensure_mirror(service).await?;
         let (clean, creds) = split_credentials(url);
-        // Branches we made ourselves (refs/heads/tasklane/*) stay; everything else mirrors the source.
+        // Branches we made ourselves (refs/heads/*) stay; refs/remotes/origin/* mirrors the source.
         git_net(
             &mirror,
             &[

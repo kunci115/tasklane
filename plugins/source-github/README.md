@@ -30,6 +30,7 @@ Repository permissions:
 - Metadata: read
 - Checks: read
 - Commit statuses: read (for `get_checks`)
+- Actions: read (for `get_checks`: a failed GitHub Actions job keeps its text in the job log, not on the check. Without it the developer agent is told only the names of the failed checks, and `get_checks` answers `logs_refused: true`)
 - Environments / Administration: read, optional (for `detect_facts` environments; absent means an empty list)
 
 Subscribe to webhook events: Issues, Issue comment, Pull request, Check suite. Set the webhook secret to `GITHUB_WEBHOOK_SECRET`.

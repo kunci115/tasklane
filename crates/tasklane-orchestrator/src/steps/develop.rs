@@ -223,7 +223,36 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         .bind(&base)
         .execute(&o.pool)
         .await?;
-    let branch = t.work_branch();
+    // The name is chosen when work first starts (the repository's pattern, see branch.rs) and stays.
+    let branch = match t.branch.clone() {
+        Some(b) => b,
+        None => {
+            let labels: Vec<String> = item
+                .get("labels")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|l| l.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let name = crate::branch::build(
+                crate::branch::pattern_of(&t.agent_profile),
+                t.id,
+                &t.external_ref,
+                &title,
+                &labels,
+            );
+            let name = if name == base || name == t.default_branch() {
+                crate::branch::build(crate::branch::DEFAULT_PATTERN, t.id, "", "", &[])
+            } else {
+                name
+            };
+            // nothing of this ticket is recorded on that name: an older local copy is work that was started over
+            o.ws.drop_branch(&t.service, &name).await;
+            name
+        }
+    };
     let read_token = o.run_token(&t, &["contents:read"]).await?;
     let url = o.repo_url(&t, Some(&read_token)).await?;
     let prepared =
@@ -250,6 +279,8 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
                 "run_key": format!("t{}", t.id),
                 "tools": o.tools_for(&t.service, "dev").await,
                 "workspace": prepared.worktree,
+                "branch": branch,
+                "base": base,
                 "feedback": t.last_error,
                 "budget": {"max_secs": o.cfg.dev_timeout.as_secs(), "max_tokens": 500000},
                 "read_only": false
@@ -299,6 +330,18 @@ The agent said: {said}",
     }
     let (diff, files) = o.ws.diff(&t.service, &base, &branch).await?;
     let head = o.ws.head(&t.service, &branch).await?;
+    if !committed && t.pr_ref.is_some() && t.head_sha.as_deref() == Some(head.as_str()) {
+        let mut said: String = summary.chars().take(900).collect();
+        if summary.chars().count() > 900 {
+            said = said.trim_end().to_string() + " …";
+        }
+        // the pull request would be the same commit again: CI and review would only repeat their answer
+        return Err(Error::Fatal(format!(
+            "the development agent was sent back to fix the pull request and changed nothing, so the pull request is as it was. \
+Look at what was asked (on the ticket in the console), fix it by hand or say more in the issue, then retry. \
+The agent said: {said}"
+        )));
+    }
     o.queue
         .checkpoint(job, &json!({"stage": "committed", "head": head}))
         .await?;
