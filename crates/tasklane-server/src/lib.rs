@@ -8,6 +8,7 @@ pub mod connections;
 pub mod console;
 pub mod doctor;
 pub mod leader;
+mod outcomes;
 pub mod runtime;
 pub mod siem;
 pub mod tickets;

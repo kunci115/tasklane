@@ -948,3 +948,169 @@ async fn the_person_who_approved_is_told_once_how_it_ended_and_nobody_else() {
     e.bridge.announce_decided().await;
     assert_eq!(e.sent().len(), before);
 }
+
+/// A ticket merged in the week that has ended, with what it cost: last Friday at midnight (UTC) is inside that week
+/// whatever day the test runs.
+async fn last_week(e: &Env) {
+    let friday =
+        "(date_trunc('week', now() AT TIME ZONE 'UTC') - interval '3 days') AT TIME ZONE 'UTC'";
+    let t: i64 = sqlx::query_scalar(&format!("INSERT INTO tickets (service_id, external_ref, state, level, title, created_at, tokens_used) SELECT id, '21', 'merged', 1, 'Fix the footer', {friday} - interval '1 hour', 120000 FROM services RETURNING id"))
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    for (action, detail, before) in [
+        ("ticket.created", "{}", "1 hour"),
+        ("ticket.developing", "{}", "30 minutes"),
+        (
+            "ticket.decided",
+            "{\"decision\": \"approve\"}",
+            "50 minutes",
+        ),
+        ("ticket.merged", "{}", "0 seconds"),
+    ] {
+        sqlx::query(&format!("INSERT INTO audit_events (actor, action, ticket_id, detail, at) VALUES ('orchestrator', $1, $2, $3::jsonb, {friday} - $4::interval)"))
+            .bind(action)
+            .bind(t)
+            .bind(detail)
+            .bind(before)
+            .execute(&e.pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// The week the weekly round has last reported, "" before the first round.
+async fn weekly_cursor(e: &Env) -> String {
+    sqlx::query_scalar("SELECT value FROM sync_state WHERE key = 'chat_weekly:telegram'")
+        .fetch_optional(&e.pool)
+        .await
+        .unwrap()
+        .unwrap_or_default()
+}
+
+/// Make the weekly round think the last report was long ago and no send was tried lately.
+async fn rewind(e: &Env) {
+    sqlx::query("UPDATE sync_state SET value = '2000-01-03' WHERE key = 'chat_weekly:telegram'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM sync_state WHERE key = 'chat_weekly_try:telegram'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_owner_who_writes_report_is_sent_the_weeks_and_nobody_else_is() {
+    let Some(e) = env().await else { return };
+    people(&e, &[("888", "owner"), ("889", "team_approver")]).await;
+    last_week(&e).await;
+    e.bridge
+        .handle_event(&cmd("888", "888", "report", ""))
+        .await;
+    let text = e.last_text();
+    assert!(text.starts_with("Results by week"), "{text}");
+    assert!(
+        text.contains("(so far)\nNothing happened."),
+        "this week has nothing yet: {text}"
+    );
+    assert!(
+        text.contains("Merged 1 (1 on the first try), median 60 min to merge, 120k tokens a ticket. People approved 1 and rejected 0."),
+        "{text}"
+    );
+    assert_eq!(e.sent().len(), 1);
+    // a team approver and somebody who is not registered get what they always got, not the numbers
+    e.bridge
+        .handle_event(&cmd("889", "889", "report", ""))
+        .await;
+    assert!(
+        e.last_text()
+            .contains("You are registered as team approver"),
+        "{}",
+        e.last_text()
+    );
+    e.bridge
+        .handle_event(&cmd("777", "777", "report", ""))
+        .await;
+    assert!(
+        e.last_text().contains("Your Telegram id is 777"),
+        "{}",
+        e.last_text()
+    );
+    assert!(
+        e.sent()
+            .iter()
+            .skip(1)
+            .all(|m| !m["text"].as_str().unwrap().contains("Results by week")),
+        "{:?}",
+        e.sent()
+    );
+    // the owner is told where to find it, the team approver is not
+    std::fs::remove_file(e.dir.path().join("state/sent.json")).unwrap();
+    e.bridge.handle_event(&cmd("888", "888", "start", "")).await;
+    assert!(e.last_text().contains("Send /report"), "{}", e.last_text());
+    e.bridge.handle_event(&cmd("889", "889", "start", "")).await;
+    assert!(!e.last_text().contains("/report"), "{}", e.last_text());
+}
+
+#[tokio::test]
+async fn the_owners_are_sent_the_week_that_ended_once_and_only_when_it_had_work() {
+    let Some(e) = env().await else { return };
+    // an owner whose row is still a username, and a member, are not written to
+    people(
+        &e,
+        &[
+            ("888", "owner"),
+            ("890", "owner"),
+            ("@someone", "owner"),
+            ("891", "member"),
+        ],
+    )
+    .await;
+    // the first round only remembers the week: a deploy on a Wednesday sends nothing old
+    e.bridge.announce_weekly_after(0.0).await;
+    assert!(e.sent().is_empty(), "{:?}", e.sent());
+    let this_week = weekly_cursor(&e).await;
+    assert!(!this_week.is_empty());
+    // a new week begins and the last one had nothing in it: nothing is sent, and it is not looked at again
+    rewind(&e).await;
+    e.bridge.announce_weekly_after(0.0).await;
+    assert!(e.sent().is_empty(), "a quiet week is not reported");
+    assert_eq!(weekly_cursor(&e).await, this_week);
+    // a week with work: both owners, once
+    last_week(&e).await;
+    rewind(&e).await;
+    e.bridge.announce_weekly_after(0.0).await;
+    assert_eq!(destinations(&e), vec!["888", "890"], "{:?}", e.sent());
+    let text = e.last_text();
+    assert!(
+        text.starts_with("📊 Last week, ") && text.contains("Merged 1 (1 on the first try)"),
+        "{text}"
+    );
+    e.bridge.announce_weekly_after(0.0).await;
+    assert_eq!(e.sent().len(), 2, "once a week");
+    assert_eq!(weekly_cursor(&e).await, this_week);
+    // nobody reachable: tried again, but not at every round
+    rewind(&e).await;
+    for who in ["888", "890"] {
+        std::fs::write(e.dir.path().join(format!("state/send_fails_{who}")), "").unwrap();
+    }
+    e.bridge.announce_weekly_after(0.0).await;
+    assert_eq!(
+        weekly_cursor(&e).await,
+        "2000-01-03",
+        "not told, so not done"
+    );
+    for who in ["888", "890"] {
+        std::fs::remove_file(e.dir.path().join(format!("state/send_fails_{who}"))).unwrap();
+    }
+    e.bridge.announce_weekly_after(0.0).await;
+    assert_eq!(e.sent().len(), 2, "held back for ten minutes");
+    sqlx::query("UPDATE sync_state SET updated_at = now() - interval '11 minutes' WHERE key = 'chat_weekly_try:telegram'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    e.bridge.announce_weekly_after(0.0).await;
+    assert_eq!(e.sent().len(), 4);
+    assert_eq!(weekly_cursor(&e).await, this_week);
+}

@@ -2912,6 +2912,81 @@ async fn the_health_page_has_a_results_card_that_counts_only_the_last_thirty_day
 }
 
 #[tokio::test]
+async fn the_results_card_shows_the_weeks_one_row_each_with_what_a_merged_ticket_cost() {
+    let Some(e) = env().await else { return };
+    let clean = seed_ticket(&e, "81", "Clean", "merged", 1).await;
+    let redone = seed_ticket(&e, "82", "Redone", "merged", 1).await;
+    // Last Friday at midnight (UTC) is inside the week that has ended on whatever day this runs. Both tickets reached
+    // tasklane an hour before it and were merged at it; one cost 100k tokens and the other 300k.
+    let friday =
+        "(date_trunc('week', now() AT TIME ZONE 'UTC') - interval '3 days') AT TIME ZONE 'UTC'";
+    sqlx::query(&format!("UPDATE tickets SET created_at = {friday} - interval '1 hour', tokens_used = CASE id WHEN $1 THEN 100000 ELSE 300000 END WHERE id IN ($1, $2)"))
+        .bind(clean)
+        .bind(redone)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let events: Vec<(i64, &str, &str, &str)> = vec![
+        (clean, "ticket.created", "{}", "1 hour"),
+        (clean, "ticket.developing", "{}", "30 minutes"),
+        (
+            clean,
+            "ticket.decided",
+            "{\"decision\": \"approve\"}",
+            "50 minutes",
+        ),
+        (clean, "ticket.merged", "{}", "0 seconds"),
+        (redone, "ticket.created", "{}", "1 hour"),
+        (redone, "ticket.developing", "{}", "40 minutes"),
+        (redone, "ticket.ci_red", "{}", "30 minutes"),
+        (redone, "ticket.developing", "{}", "20 minutes"),
+        (
+            redone,
+            "ticket.decided",
+            "{\"decision\": \"reject\"}",
+            "55 minutes",
+        ),
+        (redone, "ticket.merged", "{}", "0 seconds"),
+    ];
+    for (t, action, detail, before) in events {
+        sqlx::query(&format!("INSERT INTO audit_events (actor, action, ticket_id, detail, at) VALUES ('orchestrator', $1, $2, $3::jsonb, {friday} - $4::interval)"))
+            .bind(action)
+            .bind(t)
+            .bind(detail)
+            .bind(before)
+            .execute(&e.pool)
+            .await
+            .unwrap();
+    }
+    // this week so far: one ticket stopped
+    sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('orchestrator', 'ticket.failed', $1, '{}')")
+        .bind(clean)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, page) = send(&e.app, get("/health", Some(e.cookie.clone()))).await;
+    assert!(page.contains("<strong>By week</strong>"), "{page}");
+    let weekly = page.split("<strong>By week</strong>").nth(1).unwrap();
+    let weekly = weekly.split("</table>").next().unwrap();
+    assert_eq!(
+        weekly.matches("<tr><td>").count(),
+        8,
+        "one row for each of eight weeks, the empty ones too: {weekly}"
+    );
+    // the week that ended: two merged, one on the first try, an hour from the issue to the merge, 200k tokens in the
+    // middle, red CI once, one approval and one rejection
+    assert!(
+        weekly.contains("<td>2</td><td>1 / 2</td><td>60 min</td><td>200k</td><td>0</td><td>1</td><td>1 / 1</td></tr>"),
+        "{weekly}"
+    );
+    // this week so far: nothing merged and one ticket needed a person
+    assert!(
+        weekly.contains("(so far)</td><td>0</td><td>-</td><td>-</td><td>-</td><td>1</td><td>0</td><td>0 / 0</td></tr>"),
+        "{weekly}"
+    );
+}
+
+#[tokio::test]
 async fn the_repository_card_shows_the_model_tokens_of_the_last_thirty_days() {
     let Some(e) = env().await else { return };
     let t = seed_ticket(&e, "51", "Costly", "merged", 1).await;

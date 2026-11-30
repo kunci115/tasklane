@@ -1,21 +1,13 @@
-//! The Results card on the Health page: what the agents did in the last 30 days, read from the audit
-//! log, so a change of prompt, model or setting can be judged on real work.
+//! The Results card on the Health page: what the agents did in the last 30 days and week by week, read from the
+//! audit log, so a change of prompt, model or setting can be judged on real work.
 
 use sqlx::PgPool;
 
-/// Seconds as a person says them: "4 min", "2 h 10 min", "3 d".
-fn dur(secs: f64) -> String {
-    let s = secs.max(0.0) as i64;
-    match s {
-        0..=89 => format!("{s} s"),
-        90..=5399 => format!("{} min", (s + 30) / 60),
-        5400..=172_799 => format!("{} h {} min", s / 3600, (s % 3600) / 60),
-        _ => format!("{} d", s / 86_400),
-    }
-}
+use crate::outcomes::{self, dur};
 
 /// The card's numbers. Cost: a handful of queries over the audit events of the last 30 days and of the tickets
-/// merged in it, O(E) in those events (indexed by time and by ticket); no work per ticket beyond the one pass.
+/// merged in it, O(E) in those events (indexed by time and by ticket); no work per ticket beyond the one pass. The
+/// table by week is one more statement (`outcomes::weeks`: O(log n + E) for the events of the last eight weeks).
 pub(super) async fn card(pool: &PgPool) -> String {
     let (merged, first_try, failed, ci_red): (i64, i64, i64, i64) = sqlx::query_as(
         // One pass over the events of the tickets merged in the window: O(E) for E such events (a per-ticket
@@ -79,11 +71,16 @@ pub(super) async fn card(pool: &PgPool) -> String {
 <div class=\"grid g3\" style=\"margin-top:.8rem\"><div class=\"stat {}\"><span class=\"n\">{failed}</span><span class=\"l\">needed a person after failing</span></div>\
 <div class=\"stat\"><span class=\"n\">{ci_red}</span><span class=\"l\">times CI came back red</span></div>\
 <div class=\"stat\"><span class=\"n\">{} / {}</span><span class=\"l\">approved / rejected by people</span></div></div>\
-<p class=\"muted small\" style=\"margin-top:.8rem\">First try means one development attempt, no red CI and no change requested by the reviewer.</p></div>",
+<p class=\"muted small\" style=\"margin-top:.8rem\">First try means one development attempt, no red CI and no change requested by the reviewer.</p>",
         median.map(dur).unwrap_or_else(|| "-".into()),
         if failed > 0 { "bad" } else { "" },
         n("approve"),
         n("reject"),
     ));
+    if let Ok(rows) = outcomes::weeks(pool, outcomes::SHOWN).await {
+        h.push_str("<p style=\"margin-top:1.2rem\"><strong>By week</strong> <span class=\"muted small\">Monday to Sunday, UTC. The first row is still going.</span></p>");
+        h.push_str(&outcomes::table(&rows));
+    }
+    h.push_str("</div>");
     h
 }

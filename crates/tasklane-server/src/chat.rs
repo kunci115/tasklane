@@ -13,6 +13,8 @@
 //!   of sending a new one, and the person who approved is written to once more when the work ends (merged, or
 //!   stopped and in need of a person). That is two messages per request, however many steps the work takes.
 //!   docs/design/10-quiet-notifications.md.
+//! * An owner is also sent the numbers of the week that has ended, on Monday morning, and gets the last weeks when
+//!   they write `/report`: one message a week, and none for a week without work. docs/design/11-weekly-outcomes.md.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +26,7 @@ use tasklane_orchestrator::host::PluginClient;
 use tasklane_orchestrator::Orchestrator;
 use tokio::sync::watch;
 
+use crate::outcomes;
 use crate::tickets::{create_ticket, CreateError, Created};
 
 pub struct ChatBridge {
@@ -42,6 +45,12 @@ const PLAN_CHARS: usize = 600;
 const RESEND: i64 = 5;
 /// Ended tickets told about in one round.
 const ENDED: i64 = 50;
+/// Weeks `/report` shows, this one included.
+const REPORT_WEEKS: i32 = 4;
+/// Seconds into the week (Monday 00:00 UTC) after which the week that ended is sent: 01:00 UTC, 08:00 in Jakarta.
+const WEEKLY_AFTER_SECS: f64 = 3600.0;
+/// A weekly message that reached nobody is tried again after this long, not at every round.
+const WEEKLY_RETRY_SECS: f64 = 600.0;
 
 fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
@@ -53,6 +62,43 @@ fn clip(s: &str, n: usize) -> String {
 
 fn field<'a>(ev: &'a Value, k: &str) -> &'a str {
     ev.get(k).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// Whether `c` can be the id of a Telegram chat: digits only, no more than Telegram uses. A People row that is still a
+/// `@username` is not, and nothing is sent to it. O(len).
+fn chat_id(c: &str) -> bool {
+    !c.is_empty() && c.len() <= 15 && c.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether an event is the command `/report`. O(1).
+fn is_report(ev: &Value) -> bool {
+    field(ev, "kind") == "command" && field(ev, "command").trim_start_matches('/') == "report"
+}
+
+/// What the weekly round does.
+enum Weekly {
+    Wait,
+    Begin,
+    Send,
+}
+
+/// What the weekly round does, from what the database says about now: the Monday of this week (a date), the seconds
+/// since it began, the week last reported (None before the first round), the seconds since a send was last tried and
+/// the hour of the week after which it sends. `Begin` only remembers this week: the first round reads no history, so a
+/// deploy on a Wednesday does not send an old week. Pure, O(1).
+fn weekly_step(
+    this_week: &str,
+    into_week: f64,
+    sent: Option<&str>,
+    since_try: f64,
+    after: f64,
+) -> Weekly {
+    match sent {
+        None => Weekly::Begin,
+        Some(s) if s == this_week => Weekly::Wait,
+        Some(_) if into_week < after || since_try < WEEKLY_RETRY_SECS => Weekly::Wait,
+        Some(_) => Weekly::Send,
+    }
 }
 
 /// What a request for approval is made of.
@@ -260,8 +306,9 @@ impl ChatBridge {
 
     /// A person writing to the bot in a private chat. A registered approver is told where they stand and shown what
     /// waits for them; anyone else is told their Telegram id, once an hour: it is what an administrator needs to put
-    /// them on the People page. A button is handled as anywhere (`button` lets only a registered person's own chat
-    /// through). Cost: O(1), at most two statements (see `inbox_status`).
+    /// them on the People page. An owner who writes `/report` is sent the weekly numbers instead (`report`). A button
+    /// is handled as anywhere (`button` lets only a registered person's own chat through). Cost: O(1), at most two
+    /// statements (see `inbox_status` and `report`).
     async fn private_chat(&self, ev: &Value) {
         let user = field(ev, "user");
         match field(ev, "kind") {
@@ -276,6 +323,7 @@ impl ChatBridge {
                 .await
                 .unwrap_or(None);
                 match role.as_deref() {
+                    Some("owner") if is_report(ev) => self.report(user).await,
                     Some(r @ ("owner" | "team_approver")) => self.inbox_status(user, r).await,
                     Some(_) => {
                         self.say(user, &format!("Your Telegram id is {user}. You are listed as a member, which cannot approve. An owner can change your role on the People page."), None).await;
@@ -319,7 +367,12 @@ impl ChatBridge {
             }
             n => format!("Waiting for you now: {n}."),
         };
-        self.say(user, &format!("Your Telegram id is {user}. You are registered as {}. Approval requests for every repository arrive in this chat as buttons: press Approve or Reject. {waiting}", role.replace('_', " ")), None).await;
+        let more = if role == "owner" {
+            " Send /report for the results by week."
+        } else {
+            ""
+        };
+        self.say(user, &format!("Your Telegram id is {user}. You are registered as {}. Approval requests for every repository arrive in this chat as buttons: press Approve or Reject. {waiting}{more}", role.replace('_', " ")), None).await;
         for r in rows.iter().rev() {
             // the newest last, so it is the one at the bottom of the chat
             let (id, hash): (i64, String) = (r.get("id"), r.get("plan_hash"));
@@ -671,9 +724,7 @@ impl ChatBridge {
             let Some(chat) = approver
                 .as_deref()
                 .and_then(|a| a.strip_prefix(&format!("{}:", self.channel)))
-                .filter(|c| {
-                    !c.is_empty() && c.len() <= 15 && c.bytes().all(|b| b.is_ascii_digit())
-                })
+                .filter(|c| chat_id(c))
             else {
                 continue;
             };
@@ -695,6 +746,103 @@ impl ChatBridge {
             self.say(chat, &text, None).await;
         }
         let _ = store(horizon).await;
+    }
+
+    /// What an owner is told when they write `/report`: the last `REPORT_WEEKS` weeks, this one marked as still going.
+    /// Cost: one statement (`outcomes::weeks`: O(log n + E) for the events of those weeks) and one send.
+    async fn report(&self, user: &str) {
+        let text = match outcomes::weeks(self.orch.pool(), REPORT_WEEKS).await {
+            Ok(rows) => outcomes::report(&rows),
+            Err(e) => {
+                eprintln!("chat: report: {e}");
+                "The numbers could not be read just now. Try again in a minute.".to_string()
+            }
+        };
+        self.say(user, &text, None).await;
+    }
+
+    /// Send the owners the numbers of the week that has ended, once a week, on Monday morning (`WEEKLY_AFTER_SECS`).
+    /// See `announce_weekly_after` for the cost.
+    pub async fn announce_weekly(&self) {
+        self.announce_weekly_after(WEEKLY_AFTER_SECS).await;
+    }
+
+    /// `announce_weekly` with the hour of the week after which it sends given, so that a test does not depend on when
+    /// it runs. The week last reported is kept in `sync_state`; the first round only remembers this week. A week with
+    /// nothing in it is not sent and not looked at again; a send that reached nobody is tried again after
+    /// `WEEKLY_RETRY_SECS`, not at every round. Owners are the principals with the role owner and a numeric Telegram id.
+    /// Cost per round: one statement for the clock and the two keys, O(1). Once a week, when it is due:
+    /// `outcomes::weeks` for three weeks (O(log n + E)), one statement for the owners, one send each and at most two
+    /// writes of `sync_state`: O(owners) beyond the numbers.
+    pub async fn announce_weekly_after(&self, after: f64) {
+        let key = format!("chat_weekly:{}", self.channel);
+        let tried = format!("chat_weekly_try:{}", self.channel);
+        let pool = self.orch.pool();
+        let Ok(now) = sqlx::query(
+            "SELECT date_trunc('week', now() AT TIME ZONE 'UTC')::date::text AS this_week,
+                    extract(epoch FROM (now() AT TIME ZONE 'UTC') - date_trunc('week', now() AT TIME ZONE 'UTC'))::float8 AS into_week,
+                    (SELECT value FROM sync_state WHERE key = $1) AS sent,
+                    coalesce((SELECT extract(epoch FROM now() - updated_at)::float8 FROM sync_state WHERE key = $2), 1e9::float8) AS since_try",
+        )
+        .bind(&key)
+        .bind(&tried)
+        .fetch_one(pool)
+        .await
+        else {
+            return;
+        };
+        let this_week: String = now.get("this_week");
+        let sent: Option<String> = now.get("sent");
+        let store = |k: &str| {
+            sqlx::query(
+                "INSERT INTO sync_state (key, value) VALUES ($1, $2)
+                 ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()",
+            )
+            .bind(k.to_string())
+            .bind(this_week.clone())
+            .execute(pool)
+        };
+        match weekly_step(
+            &this_week,
+            now.get("into_week"),
+            sent.as_deref(),
+            now.get("since_try"),
+            after,
+        ) {
+            Weekly::Wait => {}
+            Weekly::Begin => {
+                let _ = store(&key).await;
+            }
+            Weekly::Send => {
+                let _ = store(&tried).await;
+                let rows = match outcomes::weeks(pool, 3).await {
+                    Ok(r) => r,
+                    Err(e) => return eprintln!("chat: weekly: {e}"),
+                };
+                let Some(text) = outcomes::digest(&rows) else {
+                    let _ = store(&key).await;
+                    return;
+                };
+                let owners: Vec<String> = sqlx::query_scalar::<_, String>(
+                    "SELECT ref FROM principals WHERE channel = $1 AND role = 'owner' ORDER BY ref",
+                )
+                .bind(&self.channel)
+                .fetch_all(pool)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|o| chat_id(o))
+                .collect();
+                // nobody to tell is as good as told: there is nothing to try again
+                let mut told = owners.is_empty();
+                for o in &owners {
+                    told |= self.say(o, &text, None).await;
+                }
+                if told {
+                    let _ = store(&key).await;
+                }
+            }
+        }
     }
 
     /// Tell the chat group a ticket was reported from how it ended or what it needs, once per state.
@@ -762,6 +910,7 @@ impl ChatBridge {
             self.announce_approvals().await;
             self.announce_outcomes().await;
             self.announce_decided().await;
+            self.announce_weekly().await;
             let got = tokio::select! {
                 r = self.chat.call("receive", json!({"timeout_secs": 20}), Duration::from_secs(40)) => r,
                 _ = stop.changed() => return,
@@ -798,5 +947,55 @@ impl ChatBridge {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_weekly_round_begins_without_history_waits_for_monday_morning_and_tells_once_a_week() {
+        let step = |sent: Option<&str>, into: f64, since_try: f64| {
+            weekly_step("2026-11-23", into, sent, since_try, 3600.0)
+        };
+        // the first round only remembers the week
+        assert!(matches!(step(None, 500_000.0, 1e9), Weekly::Begin));
+        // already told this week, whatever the hour
+        assert!(matches!(
+            step(Some("2026-11-23"), 500_000.0, 1e9),
+            Weekly::Wait
+        ));
+        // a new week, but not yet 01:00 on Monday
+        assert!(matches!(
+            step(Some("2026-11-16"), 1_800.0, 1e9),
+            Weekly::Wait
+        ));
+        // a new week, after that hour: send
+        assert!(matches!(
+            step(Some("2026-11-16"), 3_600.0, 1e9),
+            Weekly::Send
+        ));
+        // a send tried a minute ago is not repeated at every round, one tried ten minutes ago is
+        assert!(matches!(
+            step(Some("2026-11-16"), 90_000.0, 60.0),
+            Weekly::Wait
+        ));
+        assert!(matches!(
+            step(Some("2026-11-16"), 90_000.0, 601.0),
+            Weekly::Send
+        ));
+    }
+
+    #[test]
+    fn only_digits_are_a_chat_id_and_only_the_command_report_is_a_report() {
+        assert!(chat_id("123456789"));
+        assert!(!chat_id(""));
+        assert!(!chat_id("@borntocontrol"));
+        assert!(!chat_id("1234567890123456"));
+        assert!(is_report(&json!({"kind": "command", "command": "report"})));
+        assert!(is_report(&json!({"kind": "command", "command": "/report"})));
+        assert!(!is_report(&json!({"kind": "message", "command": "report"})));
+        assert!(!is_report(&json!({"kind": "command", "command": "start"})));
     }
 }
