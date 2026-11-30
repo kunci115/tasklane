@@ -23,6 +23,7 @@ is edited in place** (an edit notifies nobody).
 | Where | Notifies (a new message) | Does not notify (an edit) |
 |---|---|---|
 | The issue on the source | The first words on the ticket (its status comment). A person is needed: approval of the plan or of the exact change, a duplicate to confirm, a question for the reporter, a reviewer who wants a person to decide, a stop. The work ends: merged, closed. | Every step: planned, approved, developer started, change ready, pull request opened, CI passed or failed, review and its notes, merge retried, a person's fix. |
+| An owner's own Telegram chat, for a ticket made in the console | The questions, once for each round of them, with the link to the ticket (a ticket made in the console has no chat group and no GitHub author to tell). | |
 | An approver's own Telegram chat | The request, with its buttons. How it ended, once: merged, or stopped and needing a person. | The request itself, when it is answered (the buttons go away and it says who answered), or when it can no longer be answered. |
 
 ## The status comment
@@ -81,6 +82,7 @@ of a loop, C tickets that changed since the last sweep, G chat groups, P approve
 | Telegram messages per request per approver | 1 request + 1 bare reply per press, buttons stay live | 1 request (edited when answered) + 1 for the end: O(1) |
 | Telegram, finding who to tell about an end | n/a | O(K) per round of the bridge: one read of the audit log after a cursor, not a scan of tickets |
 | `announce_approvals`, per round | O(T (G + P)) | unchanged: T tickets to announce (at most 20), one send per destination |
+| `announce_questions`, per round | n/a (nobody was told) | O(log n) when nothing waits; for K tickets still to be told (at most 20): the newest triage event of each through the audit index, one read of the owners, one send per owner, one write per ticket: O(log n + K (log m + owners)). A refusal holds the next try back five minutes |
 | Reply latency of the Telegram plug-in | up to the poll timeout (20 s) | one HTTP call |
 
 Failure modes: a leader that is away for less than an hour loses nothing (the sweep reads what changed in the last

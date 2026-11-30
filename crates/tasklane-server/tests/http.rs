@@ -5117,6 +5117,210 @@ async fn a_ticket_waiting_for_the_reporter_can_be_answered_in_the_console() {
     assert_eq!(n, 1);
 }
 
+/// The agent asked: the ticket's last triage event, as the orchestrator writes it.
+async fn agent_asks(e: &Env, ticket: i64, questions: &[&str]) {
+    sqlx::query("UPDATE tickets SET state = 'needs_info' WHERE id = $1")
+        .bind(ticket)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('orchestrator', 'ticket.triaged', $1, $2)")
+        .bind(ticket)
+        .bind(serde_json::json!({"to": "needs_info", "level": 3, "questions": questions}))
+        .execute(&e.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_ticket_that_waits_for_an_answer_shows_its_questions_at_the_top_and_in_a_live_part() {
+    let Some(e) = env().await else { return };
+    let t = seed_ticket(&e, "73", "Delete a batch", "new", 3).await;
+    let c = Some(e.cookie.clone());
+    // not asking yet: no card, and the live part is there to bring it when the agent asks
+    let (_, _, page) = send(&e.app, get(&format!("/tickets/{t}"), c.clone())).await;
+    assert!(
+        page.contains(&format!("data-live=\"/fragments/ticket/{t}?part=ask\""))
+            && page.contains("data-keep"),
+        "{page}"
+    );
+    assert!(!page.contains("Answer the agent"), "{page}");
+    agent_asks(
+        &e,
+        t,
+        &[
+            "Delete for good or move to _backup?",
+            "What about <ignored> documents?",
+        ],
+    )
+    .await;
+    let (_, _, page) = send(&e.app, get(&format!("/tickets/{t}"), c.clone())).await;
+    assert!(
+        page.contains("Answer the agent's question")
+            || page.contains("Answer the agent&#39;s question")
+    );
+    assert!(
+        page.contains("Delete for good or move to _backup?"),
+        "the questions are in the card, not only in the timeline"
+    );
+    assert!(
+        page.contains("What about &lt;ignored&gt; documents?"),
+        "escaped: {page}"
+    );
+    assert!(
+        !page.contains("Message to the agent"),
+        "a ticket that waits for an answer has one card for it, not two"
+    );
+    let card = page.find("Answer the agent").unwrap();
+    assert!(
+        page.find("Live agent log").is_none_or(|log| card < log),
+        "the card comes before the agent's log"
+    );
+    // the live part brings the same card (with the session's own token) and is empty in every other state
+    let (st, _, frag) = send(
+        &e.app,
+        get(&format!("/fragments/ticket/{t}?part=ask"), c.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        frag.contains("Delete for good or move to _backup?")
+            && frag.contains(&format!("/tickets/{t}/message"))
+            && frag.contains(&format!("value=\"{}\"", e.csrf)),
+        "{frag}"
+    );
+    let (_, _, brief) = send(
+        &e.app,
+        get(&format!("/fragments/ticket/{t}?part=brief"), c.clone()),
+    )
+    .await;
+    assert!(
+        brief.contains("The agent has questions for you.")
+            && brief.contains(&format!("/tickets/{t}\">Open the ticket"))
+            && brief.contains("Delete for good"),
+        "{brief}"
+    );
+    sqlx::query("UPDATE tickets SET state = 'developing' WHERE id = $1")
+        .bind(t)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, frag) = send(
+        &e.app,
+        get(&format!("/fragments/ticket/{t}?part=ask"), c.clone()),
+    )
+    .await;
+    assert!(
+        frag.trim().is_empty(),
+        "nothing is asked of the person any more: {frag}"
+    );
+    let (_, _, brief) = send(&e.app, get(&format!("/fragments/ticket/{t}?part=brief"), c)).await;
+    assert!(
+        brief.contains("The agent is working on it.") && !brief.contains("<textarea"),
+        "{brief}"
+    );
+    let (st, _, _) = send(
+        &e.app,
+        get(&format!("/fragments/ticket/{t}?part=ask"), None),
+    )
+    .await;
+    assert!(!st.is_success(), "the live part needs a session");
+}
+
+#[tokio::test]
+async fn the_ask_page_shows_where_your_tickets_stand_and_a_waiting_ticket_takes_the_message_as_its_answer(
+) {
+    let Some(e) = env().await else { return };
+    let mine = seed_ticket(&e, "69", "Delete a batch", "new", 1).await;
+    let other = seed_ticket(&e, "70", "Not yours", "new", 1).await;
+    sqlx::query("UPDATE tickets SET reporter_ref = 'console:admin' WHERE id = $1")
+        .bind(mine)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tickets SET reporter_ref = 'github:someone' WHERE id = $1")
+        .bind(other)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let conv: i64 = sqlx::query_scalar("INSERT INTO conversations (service_id, owner, title) SELECT id, 'console:admin', 'Batches' FROM services WHERE external_id = 'org/repo' RETURNING id")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let c = Some(e.cookie.clone());
+    let (_, _, page) = send(&e.app, get(&format!("/ask?c={conv}"), c.clone())).await;
+    assert!(
+        page.contains("Your ticket #69")
+            && page.contains(&format!(
+                "data-live=\"/fragments/ticket/{mine}?part=brief\""
+            ))
+            && page.contains("The agent is reading the issue and the code."),
+        "{page}"
+    );
+    assert!(
+        !page.contains("Your ticket #70"),
+        "only the tickets this person made"
+    );
+    assert!(
+        page.contains("<details") && page.contains("Tell the agent working on a ticket"),
+        "the form for telling the agent is there, closed until it is wanted"
+    );
+    // the agent asks: the questions and the box are on this page
+    agent_asks(&e, mine, &["Delete for good or move to _backup?"]).await;
+    let (_, _, page) = send(&e.app, get(&format!("/ask?c={conv}"), c.clone())).await;
+    assert!(
+        page.contains("The agent has questions for you.")
+            && page.contains("Delete for good or move to _backup?"),
+        "{page}"
+    );
+    // telling it through the Ask page is answering it, as on the ticket's own page
+    let (_, _, page) = send(
+        &e.app,
+        form(
+            &format!("/ask/{conv}/tell"),
+            format!("csrf={}&ticket={mine}&body=Move+it+to+_backup", e.csrf),
+            c.clone(),
+        ),
+    )
+    .await;
+    assert!(page.contains("Sent as the answer"), "{page}");
+    let state: String = sqlx::query_scalar("SELECT state FROM tickets WHERE id = $1")
+        .bind(mine)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "new", "the answer sends it back to triage");
+    let triage: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM jobs WHERE ticket_id = $1 AND kind = 'triage'")
+            .bind(mine)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(triage, 1);
+    let answered: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.answered'",
+    )
+    .bind(mine)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(answered, 1);
+    // a ticket that is not waiting for an answer still just keeps the message for its next run
+    let (_, _, page) = send(
+        &e.app,
+        form(
+            &format!("/ask/{conv}/tell"),
+            format!("csrf={}&ticket={other}&body=Use+the+helper", e.csrf),
+            c,
+        ),
+    )
+    .await;
+    assert!(
+        page.contains("Sent. The next run on the ticket reads it."),
+        "{page}"
+    );
+}
+
 #[tokio::test]
 async fn people_who_can_approve_send_the_agent_a_message_and_others_cannot() {
     let Some(e) = env().await else { return };

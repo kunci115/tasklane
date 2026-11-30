@@ -15,8 +15,9 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
-use tasklane_orchestrator::{End, Frame};
+use tasklane_orchestrator::{End, Frame, Told};
 
+use super::tickets::brief_part;
 use super::ui::{empty, head, icon, render};
 use super::{csrf_ok, forbidden, guard, redirect, AppState, Session};
 use crate::esc;
@@ -225,7 +226,7 @@ async fn conversation(
     let can_tell = matches!(sess.role.as_str(), "owner" | "team_approver");
     let open: Vec<sqlx::postgres::PgRow> = if can_tell {
         sqlx::query(
-            "SELECT t.id, t.external_ref, t.title, t.state FROM tickets t JOIN services s ON s.id = t.service_id
+            "SELECT t.id, t.external_ref, t.title, t.state, t.reporter_ref FROM tickets t JOIN services s ON s.id = t.service_id
              WHERE s.external_id = $1 AND s.source = $2 AND t.state NOT LIKE 'closed\\_%' AND t.state <> 'merged'
              ORDER BY t.id DESC LIMIT 30",
         )
@@ -317,8 +318,30 @@ async fn conversation(
                 esc(&state.replace('_', " "))
             ));
         }
+        // Where the tickets this person made stand, live: a ticket that was just made reads "being triaged" and turns
+        // into the questions and the box to answer them the moment the agent asks, without a reload. Without it the
+        // page said nothing after "Created issue", and the person never learned that the agent was waiting.
+        let me = who(sess);
+        for t in open
+            .iter()
+            .filter(|t| t.get::<Option<String>, _>("reporter_ref").as_deref() == Some(me.as_str()))
+            .take(3)
+        {
+            let id: i64 = t.get("id");
+            let r: String = t.get("external_ref");
+            let title: String = t.get("title");
+            let state: String = t.get("state");
+            b.push_str(&format!(
+                "<div class=\"card\" style=\"margin-top:1rem\"><h2>Your ticket #{} {}</h2><div data-live=\"/fragments/ticket/{id}?part=brief\" data-every=\"4000\" data-keep>{}</div></div>",
+                esc(&r),
+                esc(&title.chars().take(80).collect::<String>()),
+                brief_part(st, id, &state, &sess.csrf).await
+            ));
+        }
+        // Closed until opened: the message is filled in with the latest answer, which right after "Create the issue"
+        // is the draft itself, and an open form with that text looked like the next step.
         b.push_str(&format!(
-            "<div class=\"card\" style=\"margin-top:1rem\"><h2>Tell the agent working on a ticket</h2><p class=\"hint\">Sends this message to the agent as a team message: the next run on the ticket reads it. Tick the box to stop the run that is going on now and start it again with the message.</p><form method=\"post\" action=\"/ask/{conv}/tell\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><div class=\"field\"><label for=\"tk\">Ticket</label><select id=\"tk\" name=\"ticket\">{opts}</select></div><div class=\"field\"><label for=\"tm\">Message (the latest answer is filled in; edit it)</label><textarea id=\"tm\" name=\"body\" rows=\"6\" maxlength=\"10000\" required>{}</textarea></div><div class=\"field\"><label><input type=\"checkbox\" name=\"restart\" value=\"1\"> Stop the run now and restart it with this message</label></div><button class=\"btn\" data-confirm=\"Send this to the agent?\">{} Send to the agent</button></form></div>",
+            "<details class=\"card\" style=\"margin-top:1rem\"><summary><strong>Tell the agent working on a ticket</strong></summary><p class=\"hint\">Sends this message to the agent as a team message: the next run on the ticket reads it. A ticket that is waiting for an answer takes it as the answer. Tick the box to stop the run that is going on now and start it again with the message.</p><form method=\"post\" action=\"/ask/{conv}/tell\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><div class=\"field\"><label for=\"tk\">Ticket</label><select id=\"tk\" name=\"ticket\">{opts}</select></div><div class=\"field\"><label for=\"tm\">Message (the latest answer is filled in; edit it)</label><textarea id=\"tm\" name=\"body\" rows=\"6\" maxlength=\"10000\" required>{}</textarea></div><div class=\"field\"><label><input type=\"checkbox\" name=\"restart\" value=\"1\"> Stop the run now and restart it with this message</label></div><button class=\"btn\" data-confirm=\"Send this to the agent?\">{} Send to the agent</button></form></details>",
             sess.csrf,
             esc(&last_ai.chars().take(10_000).collect::<String>()),
             icon("chat")
@@ -680,7 +703,9 @@ pub async fn issue(
     .await
     {
         Ok(Created::New(r)) => {
-            let n = format!("Created issue #{r} in {repo}. It is being triaged.");
+            let n = format!(
+                "Created issue #{r} in {repo}. It is being triaged. Its status is just below and updates by itself: if the agent has questions they appear there, and an owner gets a message on Telegram."
+            );
             conversation(&st, &sess, conv, &n, None).await
         }
         Ok(Created::Duplicate(r)) => {
@@ -739,12 +764,18 @@ pub async fn tell(
         .conv_tell(conv, &who(&sess), f.ticket, &f.body, restart)
         .await
     {
-        Ok(true) => {
+        Ok(Told::Answered) => {
+            "Sent as the answer to the agent's questions, and put on the issue. It plans again now."
+                .to_string()
+        }
+        Ok(Told::Restarted) => {
             "Sent. The run that was going on was stopped and starts again with your message."
                 .to_string()
         }
-        Ok(false) if restart => "Sent. No run was going on, so the next run reads it.".to_string(),
-        Ok(false) => "Sent. The next run on the ticket reads it.".to_string(),
+        Ok(Told::Queued) if restart => {
+            "Sent. No run was going on, so the next run reads it.".to_string()
+        }
+        Ok(Told::Queued) => "Sent. The next run on the ticket reads it.".to_string(),
         Err(tasklane_orchestrator::Error::Fatal(m)) => m,
         Err(_) => "The message could not be sent right now.".to_string(),
     };

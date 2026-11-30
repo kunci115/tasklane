@@ -501,8 +501,11 @@ impl Orchestrator {
     }
 
     /// Hand a message from a conversation to the agent working on a ticket of the same repository,
-    /// and optionally stop the run that is going on so the work starts again with it. Returns whether
-    /// a run was stopped.
+    /// and optionally stop the run that is going on so the work starts again with it. A ticket that is
+    /// waiting for an answer (`needs_info`) takes the message as that answer, exactly as on the ticket's
+    /// page: kept as a message, put on the issue, and sent back to triage. Without that, the message sat
+    /// "for the next run" on a ticket that has none until somebody answered elsewhere. Says which of the
+    /// three happened. Cost: O(1) statements, the same as `add_message` or `answer_question`.
     pub async fn conv_tell(
         &self,
         conv: i64,
@@ -510,7 +513,7 @@ impl Orchestrator {
         ticket_id: i64,
         body: &str,
         restart: bool,
-    ) -> Result<bool, Error> {
+    ) -> Result<Told, Error> {
         let service = self.conv_service(conv, owner).await?;
         let row: Option<(String,)> = sqlx::query_as(
             "SELECT t.state FROM tickets t JOIN services s ON s.id = t.service_id
@@ -527,6 +530,9 @@ impl Orchestrator {
         if state.starts_with("closed_") || state == "merged" {
             return Err(Error::Fatal("that ticket is finished".into()));
         }
+        if state == "needs_info" && self.answer_question(ticket_id, owner, body).await? {
+            return Ok(Told::Answered);
+        }
         self.add_message(ticket_id, owner, body).await?;
         let stopped = restart
             && matches!(state.as_str(), "new" | "developing" | "reviewing")
@@ -537,6 +543,21 @@ impl Orchestrator {
             .bind(serde_json::json!({"restart": restart, "stopped_a_run": stopped, "from": "ask"}))
             .execute(&self.pool)
             .await;
-        Ok(stopped)
+        Ok(if stopped {
+            Told::Restarted
+        } else {
+            Told::Queued
+        })
     }
+}
+
+/// What became of a message handed to a ticket from a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// Kept for the next run on the ticket; no run was stopped.
+    Queued,
+    /// The run that was going on was stopped and starts again with it.
+    Restarted,
+    /// The ticket was waiting for an answer: this was it, and triage runs again.
+    Answered,
 }

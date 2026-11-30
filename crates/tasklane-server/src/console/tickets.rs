@@ -626,14 +626,103 @@ pub async fn live_fragment(
     Path(id): Path<i64>,
     Query(q): Query<PartQuery>,
 ) -> Response {
-    if let Err(r) = guard(&st, &headers).await {
-        return r;
-    }
+    let sess = match guard(&st, &headers).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     match load(&st, id).await {
         Some(d) if q.part.as_deref() == Some("steps") => Html(steps_part(&d).await).into_response(),
+        Some(d) if q.part.as_deref() == Some("ask") => {
+            Html(ask_part(&st, id, &d.state, &sess.csrf).await).into_response()
+        }
+        Some(d) if q.part.as_deref() == Some("brief") => {
+            Html(brief_part(&st, id, &d.state, &sess.csrf).await).into_response()
+        }
         Some(d) => Html(timeline_part(&st, id, &d).await).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// The questions the agent asked at its last triage, in the order it asked them. Cost: one statement through the
+/// audit index, O(log n).
+async fn latest_questions(st: &AppState, id: i64) -> Vec<String> {
+    let found: Option<Value> = sqlx::query_scalar::<_, Option<Value>>(
+        "SELECT detail -> 'questions' FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.triaged' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(st.orch.pool())
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    found
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The card for a ticket that waits for an answer: the questions, one box, one button. The answer goes through the
+/// ticket's message form, which takes it as the answer while the ticket is in `needs_info`. Pure; O(questions).
+fn needs_info_card(id: i64, questions: &[String], csrf: &str) -> String {
+    let list = if questions.is_empty() {
+        "<p class=\"muted\" style=\"margin:.3rem 0\">The questions are in the comment the agent left on the issue.</p>".to_string()
+    } else {
+        format!(
+            "<ol style=\"margin:.4rem 0 .8rem 1.2rem\">{}</ol>",
+            questions
+                .iter()
+                .map(|q| format!("<li style=\"margin:.25rem 0\">{}</li>", esc(q)))
+                .collect::<String>()
+        )
+    };
+    format!(
+        "<div class=\"decide\" id=\"answer-{id}\"><h2 style=\"margin:0 0 .3rem\">{} Answer the agent's question</h2>\
+<p style=\"margin:.2rem 0\">The agent stopped before planning: it needs these answers first, and has not started on the change.</p>{list}\
+<form method=\"post\" action=\"/tickets/{id}/message\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+<div class=\"field\"><textarea name=\"body\" rows=\"4\" maxlength=\"10000\" required placeholder=\"Your answers, in one message\"></textarea></div>\
+<div class=\"btns\"><button class=\"btn primary\" name=\"now\" value=\"0\">{} Send the answers</button></div>\
+<p class=\"hint\" style=\"margin-bottom:0\">Send puts your answer on the issue and the agent plans again at once. You can also answer on GitHub.</p></form></div>",
+        icon("chat"),
+        esc(csrf),
+        icon("check")
+    )
+}
+
+/// The live part of a ticket's page that asks something of the person: the card above while the ticket waits for an
+/// answer, nothing otherwise. It is polled (`data-keep`, so what is being typed is not replaced), which is how the
+/// card appears the moment the agent asks, without a reload. Cost: O(1) statements.
+async fn ask_part(st: &AppState, id: i64, state: &str, csrf: &str) -> String {
+    if state == "needs_info" {
+        needs_info_card(id, &latest_questions(st, id).await, csrf)
+    } else {
+        String::new()
+    }
+}
+
+/// One line on where a ticket stands, for the Ask page that made it, and the answer card when it waits for one.
+/// Cost: O(1) statements.
+pub(super) async fn brief_part(st: &AppState, id: i64, state: &str, csrf: &str) -> String {
+    let words = match state {
+        "new" => "The agent is reading the issue and the code.",
+        "needs_info" => "The agent has questions for you.",
+        "duplicate_proposed" => "It looks like a duplicate of another ticket; a person decides.",
+        "awaiting_approval" => "It has a plan and waits for a person to approve it.",
+        "queued" | "developing" | "rescoring" => "The agent is working on it.",
+        "failed" => "It stopped and needs a person.",
+        _ => "It is moving along; the ticket's page has the details.",
+    };
+    format!(
+        "<p class=\"small\" style=\"margin:.2rem 0 .5rem\">{} {} <a href=\"/tickets/{id}\">Open the ticket</a></p>{}",
+        state_pill(state),
+        esc(words),
+        ask_part(st, id, state, csrf).await
+    )
 }
 
 /// How much of the end of a live log is read, and how many events of it are shown.
@@ -899,6 +988,11 @@ pub async fn detail(
     b.push_str(&format!(
         "<div data-live=\"/fragments/ticket/{id}?part=steps\" data-every=\"4000\">{}</div>",
         steps_part(&d).await
+    ));
+    // what the agent asks of the person: the card appears the moment it asks, without a reload
+    b.push_str(&format!(
+        "<div data-live=\"/fragments/ticket/{id}?part=ask\" data-every=\"4000\" data-keep>{}</div>",
+        ask_part(&st, id, &d.state, &sess.csrf).await
     ));
     // decision
     if d.state == "awaiting_approval" {
@@ -1762,11 +1856,42 @@ mod tests {
         assert_eq!(who("console:admin"), "you");
         assert_eq!(who("orchestrator"), "tasklane");
     }
+
+    #[test]
+    fn the_card_for_a_waiting_ticket_lists_the_questions_escaped_and_posts_to_the_message_form() {
+        let qs = vec![
+            "Delete for good or move to `_backup`?".to_string(),
+            "What about <ignored> documents?".to_string(),
+        ];
+        let h = needs_info_card(158, &qs, "tok\"en");
+        assert!(h.contains("Answer the agent's question"));
+        assert!(
+            h.contains("<li style=\"margin:.25rem 0\">Delete for good or move to `_backup`?</li>")
+        );
+        assert!(h.contains("What about &lt;ignored&gt; documents?") && !h.contains("<ignored>"));
+        assert!(h.contains("action=\"/tickets/158/message\""));
+        assert!(
+            h.contains("value=\"tok&quot;en\""),
+            "the token is escaped: {h}"
+        );
+        assert!(h.contains("<textarea name=\"body\"") && h.contains("required"));
+    }
+
+    #[test]
+    fn a_card_without_questions_points_to_the_issue_and_still_has_the_box() {
+        let h = needs_info_card(7, &[], "t");
+        assert!(h.contains("comment the agent left on the issue") && !h.contains("<ol"));
+        assert!(h.contains("<textarea"));
+    }
 }
 
 /// Send the agent a message (given to its next run), or stop the run that is going on and start it again
 /// with the message. Only for people who can approve.
 async fn message_card(st: &AppState, id: i64, state: &str, csrf: &str) -> String {
+    // a ticket that waits for an answer has its own card, at the top (`ask_part`)
+    if state == "needs_info" {
+        return String::new();
+    }
     let rows: Vec<(String, String, bool)> = sqlx::query_as(
         "SELECT author, body, delivered_at IS NOT NULL FROM ticket_messages WHERE ticket_id = $1 ORDER BY id DESC LIMIT 5",
     )
@@ -1776,18 +1901,9 @@ async fn message_card(st: &AppState, id: i64, state: &str, csrf: &str) -> String
     .unwrap_or_default();
     // states in which a model run may be going on right now
     let running = matches!(state, "new" | "developing" | "reviewing");
-    let asking = state == "needs_info";
-    let mut h = format!(
-        "<div class=\"card\" style=\"margin:1rem 0\"><h2>{}</h2>",
-        if asking {
-            "Answer the agent's question"
-        } else {
-            "Message to the agent"
-        }
-    );
-    h.push_str(if asking {
-        "<p class=\"hint\">The agent asked the questions below (they are also on the issue). <strong>Send</strong> answers them here: your answer goes on the issue and the agent plans again at once. You can also answer on GitHub.</p>"
-    } else if running {
+    let mut h =
+        String::from("<div class=\"card\" style=\"margin:1rem 0\"><h2>Message to the agent</h2>");
+    h.push_str(if running {
         "<p class=\"hint\">The agent is working or about to. <strong>Send</strong> gives it your message at its next step. <strong>Stop and restart now</strong> ends the run that is going on and starts it again at once with your message (what it had written so far is dropped; no attempt is used up).</p>"
     } else {
         "<p class=\"hint\">Your message is given to the next run on this ticket (after approval, or when you try again). It comes with your name; the agent follows it in addition to the issue, but it never overrides the safety rules.</p>"

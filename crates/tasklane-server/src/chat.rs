@@ -13,6 +13,8 @@
 //!   of sending a new one, and the person who approved is written to once more when the work ends (merged, or
 //!   stopped and in need of a person). That is two messages per request, however many steps the work takes.
 //!   docs/design/10-quiet-notifications.md.
+//! * An owner is told when the agent asks a question about a ticket made in the console (the Ask page): such a ticket
+//!   has no chat group and no GitHub author to tell. One message for each round of questions, with the link.
 //! * An owner is also sent the numbers of the week that has ended, on Monday morning, and gets the last weeks when
 //!   they write `/report`: one message a week, and none for a week without work. docs/design/11-weekly-outcomes.md.
 
@@ -51,6 +53,8 @@ const REPORT_WEEKS: i32 = 4;
 const WEEKLY_AFTER_SECS: f64 = 3600.0;
 /// A weekly message that reached nobody is tried again after this long, not at every round.
 const WEEKLY_RETRY_SECS: f64 = 600.0;
+/// The same for the questions of a ticket made in the console.
+const QUESTIONS_RETRY_SECS: f64 = 300.0;
 
 fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
@@ -823,16 +827,7 @@ impl ChatBridge {
                     let _ = store(&key).await;
                     return;
                 };
-                let owners: Vec<String> = sqlx::query_scalar::<_, String>(
-                    "SELECT ref FROM principals WHERE channel = $1 AND role = 'owner' ORDER BY ref",
-                )
-                .bind(&self.channel)
-                .fetch_all(pool)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|o| chat_id(o))
-                .collect();
+                let owners = self.owner_chats().await;
                 // nobody to tell is as good as told: there is nothing to try again
                 let mut told = owners.is_empty();
                 for o in &owners {
@@ -900,6 +895,124 @@ impl ChatBridge {
         }
     }
 
+    /// The private chats of the owners: the principals with the role owner and a numeric Telegram id. Cost: one
+    /// statement, O(owners).
+    async fn owner_chats(&self) -> Vec<String> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT ref FROM principals WHERE channel = $1 AND role = 'owner' ORDER BY ref",
+        )
+        .bind(&self.channel)
+        .fetch_all(self.orch.pool())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|o| chat_id(o))
+        .collect()
+    }
+
+    /// Tell the owners that a ticket made in the console is waiting for an answer, once each time the agent asks.
+    /// A ticket reported from a chat group is told to that group (`announce_outcomes`) and one made on GitHub has
+    /// its author's own notifications, but nobody heard about one made in the console (the Ask page, New ticket):
+    /// the questions sat in the timeline and in a comment on the issue until the ticket was closed as stale. The
+    /// message carries the questions and the link to the ticket. The round is the id of the triage event that
+    /// asked, kept in `notified_state`, so a second round of questions is told again and the same one never twice.
+    /// With no owner to tell the ticket counts as told, as in the weekly message; a send that reached nobody (the
+    /// owner never started the bot) is tried again after `QUESTIONS_RETRY_SECS`, not at every round.
+    /// Cost per round: one statement for at most 20 waiting tickets (the newest triage event of each through the
+    /// audit index), and when there is one, one for the hold-back, one for the owners, one send per owner and one
+    /// write per ticket told: O(log n + k (log m + owners)) for k tickets still to be told, O(log n) when none.
+    pub async fn announce_questions(&self) {
+        let rows = sqlx::query(
+            "SELECT t.id, t.external_ref, t.title, s.external_id, e.id AS round, e.detail -> 'questions' AS questions
+             FROM tickets t
+             JOIN services s ON s.id = t.service_id
+             JOIN LATERAL (SELECT id, detail FROM audit_events
+                            WHERE ticket_id = t.id AND action = 'ticket.triaged'
+                            ORDER BY id DESC LIMIT 1) e ON true
+             WHERE t.state = 'needs_info' AND t.notify_ref IS NULL AND t.reporter_ref LIKE 'console:%'
+               AND t.notified_state IS DISTINCT FROM 'needs_info:' || e.id::text
+             ORDER BY t.id LIMIT 20",
+        )
+        .fetch_all(self.orch.pool())
+        .await
+        .unwrap_or_default();
+        if rows.is_empty() {
+            return;
+        }
+        let pool = self.orch.pool();
+        let tried = format!("chat_questions_try:{}", self.channel);
+        let held: Option<bool> = sqlx::query_scalar(
+            "SELECT updated_at > now() - make_interval(secs => $2::float8) FROM sync_state WHERE key = $1",
+        )
+        .bind(&tried)
+        .bind(QUESTIONS_RETRY_SECS)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        if held == Some(true) {
+            return;
+        }
+        let owners = self.owner_chats().await;
+        let mut refused = false;
+        for r in rows {
+            let (id, ext, service, round): (i64, String, String, i64) = (
+                r.get("id"),
+                r.get("external_ref"),
+                r.get("external_id"),
+                r.get("round"),
+            );
+            let title: Option<String> = r.get("title");
+            let questions: Option<Value> = r.get("questions");
+            let list = questions
+                .as_ref()
+                .and_then(Value::as_array)
+                .map(|q| {
+                    q.iter()
+                        .filter_map(Value::as_str)
+                        .take(6)
+                        .enumerate()
+                        .map(|(i, q)| format!("{}. {}", i + 1, clip(q, 240)))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            let text = format!(
+                "{service} #{ext}{} has questions for you and waits for your answer.\n{list}\n{}",
+                title
+                    .map(|t| format!(" ({})", clip(&t, 80)))
+                    .unwrap_or_default(),
+                self.link(id)
+                    .map(|u| format!("Answer here: {u}"))
+                    .unwrap_or_else(|| {
+                        "Answer on the ticket's page in the console, or on the issue.".to_string()
+                    })
+            );
+            // nobody to tell is as good as told: there is nothing to try again
+            let mut told = owners.is_empty();
+            for o in &owners {
+                told |= self.say(o, &text, None).await;
+            }
+            if told {
+                let _ = sqlx::query("UPDATE tickets SET notified_state = $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(format!("needs_info:{round}"))
+                    .execute(pool)
+                    .await;
+            } else {
+                refused = true;
+            }
+        }
+        if refused {
+            let _ = sqlx::query(
+                "INSERT INTO sync_state (key, value) VALUES ($1, 'x') ON CONFLICT (key) DO UPDATE SET updated_at = now()",
+            )
+            .bind(&tried)
+            .execute(pool)
+            .await;
+        }
+    }
+
     pub async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let asks = Arc::new(tokio::sync::Semaphore::new(2));
         let quick = Arc::new(tokio::sync::Semaphore::new(8));
@@ -909,6 +1022,7 @@ impl ChatBridge {
             }
             self.announce_approvals().await;
             self.announce_outcomes().await;
+            self.announce_questions().await;
             self.announce_decided().await;
             self.announce_weekly().await;
             let got = tokio::select! {

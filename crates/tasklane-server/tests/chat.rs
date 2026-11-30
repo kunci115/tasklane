@@ -617,6 +617,155 @@ async fn the_group_that_reported_a_ticket_is_told_how_it_ended_once_per_outcome(
     assert_eq!(e.sent().len(), n);
 }
 
+/// A ticket in the state `needs_info` with the reporter given, and the triage event that asked `questions`.
+async fn asked(
+    e: &Env,
+    ext: &str,
+    reporter: &str,
+    notify: Option<&str>,
+    questions: &[&str],
+) -> i64 {
+    let id: i64 = sqlx::query_scalar("INSERT INTO tickets (service_id, external_ref, state, title, reporter_ref, notify_ref) SELECT id, $1, 'needs_info', 'Delete a batch', $2, $3 FROM services RETURNING id")
+        .bind(ext)
+        .bind(reporter)
+        .bind(notify)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    ask_again(e, id, questions).await;
+    id
+}
+
+async fn ask_again(e: &Env, id: i64, questions: &[&str]) {
+    sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('orchestrator', 'ticket.triaged', $1, $2)")
+        .bind(id)
+        .bind(json!({"to": "needs_info", "level": 3, "questions": questions}))
+        .execute(&e.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_owners_are_told_once_for_each_round_of_questions_about_a_ticket_made_in_the_console() {
+    let Some(e) = env().await else { return };
+    people(&e, &[("101", "owner"), ("202", "team_approver")]).await;
+    let id = asked(
+        &e,
+        "9",
+        "console:admin",
+        None,
+        &[
+            "Delete for good or move to _backup?",
+            "What about ignored documents?",
+        ],
+    )
+    .await;
+    // a ticket from a chat group, one made on GitHub and one answered already are not this message's business
+    asked(
+        &e,
+        "10",
+        "console:admin",
+        Some("telegram:-100"),
+        &["a chat group is told by the outcomes"],
+    )
+    .await;
+    asked(&e, "11", "github:someone", None, &["its author has GitHub"]).await;
+    let other: i64 = sqlx::query_scalar("INSERT INTO tickets (service_id, external_ref, state, reporter_ref) SELECT id, '12', 'developing', 'console:admin' FROM services RETURNING id")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert!(other > 0);
+    assert!(e.sent().is_empty());
+    e.bridge.announce_questions().await;
+    assert_eq!(
+        destinations(&e),
+        vec!["101"],
+        "the owner only, not the team approver"
+    );
+    let text = e.last_text();
+    assert!(
+        text.contains("#9")
+            && text.contains("Delete a batch")
+            && text.contains("1. Delete for good or move to _backup?")
+            && text.contains("2. What about ignored documents?")
+            && text.contains(&format!("https://tasklane.example/tickets/{id}")),
+        "{text}"
+    );
+    e.bridge.announce_questions().await;
+    assert_eq!(e.sent().len(), 1, "told once");
+    // answered, and the agent asks again: a new round is told, the old one is not told again
+    sqlx::query("UPDATE tickets SET state = 'new' WHERE id = $1")
+        .bind(id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    e.bridge.announce_questions().await;
+    assert_eq!(
+        e.sent().len(),
+        1,
+        "nothing is asked while it is being planned"
+    );
+    sqlx::query("UPDATE tickets SET state = 'needs_info' WHERE id = $1")
+        .bind(id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    ask_again(&e, id, &["And what about the batches in progress?"]).await;
+    e.bridge.announce_questions().await;
+    assert_eq!(e.sent().len(), 2, "the second round is told");
+    assert!(e
+        .last_text()
+        .contains("1. And what about the batches in progress?"));
+    e.bridge.announce_questions().await;
+    assert_eq!(e.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn with_no_owner_to_tell_the_ticket_counts_as_told() {
+    let Some(e) = env().await else { return };
+    let id = asked(&e, "9", "console:admin", None, &["Delete for good?"]).await;
+    e.bridge.announce_questions().await;
+    assert!(e.sent().is_empty(), "no owner is registered");
+    let told: Option<String> =
+        sqlx::query_scalar("SELECT notified_state FROM tickets WHERE id = $1")
+            .bind(id)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert!(
+        told.is_some_and(|s| s.starts_with("needs_info:")),
+        "there is nobody to try again for"
+    );
+    // an owner with no numeric Telegram id is nobody to write to either
+    people(&e, &[("@someone", "owner")]).await;
+    asked(&e, "10", "console:admin", None, &["And this?"]).await;
+    e.bridge.announce_questions().await;
+    assert!(e.sent().is_empty());
+}
+
+#[tokio::test]
+async fn questions_that_reached_nobody_are_tried_again_but_not_at_every_round() {
+    let Some(e) = env().await else { return };
+    people(&e, &[("888", "owner")]).await;
+    asked(&e, "9", "console:admin", None, &["Delete for good?"]).await;
+    // the owner never started the bot: Telegram refuses
+    std::fs::write(e.dir.path().join("state/send_fails_888"), "").unwrap();
+    e.bridge.announce_questions().await;
+    assert!(e.sent().is_empty());
+    // they start it: the next round is held back for a while, so a refusal is not hammered
+    std::fs::remove_file(e.dir.path().join("state/send_fails_888")).unwrap();
+    e.bridge.announce_questions().await;
+    assert!(e.sent().is_empty(), "held back for five minutes");
+    sqlx::query("UPDATE sync_state SET updated_at = now() - interval '10 minutes' WHERE key LIKE 'chat_questions_try:%'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    e.bridge.announce_questions().await;
+    assert_eq!(destinations(&e), vec!["888"]);
+    e.bridge.announce_questions().await;
+    assert_eq!(e.sent().len(), 1, "and then it is done");
+}
+
 /// Drop the databases earlier test runs left behind (`tl_<kind>_<pid>_<n>`) whose test process is
 /// gone, so a long-lived test Postgres does not fill up with thousands of them.
 async fn drop_dead_test_databases(admin: &mut sqlx::PgConnection) {

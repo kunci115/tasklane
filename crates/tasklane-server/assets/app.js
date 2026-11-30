@@ -39,6 +39,7 @@
   // live regions: re-fetch an HTML fragment while the tab is visible
   document.querySelectorAll("[data-live]").forEach(function (el) {
     var url = el.getAttribute("data-live"), every = parseInt(el.getAttribute("data-every") || "5000", 10), busy = false;
+    var keep = el.hasAttribute("data-keep");
     function tick() {
       if (document.hidden || busy) return;
       busy = true;
@@ -47,6 +48,14 @@
         return r.ok ? r.text() : null;
       }).then(function (html) {
         if (html !== null && html !== el.__last) {
+          // data-keep: the region may hold a form somebody is typing in. What the page already shows is left alone
+          // (the first poll would otherwise replace it with the same thing and empty the box); only a fragment that
+          // differs from what is shown replaces it, which is how a card appears or goes away.
+          if (keep) {
+            var probe = document.createElement("div");
+            probe.innerHTML = html;
+            if (probe.innerHTML === el.innerHTML) { el.__last = html; return; }
+          }
           // a live log follows its tail, unless the person scrolled up to read
           var pin = el.classList.contains("livelog") && (el.__last === undefined || el.scrollTop + el.clientHeight >= el.scrollHeight - 4);
           el.innerHTML = html; el.__last = html;

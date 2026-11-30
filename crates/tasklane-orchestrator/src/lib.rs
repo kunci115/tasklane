@@ -39,7 +39,7 @@ pub mod sync;
 pub mod workspace;
 
 pub use attribution::valid_login;
-pub use converse::{End, Frame, Inflight};
+pub use converse::{End, Frame, Inflight, Told};
 pub use ctx::{Config, Orchestrator, RunResult, MARKER};
 pub use ownership::{Instance, Owner};
 pub use steps::sha256_hex;
