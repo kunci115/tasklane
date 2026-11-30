@@ -2165,6 +2165,33 @@ async fn a_person_who_pushes_during_the_review_gets_their_commit_reviewed_instea
 }
 
 #[tokio::test]
+async fn a_person_can_finish_a_merged_ticket_that_left_work_and_its_issue_is_closed() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    let t = ticket(&w, "T-partial").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    assert!(w.read_state("closed.log").is_empty());
+
+    w.orch.close_issue_done(t).await.unwrap();
+    assert_eq!(state(&w.pool, t).await, "closed_done");
+    assert!(
+        !w.read_state("closed.log").trim().is_empty(),
+        "the issue is closed on the source"
+    );
+    assert!(w
+        .read_state("comments.log")
+        .contains("what was left for a person is done"));
+    assert!(audit_actions(&w.pool, t)
+        .await
+        .contains(&"ticket.closed_done".to_string()));
+    // pressing it again is refused
+    assert!(w.orch.close_issue_done(t).await.is_err());
+}
+
+#[tokio::test]
 async fn work_the_developer_could_not_finish_is_merged_but_its_issue_stays_open_and_holds_up_the_tickets_that_wait_for_it(
 ) {
     let Some(pool) = test_pool().await else {

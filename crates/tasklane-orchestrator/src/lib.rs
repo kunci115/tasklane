@@ -20,6 +20,7 @@ mod converse;
 mod ctx;
 mod deps;
 mod duplicates;
+pub mod envs;
 mod feedback;
 pub mod gc;
 pub mod host;

@@ -77,6 +77,7 @@ def _run(params):
     role = params.get("role", "triage")
     with open(os.path.join(STATE, "profile.log"), "a") as f:
         f.write(json.dumps({"role": role, "system": (params.get("profile") or {}).get("system", ""),
+                            "env_image": params.get("env_image"), "test_command": (params.get("profile") or {}).get("test_command"),
                             "owner": params.get("account_owner"), "messages": params.get("messages"), "run_key": params.get("run_key"),
                             "references": [r["name"] for r in params.get("references") or []], "attachments": params.get("attachments"),
                             "tools": [{"name": t["name"], "header": t.get("header_value")} for t in params.get("tools") or []]}) + "\n")

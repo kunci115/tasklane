@@ -40,10 +40,10 @@ pub async fn page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
     if sess.channel == "console" {
         b.push_str(&format!(
             "<div class=\"card\" style=\"margin-top:1rem\"><h2>Admin token</h2><form method=\"post\" action=\"/me/admin-token\" autocomplete=\"off\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><div class=\"row\">\
-<div><label for=\"nt\">New token</label><input id=\"nt\" type=\"password\" name=\"token\" required minlength=\"24\" maxlength=\"200\" autocomplete=\"new-password\" style=\"width:20rem\"></div>\
-<div><label for=\"nt2\">Again</label><input id=\"nt2\" type=\"password\" name=\"again\" required minlength=\"24\" maxlength=\"200\" autocomplete=\"new-password\" style=\"width:20rem\"></div>\
+<div><label for=\"nt\">New token</label><input id=\"nt\" type=\"password\" name=\"token\" required minlength=\"5\" maxlength=\"200\" autocomplete=\"new-password\" style=\"width:20rem\"></div>\
+<div><label for=\"nt2\">Again</label><input id=\"nt2\" type=\"password\" name=\"again\" required minlength=\"5\" maxlength=\"200\" autocomplete=\"new-password\" style=\"width:20rem\"></div>\
 <div class=\"row tight\"><button class=\"btn primary\" data-confirm=\"Change the admin token? Other admin sessions end.\">Change</button></div></div>\
-<p class=\"hint\">At least 24 characters. After the change only the new token signs in as admin (the one in the server's environment stops working). Only a hash is kept. If you lose it, delete the row <code>admin_token_hash</code> from <code>sync_state</code> in the database and the environment token works again.</p></form></div>",
+<p class=\"hint\">At least 5 characters (a short token is easy to guess: five wrong tries from one address shut it out for five minutes, and that is all that protects it). After the change only the new token signs in as admin (the one in the server's environment stops working). Only a hash is kept. If you lose it, delete the row <code>admin_token_hash</code> from <code>sync_state</code> in the database and the environment token works again.</p></form></div>",
             sess.csrf
         ));
     }
@@ -232,10 +232,10 @@ pub async fn change_admin_token(
         )
             .into_response();
     }
-    if f.token.chars().count() < 24 || f.token.chars().count() > 200 {
+    if f.token.chars().count() < 5 || f.token.chars().count() > 200 {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
-            "The token needs at least 24 characters (and at most 200).",
+            "The token needs at least 5 characters (and at most 200).",
         )
             .into_response();
     }

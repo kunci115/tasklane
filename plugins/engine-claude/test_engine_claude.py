@@ -583,6 +583,29 @@ class Docker(unittest.TestCase):
             with self.assertRaises(m.EngineError, msg=bad):
                 m.docker_command("dev", ["-p"], "/srv/ws", "n", dict(self.ENV, TASKLANE_SANDBOX_PROXY=bad))
 
+    def test_the_developer_runs_in_the_prepared_environment_image_and_nothing_else_can_be_named(self):
+        m = self.load()
+        good = "tasklane-env/acme-one:0123456789abcdef"
+        argv = m.docker_command("dev", ["-p"], "/srv/ws", "n", self.ENV, image=m.env_image_of({"env_image": good}, "dev"))
+        self.assertIn(good, argv)
+        self.assertNotIn(self.ENV["TASKLANE_SANDBOX_IMAGE"], argv)
+        # without one the global image is used, and other roles never take it
+        self.assertIn(self.ENV["TASKLANE_SANDBOX_IMAGE"], m.docker_command("dev", ["-p"], "/srv/ws", "n", self.ENV))
+        self.assertIsNone(m.env_image_of({"env_image": good}, "reviewer"))
+        self.assertIsNone(m.env_image_of({}, "dev"))
+        for bad in ("alpine", "tasklane-env/x", "evil/acme:0123456789abcdef", "tasklane-env/a b:0123456789abcdef",
+                    "tasklane-env/acme:latest", "tasklane-env/../x:0123456789abcdef", 5):
+            with self.assertRaises(m.EngineError, msg=str(bad)):
+                m.env_image_of({"env_image": bad}, "dev")
+
+    def test_the_prompt_says_what_is_installed_and_which_command_checks_the_work(self):
+        m = self.load()
+        text = m.build_system("dev", {"test_command": "python -m pytest -q"}, env_image="tasklane-env/a:0123456789abcdef")
+        self.assertIn("no network", text)
+        self.assertIn("`python -m pytest -q`", text)
+        plain = m.build_system("dev", {"test_command": "python -m pytest -q"})
+        self.assertNotIn("dependencies installed", plain)
+
     def test_a_preview_starts_the_app_first_and_lets_the_agent_look_at_it(self):
         m = self.load()
         profile = {"preview_command": "python3 -m http.server 3000", "preview_port": 3000}

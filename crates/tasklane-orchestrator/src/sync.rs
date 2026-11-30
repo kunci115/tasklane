@@ -571,6 +571,9 @@ impl Orchestrator {
     /// A person says a ticket that stopped with "nothing to change" is done: close its issue and the ticket.
     pub async fn close_issue_done(&self, ticket_id: i64) -> Result<(), Error> {
         let t = self.load_ticket(ticket_id).await?;
+        if t.state == State::Merged {
+            return self.finish_merged(&t).await;
+        }
         let nothing = t
             .last_error
             .as_deref()
@@ -603,6 +606,41 @@ impl Orchestrator {
             "Closed by a person: the repository already has this work.",
         )
         .await;
+        Ok(())
+    }
+
+    /// A merged ticket whose developer left something for a person: the person says it is done, so the issue
+    /// is closed and the ticket is finished. (Closing the issue on the ticket source has the same effect.)
+    async fn finish_merged(&self, t: &crate::ctx::Ticket) -> Result<(), Error> {
+        let left: Option<String> =
+            sqlx::query_scalar("SELECT remaining FROM tickets WHERE id = $1")
+                .bind(t.id)
+                .fetch_one(&self.pool)
+                .await?;
+        if left.is_none() {
+            return Err(Error::Fatal(
+                "this ticket left nothing for a person; it closes by itself once its change is in the default branch".into(),
+            ));
+        }
+        transition(State::Merged, State::ClosedDone, Actor::Approver)?;
+        self.source
+            .call(
+                "close_item",
+                json!({"service": t.service, "ref": t.external_ref}),
+                self.cfg.call_timeout,
+            )
+            .await?;
+        sqlx::query("UPDATE tickets SET state = 'closed_done', updated_at = now() WHERE id = $1 AND state = 'merged'")
+            .bind(t.id)
+            .execute(&self.pool)
+            .await?;
+        let _ = sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('console:admin', 'ticket.closed_done', $1, $2)")
+            .bind(t.id)
+            .bind(json!({"why": "what the developer left for a person was done"}))
+            .execute(&self.pool)
+            .await;
+        self.say(t, "Closed by a person: what was left for a person is done.")
+            .await;
         Ok(())
     }
 

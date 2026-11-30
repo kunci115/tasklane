@@ -282,7 +282,7 @@ def preview_of(profile):
     return cmd.strip(), port
 
 
-def build_system(role, profile, has_tools=False, browser_port=None):
+def build_system(role, profile, has_tools=False, browser_port=None, env_image=None):
     s = SYSTEM_RULES
     extra = (profile or {}).get("system")
     if isinstance(extra, str) and extra.strip():
@@ -302,6 +302,13 @@ def build_system(role, profile, has_tools=False, browser_port=None):
               "your work and to debug: open pages, click, type, read the page text, the console messages and the network "
               "requests, and take screenshots (open the picture file it names with the Read tool). Check the page after you "
               "change it, and look at the console for errors." % browser_port)
+    if env_image:
+        tc = (profile or {}).get("test_command")
+        s += ("\n\nYour sandbox has this repository's runtime and its dependencies installed, and no network: you cannot "
+              "install anything, and a change to the dependency files does not change what is installed.")
+        if isinstance(tc, str) and tc.strip():
+            s += (" The one command you may run to check your work is `%s`. Run it before you finish, fix what it "
+                  "reports, and say in your summary what it showed." % tc.strip())
     pv = preview_of(profile) if role == "dev" else None
     if pv:
         s += ("\n\nThe app for this repository is already running at http://127.0.0.1:%d inside your sandbox. "
@@ -383,7 +390,22 @@ def agent_ids(workspace):
     return 10001, 10001
 
 
-def docker_command(role, claude_argv, workspace, name, env=None, preview=None, mounts=()):
+ENV_IMAGE = re.compile(r"^tasklane-env/[a-z0-9][a-z0-9._-]{0,80}:[a-f0-9]{12,64}$")
+
+
+def env_image_of(params, role):
+    """The prepared environment image the daemon chose for this repository, for the developer only.
+    The name must be one the daemon builds (tasklane-env/<repo>:<hash>): the repository, a ticket or a
+    profile cannot make the sandbox start any other image."""
+    img = params.get("env_image")
+    if role != "dev" or img in (None, ""):
+        return None
+    if not isinstance(img, str) or not ENV_IMAGE.match(img):
+        raise EngineError("permanent", "env_image is not an environment image of this daemon")
+    return img
+
+
+def docker_command(role, claude_argv, workspace, name, env=None, preview=None, mounts=(), image=None):
     """Build the `docker run` argv. Credentials are passed by NAME only (docker
     reads the value from its own environment), never in argv."""
     env = os.environ if env is None else env
@@ -391,7 +413,8 @@ def docker_command(role, claude_argv, workspace, name, env=None, preview=None, m
     if not network:
         raise EngineError("permanent", "TASKLANE_SANDBOX_NETWORK is not set; refusing to run in docker mode "
                           "(the operator must provide a network that can reach only the model API)")
-    image = env.get("TASKLANE_SANDBOX_IMAGE", "").strip()
+    if not image:
+        image = env.get("TASKLANE_SANDBOX_IMAGE", "").strip()
     if not image:
         raise EngineError("permanent", "TASKLANE_SANDBOX_IMAGE is not set")
     uid, gid = agent_ids(workspace)
@@ -1106,7 +1129,8 @@ def _run_once(params, role, workspace, max_secs, cred, broker, live=None):
         raise EngineError("permanent", "the preview needs the egress-limited sandbox network (TASKLANE_SANDBOX_PROXY, see docker-compose.egress.yml)")
     bport = browser_port_of(params, role, mode)
     mcp = mcp_for(broker, mode, bport) if (broker or bport) else None
-    system = build_system(role, params.get("profile"), has_tools=bool(broker), browser_port=bport)
+    system = build_system(role, params.get("profile"), has_tools=bool(broker), browser_port=bport,
+                          env_image=env_image_of(params, role))
     shown, attach_mount, attach_dir = attachments_of(params, mode)
     params = dict(params, attachments_shown=shown)
     try:
@@ -1124,7 +1148,8 @@ def _run_once(params, role, workspace, max_secs, cred, broker, live=None):
             container = "tasklane-%s" % uuid.uuid4().hex[:12]
             argv = docker_command(role, cargs, workspace, container, env=base_env,
                                   preview=preview_of(params.get("profile")) if role == "dev" else None,
-                                  mounts=(mcp["mounts"] if mcp else []) + ([attach_mount] if attach_mount else []))
+                                  mounts=(mcp["mounts"] if mcp else []) + ([attach_mount] if attach_mount else []),
+                                  image=env_image_of(params, role))
             cwd = None
             env = {"PATH": base_env.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": home}
             for v in CRED_VARS + ("DOCKER_HOST",):

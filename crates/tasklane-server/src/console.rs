@@ -66,6 +66,7 @@ pub fn routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/services", get(repos::page))
         .route("/services/{id}/mode", post(repos::set_mode))
         .route("/services/{id}/hide", post(repos::set_hidden))
+        .route("/services/{id}/env", post(repos::set_env))
         .route("/services/{id}/profile", post(repos::set_profile))
         .route("/services/{id}/notes", post(repos::add_note))
         .route(

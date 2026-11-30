@@ -92,6 +92,14 @@ async fn env() -> Option<Env> {
     let mut cfg = Config::new("http-test", dir.path().join("data"));
     cfg.source_name = "test".into();
     cfg.call_timeout = Duration::from_secs(10);
+    // prepared environments are set up on this server, but docker is `false`: nothing can be built or found
+    cfg.envs = tasklane_orchestrator::envs::EnvConfig {
+        network: "net".into(),
+        proxy: "http://p:3128".into(),
+        base_image: "tasklane-sandbox".into(),
+        docker_bin: "false".into(),
+        ..Default::default()
+    };
     let orch = Arc::new(Orchestrator::new(
         pool.clone(),
         Queue::new(pool.clone(), 2),
@@ -3290,6 +3298,170 @@ async fn a_ticket_that_stopped_with_nothing_to_change_can_be_closed_as_done() {
 }
 
 #[tokio::test]
+async fn a_merged_ticket_that_left_work_can_be_finished_from_its_page() {
+    let Some(e) = env().await else { return };
+    let (t,): (i64,) = sqlx::query_as("INSERT INTO tickets (service_id, external_ref, state, remaining) SELECT id, '41', 'merged', 'run the script on an old phone' FROM services WHERE external_id = 'org/repo' RETURNING id")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, page) = send(
+        &e.app,
+        get(&format!("/tickets/{t}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(page.contains("Merged, but not finished"), "{page}");
+    assert!(page.contains("It is done: close the issue"), "{page}");
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &format!("/tickets/{t}/retry"),
+            format!("csrf={}&action=done", e.csrf),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert!(st.is_redirection());
+    let state: String = sqlx::query_scalar("SELECT state FROM tickets WHERE id = $1")
+        .bind(t)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "closed_done");
+    assert_eq!(
+        std::fs::read_to_string(e.dir.path().join("state/closed.log"))
+            .unwrap_or_default()
+            .trim(),
+        "41"
+    );
+    // a merged ticket that left nothing closes by itself when its change is in the default branch: not by hand
+    let (u,): (i64,) = sqlx::query_as("INSERT INTO tickets (service_id, external_ref, state) SELECT id, '42', 'merged' FROM services WHERE external_id = 'org/repo' RETURNING id")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, page) = send(
+        &e.app,
+        get(&format!("/tickets/{u}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(!page.contains("It is done: close the issue"), "{page}");
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &format!("/tickets/{u}/retry"),
+            format!("csrf={}&action=done", e.csrf),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_repository_card_turns_its_environment_on_and_off_and_shows_how_it_stands() {
+    let Some(e) = env().await else { return };
+    let id: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let press = |action: &str| {
+        form(
+            &format!("/services/{id}/env"),
+            format!("csrf={}&action={action}", e.csrf),
+            Some(e.cookie.clone()),
+        )
+    };
+    let (_, _, page) = send(&e.app, get("/services", Some(e.cookie.clone()))).await;
+    assert!(page.contains("Environment for the developer"), "{page}");
+    assert!(page.contains("Prepare environment"), "{page}");
+
+    let (st, _, _) = send(&e.app, press("enable")).await;
+    assert!(st.is_redirection());
+    let (enabled, state): (bool, String) =
+        sqlx::query_as("SELECT enabled, state FROM repo_envs WHERE service_id = $1")
+            .bind(id)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!((enabled, state.as_str()), (true, "queued"));
+    let (_, _, page) = send(&e.app, get("/services", Some(e.cookie.clone()))).await;
+    assert!(
+        page.contains("waiting to be built") && page.contains("environment building"),
+        "{page}"
+    );
+    assert!(
+        page.contains("Check again") && page.contains("Turn off"),
+        "{page}"
+    );
+
+    // ready: what was built, and the command the developer may run
+    sqlx::query("UPDATE repo_envs SET state = 'ready', language = 'python', test_command = 'python -m pytest -q', image = 'tasklane-env/org-repo:0123456789abcdef', size_bytes = 514000000, built_at = now() WHERE service_id = $1")
+        .bind(id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, page) = send(&e.app, get("/services", Some(e.cookie.clone()))).await;
+    for needle in [
+        "environment ready",
+        "python -m pytest -q",
+        "0123456789abcdef",
+        "514 MB",
+    ] {
+        assert!(page.contains(needle), "{needle}: {page}");
+    }
+    // a failure says why
+    sqlx::query("UPDATE repo_envs SET state = 'failed', error = 'ERROR: no matching distribution <x>' WHERE service_id = $1")
+        .bind(id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, page) = send(&e.app, get("/services", Some(e.cookie.clone()))).await;
+    assert!(
+        page.contains("environment failed") && page.contains("no matching distribution &lt;x&gt;"),
+        "{page}"
+    );
+
+    // asking again queues it; turning it off keeps the row but the developer no longer uses it
+    let (st, _, _) = send(&e.app, press("rebuild")).await;
+    assert!(st.is_redirection());
+    let state: String = sqlx::query_scalar("SELECT state FROM repo_envs WHERE service_id = $1")
+        .bind(id)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "queued");
+    let (st, _, _) = send(&e.app, press("disable")).await;
+    assert!(st.is_redirection());
+    let enabled: bool = sqlx::query_scalar("SELECT enabled FROM repo_envs WHERE service_id = $1")
+        .bind(id)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert!(!enabled);
+    let (_, _, page) = send(&e.app, get("/services", Some(e.cookie.clone()))).await;
+    assert!(!page.contains("environment building"), "{page}");
+
+    // anything else is refused, and so is a request without the page's token
+    let (st, _, _) = send(&e.app, press("delete-everything")).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &format!("/services/{id}/env"),
+            "csrf=wrong&action=enable".into(),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'service.env'")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 3);
+}
+
+#[tokio::test]
 async fn the_model_is_pinned_per_repository_and_the_ticket_shows_what_ran() {
     let Some(e) = env().await else { return };
     let id: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
@@ -4056,10 +4228,14 @@ async fn the_admin_token_can_be_changed_in_the_console_and_the_old_one_stops_wor
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "the two must match");
     let (st, _, _) = send(
         &e.app,
-        post(format!("csrf={}&token=short&again=short", e.csrf)),
+        post(format!("csrf={}&token=abcd&again=abcd", e.csrf)),
     )
     .await;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "too short");
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "four characters are too short"
+    );
     let (st, _, _) = send(&e.app, post(format!("csrf=nope&token={new}&again={new}"))).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     let (st, _, _) = send(
@@ -4074,6 +4250,17 @@ async fn the_admin_token_can_be_changed_in_the_console_and_the_old_one_stops_wor
     assert_eq!(st, StatusCode::OK, "the session that made the change stays");
     let (st, _, _) = send(&e.app, get("/me", Some(other))).await;
     assert_ne!(st, StatusCode::OK, "other admin sessions ended");
+    // five characters are enough: an owner who finds a long token a hassle may choose a short one
+    let (st, _, _) = send(
+        &e.app,
+        post(format!("csrf={}&token=xy123&again=xy123", e.csrf)),
+    )
+    .await;
+    assert!(st.is_redirection());
+    assert!(
+        sign_in(&e, "xy123").await.is_some(),
+        "a five-character token works"
+    );
     // deleting the row brings the environment token back
     sqlx::query("DELETE FROM sync_state WHERE key = 'admin_token_hash'")
         .execute(&e.pool)

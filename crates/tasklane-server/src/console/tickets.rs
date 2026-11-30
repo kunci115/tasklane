@@ -963,9 +963,12 @@ pub async fn detail(
     if d.state == "merged" {
         if let Some(left) = d.remaining.as_deref() {
             b.push_str(&format!(
-                "<div class=\"decide\"><h2 style=\"margin:0 0 .3rem\">{} Merged, but not finished</h2><p class=\"muted\" style=\"margin:.2rem 0 .6rem\">The change is in the repository. The developer says something is left for a person, so the issue stays open. Close it on the ticket source when it is done.</p><div class=\"muted\" style=\"white-space:pre-wrap\">{}</div></div>",
+                "<div class=\"decide\"><h2 style=\"margin:0 0 .3rem\">{} Merged, but not finished</h2><p class=\"muted\" style=\"margin:.2rem 0 .6rem\">The change is in the repository. The developer says something is left for a person, so the issue stays open. When it is done, press the button: the issue is closed and the ticket moves to Done. (Closing the issue on the ticket source does the same.)</p><div class=\"muted\" style=\"white-space:pre-wrap;margin-bottom:.8rem\">{}</div>\
+<form method=\"post\" action=\"/tickets/{id}/retry\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><div class=\"btns\"><button class=\"btn primary\" name=\"action\" value=\"done\" data-confirm=\"Close the issue as done?\">{} It is done: close the issue</button></div></form></div>",
                 icon("alert"),
-                esc(left)
+                esc(left),
+                sess.csrf,
+                icon("check")
             ));
         }
     }

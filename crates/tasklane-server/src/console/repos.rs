@@ -100,6 +100,32 @@ pub async fn page(
     };
     let pages = ((total + per as i64 - 1) / per as i64).max(1) as u32;
     let page = lq.page.unwrap_or(1).clamp(1, pages);
+    // the prepared environments (docs/design/09), by repository
+    let env_on = st.orch.config().envs.enabled();
+    let mut env_by: std::collections::HashMap<i64, EnvView> = std::collections::HashMap::new();
+    for r in sqlx::query(
+        "SELECT service_id, enabled, state, language, test_command, image, size_bytes, error,
+                extract(epoch FROM now() - built_at)::bigint AS built_ago
+         FROM repo_envs",
+    )
+    .fetch_all(st.orch.pool())
+    .await
+    .unwrap_or_default()
+    {
+        env_by.insert(
+            r.get("service_id"),
+            EnvView {
+                enabled: r.get("enabled"),
+                state: r.get("state"),
+                language: r.get("language"),
+                test_command: r.get("test_command"),
+                image: r.get("image"),
+                size: r.get("size_bytes"),
+                error: r.get("error"),
+                built_ago: r.get("built_ago"),
+            },
+        );
+    }
     let rows = sqlx::query(
         "SELECT s.id, s.external_id, s.mode, s.archived, (s.hidden OR s.external_id = ANY($7)) AS hidden, s.hidden AS hidden_by_hand, s.facts, s.agent_profile, s.owner_state, s.owner_name,
                 (SELECT count(*) FROM tickets t WHERE t.service_id = s.id AND t.state NOT LIKE 'closed_%' AND t.state <> 'merged') AS open,
@@ -257,7 +283,8 @@ pub async fn page(
             .iter()
             .filter(|(on, _)| *on)
             .map(|(_, w)| format!("<span class=\"pill\">{w}</span>"))
-            .collect::<String>();
+            .collect::<String>()
+            + &env_pill(env_by.get(&id));
         let owner_state: String = r.get("owner_state");
         let owner_name: Option<String> = r.get("owner_name");
         let facts: Value = r.get("facts");
@@ -421,6 +448,7 @@ pub async fn page(
             esc(&docs_v),
             esc(model_v),
             notes_html(id, notes_by.get(&id).map(Vec::as_slice).unwrap_or(&[]), &sess.csrf, &here)
+                + &env_html(id, env_on, env_by.get(&id), &sess.csrf, &here)
         ));
     }
     b.push_str("</div>");
@@ -437,6 +465,142 @@ pub async fn page(
     render(&st, &sess.csrf, "repos", "Repositories", &b)
         .await
         .into_response()
+}
+
+/// A repository's prepared environment as the card shows it.
+struct EnvView {
+    enabled: bool,
+    state: String,
+    language: Option<String>,
+    test_command: Option<String>,
+    image: Option<String>,
+    size: Option<i64>,
+    error: Option<String>,
+    built_ago: Option<i64>,
+}
+
+fn env_pill(env: Option<&EnvView>) -> String {
+    match env {
+        Some(e) if e.enabled => {
+            let (class, word) = match e.state.as_str() {
+                "ready" => ("ok", "environment ready"),
+                "failed" => ("bad", "environment failed"),
+                "unsupported" => ("warn", "environment not possible"),
+                _ => ("info", "environment building"),
+            };
+            format!("<span class=\"pill {class}\">{word}</span>")
+        }
+        _ => String::new(),
+    }
+}
+
+fn env_html(id: i64, configured: bool, env: Option<&EnvView>, csrf: &str, here: &str) -> String {
+    let mut h = String::from(
+        "<h3 style=\"margin-top:1.1rem\">Environment for the developer</h3><p class=\"hint\">The runtime and the dependencies of this repository, installed in the developer's sandbox so it can run the tests. It is built outside the sandbox from the dependency files of the branch pull requests go to, with no secret and a route to the package index only; the sandbox itself still has no network. A change to the dependency files takes effect once it is merged.</p>",
+    );
+    if !configured {
+        h.push_str("<p class=\"muted small\">Not set up on this server: it needs <code>TASKLANE_ENV_NETWORK</code> and <code>TASKLANE_ENV_PROXY</code> (see the design note 09).</p>");
+        return h;
+    }
+    let form = |action: &str, label: &str, class: &str| {
+        format!(
+            "<form method=\"post\" action=\"/services/{id}/env\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"ret\" value=\"{}\"><button class=\"btn {class} small\" name=\"action\" value=\"{action}\">{label}</button></form> ",
+            esc(csrf),
+            esc(here)
+        )
+    };
+    match env {
+        Some(e) if e.enabled => {
+            let (class, word) = match e.state.as_str() {
+                "ready" => ("ok", "ready"),
+                "failed" => ("bad", "failed"),
+                "unsupported" => ("warn", "not possible"),
+                "building" => ("info", "building now"),
+                _ => ("info", "waiting to be built"),
+            };
+            h.push_str(&format!("<p><span class=\"pill {class}\">{word}</span>"));
+            if let Some(l) = &e.language {
+                h.push_str(&format!(" <span class=\"muted small\">{}</span>", esc(l)));
+            }
+            if let Some(i) = &e.image {
+                let short = i.rsplit(':').next().unwrap_or("");
+                h.push_str(&format!(
+                    " <span class=\"muted small\">image <code>{}</code>",
+                    esc(short)
+                ));
+                if let Some(b) = e.size {
+                    h.push_str(&format!(", {} MB", b / 1_000_000));
+                }
+                if let Some(a) = e.built_ago {
+                    h.push_str(&format!(", built {}", ago(a)));
+                }
+                h.push_str("</span>");
+            }
+            h.push_str("</p>");
+            if let Some(t) = &e.test_command {
+                h.push_str(&format!("<p class=\"muted small\">Test command the developer may run: <code>{}</code> (the one above, if you set one, wins)</p>", esc(t)));
+            }
+            if let Some(err) = e.error.as_deref().filter(|x| !x.is_empty()) {
+                h.push_str(&format!("<p class=\"muted small\">{}</p>", esc(err)));
+            }
+            h.push_str(&form("rebuild", "Check again", ""));
+            h.push_str(&form("disable", "Turn off", "danger"));
+        }
+        _ => {
+            h.push_str("<p class=\"muted small\">Off. The developer runs in the shared sandbox image, which has no Python and cannot run this repository's tests.</p>");
+            h.push_str(&form("enable", "Prepare environment", "primary"));
+        }
+    }
+    h
+}
+
+#[derive(Deserialize)]
+pub struct EnvIn {
+    csrf: String,
+    action: String,
+    ret: Option<String>,
+}
+
+/// Turn a repository's prepared environment on or off, or have it looked at again. The environment itself
+/// is built by the loop in the daemon, never by this request.
+pub async fn set_env(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<EnvIn>,
+) -> Response {
+    if !csrf_ok(&st, &headers, &f.csrf).await {
+        return forbidden();
+    }
+    let pool = st.orch.pool();
+    let done = match f.action.as_str() {
+        "enable" => sqlx::query(
+            "INSERT INTO repo_envs (service_id, enabled, state) SELECT id, true, 'queued' FROM services WHERE id = $1
+             ON CONFLICT (service_id) DO UPDATE SET enabled = true, state = 'queued', error = NULL, checked_at = NULL, updated_at = now()",
+        )
+        .bind(id)
+        .execute(pool)
+        .await,
+        "disable" => sqlx::query("UPDATE repo_envs SET enabled = false, updated_at = now() WHERE service_id = $1")
+            .bind(id)
+            .execute(pool)
+            .await,
+        "rebuild" => sqlx::query(
+            "UPDATE repo_envs SET state = 'queued', error = NULL, checked_at = NULL, updated_at = now()
+             WHERE service_id = $1 AND enabled AND state <> 'building'",
+        )
+        .bind(id)
+        .execute(pool)
+        .await,
+        _ => return (axum::http::StatusCode::UNPROCESSABLE_ENTITY, "unknown action").into_response(),
+    };
+    if done.is_ok() {
+        let _ = sqlx::query("INSERT INTO audit_events (actor, action, detail) VALUES ('console:admin', 'service.env', $1)")
+            .bind(json!({"service_id": id, "action": f.action}))
+            .execute(pool)
+            .await;
+    }
+    back(f.ret.as_deref())
 }
 
 /// 1234 -> "1.2k", 3500000 -> "3.5M".

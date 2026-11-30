@@ -240,6 +240,9 @@ The console covers everything a normal install needs. Environment variables are 
 | `TASKLANE_RETENTION_DAYS` | no | Audit rows older than this are deleted (default 365, minimum 7). Finished jobs are deleted after 30 days. |
 | `TASKLANE_ALLOW_NO_CHECKS` | no | `1` treats a pull request with no CI checks as green, even in a repository that has workflows. Default off. A repository with no workflow at all needs no setting: see "A repository with no CI". |
 | `TASKLANE_ATTRIBUTION` | no | `off` stops naming who requested and approved a change (commit trailers, pull request line, credit). Default on. See "Who gets the credit". |
+| `TASKLANE_ENV_NETWORK` | no | The internal Docker network prepared environments are built on. With `TASKLANE_ENV_PROXY` it turns the feature on. See "Prepared environments for repositories". |
+| `TASKLANE_ENV_PROXY` | no | The allowlist proxy on that network, `http://host:port`. |
+| `TASKLANE_ENV_BUILD_SECS`, `TASKLANE_ENV_MAX_GB` | no | Time (30 to 7200 seconds, default 600) and size (1 to 50 GB, default 3) limits of one build. |
 | `TASKLANE_GC` | no | The disk cleaner: `off`, `dry` (default: plan and store the plan, delete nothing) or `on`. See "Disk space and the cleaner". |
 | `TASKLANE_GC_KEEP_TAGS`, `TASKLANE_GC_MIN_AGE_DAYS` | no | Newest tags kept per image repository (default 5) and the age under which an image is never deleted (default 7 days). |
 | `TASKLANE_GC_PROTECT` | no | Comma list of image globs that are never deleted: `repo` (every tag) or `repo:tag`, `*` matches anything. Also matched against volume names. |
@@ -461,4 +464,53 @@ GitHub only lets an App create repositories in an organization, and only with th
 If GitHub says a repository has no Actions workflow at all, and the pull request has no checks or statuses, nothing will ever report on it. The orchestrator does not wait for the hour of the CI timeout: it treats CI as passed, the ticket history says **No CI in this repository: nothing ran the tests**, and the ticket goes on to review and merge by the usual rules (level, approval of the exact diff, review). Nothing has run the tests, so for such a repository a person should run them, or a test command should be set under Repositories > Settings so the developer runs them in the sandbox.
 
 Anything less certain keeps waiting: a repository that has workflows but no check yet, or a question GitHub did not answer (for example the App lacks `Actions: read`). A pull request that adds the very first workflow is judged by the workflows on the default branch, so it may pass as "no CI" before its own workflow starts.
+
+## Prepared environments for repositories
+
+The developer agent runs in one sandbox image with no network. Without help it cannot run the tests of a repository that is not a Node project: there is no Python in the image and nothing can be installed. A **prepared environment** is an image of its own for one repository, with the runtime and the dependencies its tests need, so the developer can run them. Design and limits: `docs/design/09-repository-environments.md`.
+
+What is supported now: **Python with a `requirements.txt` and a tests folder** (the image gets Debian's Python 3 and `pytest`). Other kinds of repository say so on their card and keep working as before.
+
+### Set it up once
+
+The build runs in a container on an internal network, next to a second instance of the egress proxy that allows only the package hosts. Create them on the Docker host:
+
+```
+docker network create --internal tasklane-build
+docker run -d --name tasklane-build-egress --network bridge --restart unless-stopped \
+  --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --pids-limit 128 \
+  -e ALLOW=pypi.org,files.pythonhosted.org,deb.debian.org,security.debian.org \
+  -v $PWD/docker/egress-proxy/proxy.py:/proxy.py:ro python:3.12-slim python3 /proxy.py
+docker network connect tasklane-build tasklane-build-egress
+```
+
+Then add to the daemon's environment and restart it:
+
+```
+TASKLANE_ENV_NETWORK=tasklane-build
+TASKLANE_ENV_PROXY=http://tasklane-build-egress:3128
+```
+
+The sandbox image (`TASKLANE_SANDBOX_IMAGE`, or the one set in the console) must be Debian-based, because the build uses `apt`. The proxy accepts only HTTPS to the hosts above, so apt is switched to `https` mirrors. Add hosts to `ALLOW` only for what the build needs.
+
+### Turn it on for a repository
+
+Nothing is built until a person opens **Repositories > Settings** and presses **Prepare environment** (owners only). The card shows the state: waiting, building, ready (image, size, age), failed (the reason) or not possible (the reason, for example "no tests found" or "this is a Node project"). **Check again** compares the environment with the branch pull requests go to; **Turn off** makes the developer use the shared image again.
+
+### What happens
+
+- The orchestrator reads the dependency files from the branch pull requests go to, never from a ticket's branch, and builds `tasklane-env/<owner>-<repo>:<hash>`. The hash covers the recipe, the base image and the files, so the same inputs reuse the same image and a build happens only when something changed. The loop looks every 20 seconds and compares a ready environment with the branch every 10 minutes; a failed build is tried again after 30 minutes, or at once with **Check again**.
+- The builder container has no secret, only the dependency files mounted read-only, all capabilities dropped but those `apt` needs, 2 GB of memory, 2 CPUs and 512 processes. It is removed afterwards, and so is its directory. A build over the time or size limit fails.
+- A `requirements.txt` that names an address (`git+https://...`, `pkg @ https://...`), another file (`-r`, `-c`, `-e`) or another index (`--index-url`) cannot work behind the proxy and is refused with the line number.
+- A developer run in a repository with a ready environment starts in that image and may run `python -m pytest -q` (or the test command set for the repository, which wins). The prompt says what is installed and that there is no network. The sandbox itself is unchanged: no network, read-only root, no capabilities. Triage and review never use the image.
+- A change to `requirements.txt` in a ticket does not change the environment of that ticket. It takes effect after the change is merged and the environment is rebuilt.
+- If the image is gone (the disk cleaner or a person removed it) the repository goes back to the queue and the run uses the shared image. If a build fails the repository keeps its last good environment or the shared image; nothing is blocked.
+
+### Disk and trust
+
+Each environment is about 50 MB more than the sandbox image for a small project. They are tagged by repository, so the cleaner's rule (newest five tags of an image repository, never an image a container uses) applies to them.
+
+Installing dependencies runs code from the package ecosystem during the build (an `sdist` can run a build script). The builder has no secret and can reach only the package hosts, which is the same trust a repository already gives its own CI. That is why it is off until a person turns it on for a repository.
+
+**Verified here:** the build, the network limits (direct connections fail, the proxy allows `pypi.org` and refuses `example.com` and `github.com`) and a full test run of a real repository in the image with the sandbox's flags. **Not verified here:** Debian versions other than bookworm, repositories whose dependencies need system libraries, and PHP, Node, Rust or Go.
 

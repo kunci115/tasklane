@@ -1,0 +1,339 @@
+//! Repository environments (docs/design/09): built once from the dependency files of the base branch,
+//! rebuilt only when they change, used by the developer, and never allowed to block a repository.
+//! Docker is a small shell script that records what it was asked and keeps a list of images.
+
+mod common;
+use common::*;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use tasklane_orchestrator::envs::EnvConfig;
+
+struct FakeDocker {
+    dir: tempfile::TempDir,
+}
+
+impl FakeDocker {
+    fn new() -> FakeDocker {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().display().to_string();
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> "{state}/docker.log"
+if [ "$1" = image ] && [ "$2" = inspect ]; then
+  fmt="$4"; target="$5"
+  case "$fmt" in
+    "{{{{.Id}}}}") echo "sha256:basebase"; exit 0;;
+    "{{{{.Size}}}}") if grep -qx "$target" "{state}/images" 2>/dev/null; then echo 123456789; exit 0; else exit 1; fi;;
+    *) printf 'agent\n["docker-entrypoint.sh"]\n["node"]\n'; exit 0;;
+  esac
+fi
+case "$1" in
+  run) if [ -f "{state}/build_fails" ]; then echo "ERROR: no matching distribution found for fastapi" >&2; exit 1; fi; exit 0;;
+  commit) for last; do :; done; echo "$last" >> "{state}/images"; exit 0;;
+  *) exit 0;;
+esac
+"#
+        );
+        let bin = dir.path().join("docker");
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FakeDocker { dir }
+    }
+    fn bin(&self) -> String {
+        self.dir.path().join("docker").display().to_string()
+    }
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("docker.log")).unwrap_or_default()
+    }
+    fn lines(&self, first_word: &str) -> Vec<String> {
+        self.log()
+            .lines()
+            .filter(|l| l.split_whitespace().next() == Some(first_word))
+            .map(str::to_string)
+            .collect()
+    }
+    fn set(&self, flag: &str, on: bool) {
+        let p: PathBuf = self.dir.path().join(flag);
+        if on {
+            std::fs::write(p, "").unwrap();
+        } else {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    fn forget_images(&self) {
+        let _ = std::fs::remove_file(self.dir.path().join("images"));
+    }
+}
+
+fn config(d: &FakeDocker) -> impl FnOnce(&mut tasklane_orchestrator::Config) + '_ {
+    move |c| {
+        c.envs = EnvConfig {
+            network: "net".into(),
+            proxy: "http://p:3128".into(),
+            base_image: "tasklane-sandbox".into(),
+            docker_bin: d.bin(),
+            build_timeout: Duration::from_secs(30),
+            ..EnvConfig::default()
+        }
+    }
+}
+
+/// A new commit on the remote's `main` with a requirements file and a tests folder.
+fn push_deps(w: &World, requirements: &str) {
+    let dir = w.dir.path();
+    let _ = std::fs::remove_dir_all(dir.join("depwork"));
+    sh(
+        dir,
+        &format!(
+            "git clone -q {r} depwork && cd depwork && git config user.email a@b.c && git config user.name t && printf '%s\\n' '{req}' > requirements.txt && mkdir -p tests && echo x > tests/test_a.py && git add . && git commit -q -m deps && git push -q origin main",
+            r = w.remote().display(),
+            req = requirements
+        ),
+    );
+}
+
+async fn turn_on(w: &World) {
+    sqlx::query("INSERT INTO repo_envs (service_id, enabled, state) SELECT id, true, 'queued' FROM services WHERE external_id = 'org/repo'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+async fn look_again(w: &World) {
+    sqlx::query("UPDATE repo_envs SET checked_at = now() - interval '2 hours'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+async fn row(w: &World) -> (String, Option<String>, Option<String>, Option<String>) {
+    sqlx::query_as("SELECT state, image, test_command, error FROM repo_envs")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_environment_is_built_once_and_again_only_when_its_inputs_change() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    push_deps(&w, "fastapi>=0.1");
+    turn_on(&w).await;
+
+    w.orch.envs_tick().await;
+    let (state, image, test_command, error) = row(&w).await;
+    assert_eq!(state, "ready", "{error:?}");
+    let first = image.unwrap();
+    assert!(first.starts_with("tasklane-env/org-repo:"), "{first}");
+    assert_eq!(test_command.as_deref(), Some("python -m pytest -q"));
+
+    // the builder: its own network, no capability it does not need, only the dependency files mounted,
+    // no secret and no proxy variable (the proxy is an argument of the script and stays out of the image)
+    let runs = d.lines("run");
+    assert_eq!(runs.len(), 1, "{}", d.log());
+    for needle in [
+        "--network net",
+        "--cap-drop ALL",
+        "--user 0",
+        "--security-opt no-new-privileges",
+        ":/deps:ro",
+        "/deps/build.sh http://p:3128",
+    ] {
+        assert!(runs[0].contains(needle), "{needle}: {}", runs[0]);
+    }
+    assert!(!runs[0].contains(" -e "), "{}", runs[0]);
+    let commits = d.lines("commit");
+    assert_eq!(commits.len(), 1);
+    assert!(
+        commits[0].contains("--change ENV PATH=/opt/venv/bin"),
+        "{}",
+        commits[0]
+    );
+    assert!(commits[0].contains("--change USER agent"), "{}", commits[0]);
+    assert!(
+        commits[0].contains("--change ENTRYPOINT [\"docker-entrypoint.sh\"]"),
+        "{}",
+        commits[0]
+    );
+    assert!(commits[0].ends_with(&first), "{}", commits[0]);
+    // the builder container and its files are gone
+    assert!(d.log().contains("rm -f tasklane-envbuild-"), "{}", d.log());
+    assert!(!w
+        .dir
+        .path()
+        .join("data/envs")
+        .read_dir()
+        .map(|mut r| r.next().is_some())
+        .unwrap_or(false));
+
+    // nothing changed: looked at again, not built again
+    look_again(&w).await;
+    w.orch.envs_tick().await;
+    assert_eq!(d.lines("run").len(), 1);
+    assert_eq!(row(&w).await.1.as_deref(), Some(first.as_str()));
+
+    // a new dependency on the base branch is a new environment; the old one stays for runs in progress
+    push_deps(&w, "fastapi>=0.2");
+    look_again(&w).await;
+    w.orch.envs_tick().await;
+    assert_eq!(d.lines("run").len(), 2);
+    let second = row(&w).await.1.unwrap();
+    assert_ne!(first, second);
+}
+
+#[tokio::test]
+async fn a_failed_build_says_why_waits_before_trying_again_and_never_blocks_the_repository() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    push_deps(&w, "fastapi>=0.1");
+    turn_on(&w).await;
+    d.set("build_fails", true);
+
+    w.orch.envs_tick().await;
+    let (state, image, _, error) = row(&w).await;
+    assert_eq!(state, "failed");
+    assert!(image.is_none());
+    assert!(error.unwrap().contains("no matching distribution"));
+    assert!(
+        w.orch.env_for_run("org/repo").await.is_none(),
+        "a repository without an environment runs as before"
+    );
+    assert!(
+        d.log().contains("rm -f tasklane-envbuild-"),
+        "the builder is removed after a failure too"
+    );
+
+    // not hammered: the next look is for later
+    w.orch.envs_tick().await;
+    assert_eq!(d.lines("run").len(), 1);
+    // a person asks again once the cause is gone
+    d.set("build_fails", false);
+    sqlx::query("UPDATE repo_envs SET state = 'queued', checked_at = NULL")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.orch.envs_tick().await;
+    assert_eq!(row(&w).await.0, "ready");
+    assert!(w.orch.env_for_run("org/repo").await.is_some());
+}
+
+#[tokio::test]
+async fn a_repository_that_cannot_have_one_says_so_and_nothing_is_built() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    turn_on(&w).await;
+    w.orch.envs_tick().await;
+    let (state, _, _, error) = row(&w).await;
+    assert_eq!(state, "unsupported");
+    assert!(error.unwrap().contains("no dependency file"));
+    assert!(d.lines("run").is_empty());
+
+    // a requirements file that points at an address cannot work behind the proxy: refused with the line
+    push_deps(&w, "git+https://github.com/x/y.git");
+    look_again(&w).await;
+    w.orch.envs_tick().await;
+    let (state, _, _, error) = row(&w).await;
+    assert_eq!(state, "unsupported");
+    assert!(error.unwrap().contains("line 1 names an address"));
+    assert!(d.lines("run").is_empty());
+}
+
+#[tokio::test]
+async fn an_image_that_was_removed_sends_the_repository_back_to_the_queue_and_the_run_uses_the_global_image(
+) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    push_deps(&w, "fastapi>=0.1");
+    turn_on(&w).await;
+    w.orch.envs_tick().await;
+    assert!(w.orch.env_for_run("org/repo").await.is_some());
+
+    d.forget_images(); // the cleaner, or a person, removed it
+    assert!(w.orch.env_for_run("org/repo").await.is_none());
+    assert_eq!(row(&w).await.0, "queued");
+    w.orch.envs_tick().await;
+    assert_eq!(d.lines("run").len(), 2);
+    assert!(w.orch.env_for_run("org/repo").await.is_some());
+}
+
+#[tokio::test]
+async fn nothing_is_built_unless_a_person_turned_the_repository_on_or_the_server_is_set_up() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    push_deps(&w, "fastapi>=0.1");
+    w.orch.envs_tick().await; // no row at all
+    assert!(d.log().is_empty());
+    turn_on(&w).await;
+    sqlx::query("UPDATE repo_envs SET enabled = false")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.orch.envs_tick().await;
+    assert!(d.log().is_empty());
+    assert!(w.orch.env_for_run("org/repo").await.is_none());
+
+    // a server without the network and proxy settings never builds
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w2 = world(pool, |_| {}).await;
+    push_deps(&w2, "fastapi>=0.1");
+    turn_on(&w2).await;
+    w2.orch.envs_tick().await;
+    assert_eq!(row(&w2).await.0, "queued");
+}
+
+#[tokio::test]
+async fn the_developer_runs_in_the_environment_and_with_its_test_command_unless_the_repository_sets_its_own(
+) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    push_deps(&w, "fastapi>=0.1");
+    turn_on(&w).await;
+    w.orch.envs_tick().await;
+    let image = row(&w).await.1.unwrap();
+
+    let t = ticket(&w, "T-plain").await;
+    let _ = drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let dev: Vec<serde_json::Value> = w
+        .read_state("profile.log")
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &serde_json::Value| v["role"] == "dev")
+        .collect();
+    assert!(!dev.is_empty());
+    assert_eq!(dev[0]["env_image"], image);
+    assert_eq!(dev[0]["test_command"], "python -m pytest -q");
+    // the reviewer and triage never get an environment image
+    let others: Vec<serde_json::Value> = w
+        .read_state("profile.log")
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &serde_json::Value| v["role"] != "dev")
+        .collect();
+    assert!(others
+        .iter()
+        .all(|v| v["env_image"].is_null() || v["role"] == "dev"));
+}

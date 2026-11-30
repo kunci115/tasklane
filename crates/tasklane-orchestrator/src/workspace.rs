@@ -408,6 +408,62 @@ impl Workspaces {
         })
     }
 
+    /// What the base branch holds at its root, read from the source as it is now without a checkout: the
+    /// commit, the names of the root entries and the text of those of `paths` that exist.
+    pub async fn read_root(
+        &self,
+        service: &str,
+        url: &str,
+        base: &str,
+        paths: &[&str],
+    ) -> Result<
+        (
+            String,
+            Vec<String>,
+            std::collections::BTreeMap<String, String>,
+        ),
+        Error,
+    > {
+        let mirror = self.ensure_mirror(service).await?;
+        let (clean, creds) = split_credentials(url);
+        git_net(
+            &mirror,
+            &[
+                "fetch",
+                "--prune",
+                "-q",
+                &clean,
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+            creds,
+        )
+        .await?;
+        let sha = git(
+            &mirror,
+            &[
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("refs/remotes/origin/{base}^{{commit}}"),
+            ],
+        )
+        .await?
+        .trim()
+        .to_string();
+        let names = git(&mirror, &["ls-tree", "--name-only", &sha])
+            .await?
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let mut files = std::collections::BTreeMap::new();
+        for p in paths {
+            if let Ok(text) = git(&mirror, &["show", &format!("{sha}:{p}")]).await {
+                files.insert((*p).to_string(), text);
+            }
+        }
+        Ok((sha, names, files))
+    }
+
     /// A read-only checkout of one exact commit already in the mirror (the head a reviewer looks at), detached so it
     /// cannot move any branch. Nothing is fetched.
     pub async fn prepare_readonly_at(

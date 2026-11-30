@@ -381,6 +381,15 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     } else {
         let pending = o.pending_messages(t.id).await;
         let attached = o.attachments_for(&t, "dev").await;
+        // the repository's prepared environment (its runtime and dependencies), if a person turned one on
+        let env_run = o.env_for_run(&t.service).await;
+        let mut profile = o.profile_for(&t).await;
+        if let Some(e) = &env_run {
+            let own = profile.get("test_command").and_then(Value::as_str);
+            if own.is_none_or(|c| c.trim().is_empty()) {
+                profile["test_command"] = json!(e.test_command);
+            }
+        }
         let out = o
             .engine
             .call(
@@ -388,7 +397,8 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
                 json!({
                     "role": "dev",
                     "ticket": {"service": t.service, "ref": t.external_ref, "title": title, "body": body, "comments": comments},
-                    "profile": o.profile_for(&t).await,
+                    "profile": profile,
+                    "env_image": env_run.as_ref().map(|e| e.image.clone()),
                     "account_owner": o.account_owner(t.id, &super::text_of(&item, "author")).await,
                     "references": o.references_for(&t.service).await,
                     "messages": pending.0,
