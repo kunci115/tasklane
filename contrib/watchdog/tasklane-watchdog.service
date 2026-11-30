@@ -1,0 +1,13 @@
+[Unit]
+Description=Tell the owner on Telegram when tasklane, its disk or its backup is in trouble
+
+[Service]
+Type=oneshot
+# Copy watchdog.py to ~/.local/bin/tasklane-watchdog.py. TELEGRAM_BOT_TOKEN comes from the daemon's environment file
+# (change the path below to the one the daemon reads); WATCHDOG_CHATS (your Telegram id, from the People page) and the
+# optional settings go in watchdog.env next to it.
+EnvironmentFile=%h/.config/tasklane/env
+EnvironmentFile=-%h/.config/tasklane/watchdog.env
+ExecStart=/usr/bin/python3 -I %h/.local/bin/tasklane-watchdog.py
+NoNewPrivileges=true
+PrivateTmp=true

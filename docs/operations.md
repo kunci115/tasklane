@@ -436,6 +436,7 @@ To protect one image, either put its name in `TASKLANE_GC_PROTECT` or keep a con
 ## 8. Backup, upgrade, troubleshooting
 
 - **Backup:** `pg_dump` the database. The `/data` volume only holds re-creatable git mirrors.
+- **Knowing when it is down:** a daemon that is down cannot say so. `contrib/watchdog/` is a small script for a systemd timer that writes to your Telegram chat when `/readyz` stops answering, the disk falls below a limit or the newest backup is too old, once per problem and once more when it ends (see its README).
 - **Upgrade:** pull, rebuild, restart. Migrations are applied on start and never destructive.
 - **Stuck job?** The reaper returns jobs whose worker died; a ticket that waits too long shows in the console. A paused system shows "paused" on the home page.
 - **`readyz` fails:** the database is unreachable.
