@@ -301,7 +301,7 @@ async fn the_all_scope_prunes_cache_and_removes_old_anonymous_volumes_only() {
                 used_by: vec![],
             },
             VolumeRow {
-                name: "gbrain-pgdata".into(),
+                name: "app-pgdata".into(),
                 size: 9_000,
                 created: NOW - 90 * DAY,
                 used_by: vec![],
@@ -356,7 +356,7 @@ async fn the_all_scope_prunes_cache_and_removes_old_anonymous_volumes_only() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(report["volumes_report_only"][0][0], "gbrain-pgdata");
+    assert_eq!(report["volumes_report_only"][0][0], "app-pgdata");
 }
 
 #[tokio::test]

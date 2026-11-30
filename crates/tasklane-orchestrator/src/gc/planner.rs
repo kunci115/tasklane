@@ -648,7 +648,7 @@ mod tests {
             },
             vol("lane7_db-data", 30, 5_000), // named, matches the pattern
             vol("lane8_db-data", 1, 5_000),  // matches but young
-            vol("gbrain-pgdata", 90, 9_000), // named, no pattern: report only
+            vol("app-pgdata", 90, 9_000), // named, no pattern: report only
             vol("keepme_db-data", 90, 1_000), // matches pattern but protected
         ];
         let mut pol = Policy::default();
@@ -659,7 +659,7 @@ mod tests {
             "no pattern: only the anonymous one"
         );
         assert_eq!(none.report.volumes_report_only.len(), 4);
-        assert_eq!(none.report.volumes_report_only[0].0, "gbrain-pgdata");
+        assert_eq!(none.report.volumes_report_only[0].0, "app-pgdata");
         pol.volume_patterns = vec!["*_db-data".into()];
         pol.protect = vec!["keepme_*".into()];
         let p = run(&i, &pol, Scope::All);
@@ -675,7 +675,7 @@ mod tests {
             .report
             .volumes_report_only
             .iter()
-            .any(|v| v.0 == "gbrain-pgdata"));
+            .any(|v| v.0 == "app-pgdata"));
     }
 
     #[test]
