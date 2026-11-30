@@ -65,6 +65,15 @@ pub async fn page(
             empty("users", "Nobody yet")
         ));
     }
+    // what each person's AI tools did in the last week, from the audit log (one statement through the index on the kind of event)
+    let calls: std::collections::HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+        "SELECT actor, count(*) FROM audit_events WHERE action = 'mcp.call' AND at > now() - interval '7 days' GROUP BY actor",
+    )
+    .fetch_all(st.orch.pool())
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
     for r in rows {
         let id: i64 = r.get("id");
         let (channel, reference, role): (String, String, String) =
@@ -105,8 +114,15 @@ pub async fn page(
         let mcp_cell = if mcp == 0 {
             "<span class=\"muted small\">none</span>".to_string()
         } else {
+            let week = match calls.get(&format!("{channel}:{reference}")) {
+                Some(n) if *n > 0 => format!(
+                    " <span class=\"muted small\">{n} call{} this week</span>",
+                    if *n == 1 { "" } else { "s" }
+                ),
+                _ => String::new(),
+            };
             format!(
-                "<span class=\"small\">{mcp} token{}</span> <form method=\"post\" action=\"/people/{id}/mcp-tokens/remove\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn small\" data-confirm=\"Revoke every AI tool token of this person?\">Revoke all</button></form>",
+                "<span class=\"small\">{mcp} token{}</span>{week} <form method=\"post\" action=\"/people/{id}/mcp-tokens/remove\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn small\" data-confirm=\"Revoke every AI tool token of this person?\">Revoke all</button></form>",
                 if mcp == 1 { "" } else { "s" },
                 sess.csrf
             )

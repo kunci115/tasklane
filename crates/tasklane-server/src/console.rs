@@ -155,6 +155,7 @@ pub fn routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/me/account/remove", post(me::remove_account))
         .route("/me/mcp-token", post(me::make_mcp_token))
         .route("/me/mcp-token/{id}/remove", post(me::remove_mcp_token))
+        .route("/me/mcp-token/installer/{id}", get(me::installer))
         .route("/people/{id}/token", post(people::make_token))
         .route("/people/{id}/token/remove", post(people::remove_token))
         .route(
@@ -196,6 +197,7 @@ fn allowed_for_member(method: &axum::http::Method, path: &str) -> bool {
                 false,
                 ["me", "mcp-token"] | ["me", "mcp-token", _, "remove"]
             )
+            | (true, ["me", "mcp-token", "installer", _])
     )
 }
 
@@ -696,6 +698,14 @@ mod member_rules {
         assert!(allowed_for_member(&Method::POST, "/me/mcp-token"));
         assert!(allowed_for_member(&Method::POST, "/me/mcp-token/7/remove"));
         assert!(!allowed_for_member(&Method::GET, "/me/mcp-token"));
+        assert!(allowed_for_member(
+            &Method::GET,
+            "/me/mcp-token/installer/ab12"
+        ));
+        assert!(!allowed_for_member(
+            &Method::POST,
+            "/me/mcp-token/installer/ab12"
+        ));
         assert!(!allowed_for_member(&Method::POST, "/me/mcp-token/7/other"));
         assert!(!allowed_for_member(
             &Method::POST,

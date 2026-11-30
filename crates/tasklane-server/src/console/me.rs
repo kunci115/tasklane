@@ -205,6 +205,14 @@ pub async fn make_mcp_token(
     .execute(st.orch.pool())
     .await;
     let base = crate::mcp::base_url(&st, &headers);
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_id = crate::mcp::installer::hold(
+        pid,
+        crate::mcp::installer::bundle(&base, &token, &me, &sess.role, unix),
+    );
     let mut b = head(
         "AI tool token",
         "",
@@ -212,15 +220,70 @@ pub async fn make_mcp_token(
     );
     b.push_str(&format!(
         "<div class=\"card\"><p>Copy it now. It is shown <strong>once</strong>; if it is lost, make a new one.</p><p><code style=\"word-break:break-all;font-size:1.05rem\">{token}</code></p>\
+<h2>Claude Desktop (Mac or Windows)</h2><p>For anybody who does not use a terminal: no command, nothing to install first.</p>\
+<p><a class=\"btn primary\" href=\"/me/mcp-token/installer/{installer}\">Download the installer</a></p>\
+<ol><li>Open the file that was downloaded, <code>tasklane.mcpb</code>: double-click it (or drag it onto the Claude Desktop window, or use Settings, Extensions, Advanced settings, Install Extension).</li>\
+<li>Claude Desktop shows what it is and who it acts as. Press <strong>Install</strong>.</li>\
+<li>Start a new chat and write: <em>List the repositories of the orchestrator.</em> Claude may ask to allow the tool the first time.</li></ol>\
+<p class=\"hint\">The file holds your token: do not send it to anybody and delete it once it is installed. This download works for 15 minutes; after that, make another token. It reaches tasklane at the address you are using now.</p>\
 <h2>Claude Code</h2><pre style=\"white-space:pre-wrap;word-break:break-all\">claude mcp add --transport http orchestrator {url}/mcp --header \"Authorization: Bearer {token}\"</pre>\
 <h2>Other tools</h2><p>Any tool that speaks MCP over HTTP takes the same address and the same header. As JSON, the way Cursor and Gemini CLI read it (the key for the address is <code>url</code>, or <code>httpUrl</code> in Gemini CLI):</p>\
 <pre style=\"white-space:pre-wrap;word-break:break-all\">{{\"mcpServers\": {{\"orchestrator\": {{\"url\": \"{url}/mcp\", \"headers\": {{\"Authorization\": \"Bearer {token}\"}}}}}}}}</pre>\
 <p class=\"hint\">The token sits in that tool's own settings file, so keep the file private. It works only on this network. Revoke it here under AI tools if the machine is lost.</p></div>",
         token = esc(&token),
         url = esc(&base),
+        installer = file_id,
     ));
     render(&st, &sess.csrf, "me", "AI tool token", &b)
         .await
+        .into_response()
+}
+
+/// The installer for Claude Desktop that was made with a token: to the person it was made for, three times in a quarter of
+/// an hour, and then it is gone (`mcp/installer.rs`). A person who is not signed in is sent to sign in, and anybody else, or
+/// a file that is gone, is told so. Cost: O(1) statements and the size of the file, a few kilobytes.
+pub async fn installer(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    use axum::http::header::{
+        CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+    };
+    let sess = match guard(&st, &headers).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let file = match principal_id(&st, &sess).await {
+        Some(pid) => crate::mcp::installer::take(&id, pid),
+        None => None,
+    };
+    let Some(bytes) = file else {
+        return (
+            StatusCode::NOT_FOUND,
+            "This download has expired, or was already used. Make a new token to get a new installer.",
+        )
+            .into_response();
+    };
+    let _ = sqlx::query(
+        "INSERT INTO audit_events (actor, action, detail) VALUES ($1, 'mcp.installer_downloaded', '{}')",
+    )
+    .bind(format!("{}:{}", sess.channel, sess.reference))
+    .execute(st.orch.pool())
+    .await;
+    (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, "application/octet-stream"),
+            (
+                CONTENT_DISPOSITION,
+                "attachment; filename=\"tasklane.mcpb\"",
+            ),
+            (CACHE_CONTROL, "no-store"),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes.as_ref().clone(),
+    )
         .into_response()
 }
 

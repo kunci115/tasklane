@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use crate::AppState;
 pub use token::Caller;
 
+pub(crate) mod installer;
 pub mod token;
 mod tools;
 
@@ -266,7 +267,11 @@ async fn dispatch(ctx: &Ctx<'_>, method: &str, params: Value) -> Result<Value, R
                 Some(a @ Value::Object(_)) => a.clone(),
                 Some(_) => return Err(RpcError::new(-32602, "the arguments are an object")),
             };
-            match tools::call(ctx, name, args).await {
+            let done = tools::call(ctx, name, args).await;
+            if !matches!(done, Err(tools::ToolError::Unknown)) {
+                record_call(ctx, name, done.is_ok()).await;
+            }
+            match done {
                 Ok(v) => Ok(tool_result(&v, false)),
                 Err(tools::ToolError::Failed(message)) => {
                     Ok(tool_result(&Value::String(message), true))
@@ -279,6 +284,17 @@ async fn dispatch(ctx: &Ctx<'_>, method: &str, params: Value) -> Result<Value, R
         }
         _ => Err(RpcError::new(-32601, "method not found")),
     }
+}
+
+/// Every call of a tool is a row in the audit log under the person's name: which tool, and whether it worked (never what
+/// was asked or answered). This is how the owner sees who uses the orchestrator from their own tools. Cost: one insert.
+async fn record_call(ctx: &Ctx<'_>, tool: &str, ok: bool) {
+    let _ =
+        sqlx::query("INSERT INTO audit_events (actor, action, detail) VALUES ($1, 'mcp.call', $2)")
+            .bind(ctx.caller.who())
+            .bind(json!({"tool": tool, "ok": ok}))
+            .execute(ctx.st.orch.pool())
+            .await;
 }
 
 /// What a tool says, as the protocol wants it: text. A failure the model can act on (a repository that does not exist,

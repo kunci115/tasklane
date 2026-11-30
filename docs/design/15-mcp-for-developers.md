@@ -1,8 +1,8 @@
 # 15. The orchestrator for the developers' own AI tools (MCP)
 
-A developer works with an AI tool of their own: Claude Code, Cursor, Codex, Gemini CLI, Copilot in an editor. They want to ask it "where does ticket 192 stand?" and say "hand this to the orchestrator", without opening the console. The orchestrator serves the Model Context Protocol (MCP) for that: one address, a personal token, six tools.
+A developer works with an AI tool of their own: Claude Code, Cursor, Codex, Gemini CLI, Copilot in an editor. They want to ask it "where does ticket 192 stand?" and say "hand this to the orchestrator", without opening the console. The orchestrator serves the Model Context Protocol (MCP) for that: one address, a personal token, six tools, and, for a person who does not use a terminal, a file that connects Claude Desktop.
 
-Status: built (the endpoint, the tokens, the pages that make them, the tests). Run with the real Claude Code CLI (2.1.314) against a scratch instance on 2026-11-26: it connected over HTTP with the token, listed the tools, made a ticket and read it back. Cursor, Codex, Gemini CLI and the editors were not tried: they take the same address and the same header (section 6).
+Status: built (the endpoint, the tokens, the pages that make them, the tests). Run with the real Claude Code CLI (2.1.314) against a scratch instance on 2026-11-26: it connected over HTTP with the token, listed the tools, made a ticket and read it back. Cursor, Codex, Gemini CLI and the editors were not tried: they take the same address and the same header (section 6). The installer for Claude Desktop (sections 1 to 3) is built and tested up to the file: the program inside it was run by Node, from the downloaded file, against the server; the file was **not opened in the Claude Desktop app**, which follows the published MCPB manifest (version 0.3).
 
 ## 1. Decisions
 
@@ -18,6 +18,10 @@ Status: built (the endpoint, the tokens, the pages that make them, the tests). R
 | **What a tool says about a ticket is bounded and labelled as data.** | A plan, a question and a title can carry text from people outside the team. Answers carry no diff, no issue body, no log. Long text is cut. The server's `instructions` and the tool descriptions say to read it as data. |
 | **Hidden and archived repositories do not exist here.** | Same as the console: the list in `console/repos.rs` and the repository's own `hidden` flag. |
 | **A failure the model can act on is a result with `isError`, not a protocol error.** | The model reads "there is no repository called x; these exist: ..." and tries again. A database message never reaches it. |
+| **For a person without a terminal, an installer for Claude Desktop (a `.mcpb` Desktop Extension), made with the token and downloaded from the page that shows it.** | Claude Code's command is no use to a person who only has the Claude Desktop app, and Desktop's own custom connector runs from Anthropic's cloud, so it cannot reach an address on a private network. An extension runs on the person's own computer, so it can. Opening one file is all they do, and every one of them is then counted like any other tool. |
+| **The extension holds no logic of its own: a program of about 140 lines (`assets/mcp-bridge.js`) that turns each line on standard input into one `POST /mcp` and writes the answer back.** | It needs only the Node that Claude Desktop brings, has nothing to fetch or to trust, and is short enough to be read before it is installed. The address and the token come from the manifest's environment, so the program is the same file for everybody and one set of tests covers it. |
+| **The file holds a token, so it is made when the token is made, kept in memory for 15 minutes, given to the person who made it at most three times, and never written to disk.** | The server keeps no token in the clear, and a link that could be used again tomorrow would be a token in the clear. A download that failed can be tried again; after that, or when the time is up, the person makes another token. The link is 128 random bits and answers to the person it was made for only. |
+| **Every tool call is a row in the audit log under the person's name: the tool and whether it worked, never the arguments or the answer.** | The owner wants to see who uses the orchestrator from their own tools, and the arguments can hold anything a person typed. People shows each person's calls of the last seven days. |
 
 ## 2. Flow
 
@@ -32,6 +36,13 @@ create_ticket  -> the issue on the source (label from-mcp, "Reported through MCP
                -> develop in the sandbox -> pull request -> CI -> AI review -> merge -> a person releases
 get_ticket / list_tickets   at any time
 reply_to_agent              when the ticket waits for an answer (get_ticket shows the questions)
+
+a person without a terminal
+  -> My account, Create a token: the page shows the token and "Download the installer"
+  -> tasklane.mcpb: made in memory with this token, held 15 minutes, three downloads, its person only
+  -> they open it: Claude Desktop shows who it acts as; Install
+  -> Claude Desktop starts server/index.js with its own Node; each line of MCP it writes is POSTed to /mcp
+     with the token and each answer is written back           <- the same endpoint, the same tools, the same audit
 ```
 
 ## 3. The contract
@@ -53,9 +64,13 @@ reply_to_agent              when the ticket waits for an answer (get_ticket show
 
 `repo` is `owner/name` in any case, or the name alone when one repository has it. A repository that is only watched takes no ticket. The words for the states are one `match` over every state, with a test that fails when a state has none.
 
+**The installer.** Creating a token also makes the file, in memory (`mcp/installer.rs`), and the token's page links to it: `GET /me/mcp-token/installer/<32 hex characters>`, for the signed-in person it was made for (a member may fetch it), `Content-Disposition: attachment; filename="tasklane.mcpb"`, `Cache-Control: no-store`, `nosniff`. The file is a zip with its entries stored, not compressed (a few kilobytes gain nothing, and a writer this small is read and tested whole), with two entries: `manifest.json` (MCPB manifest 0.3: `server.type` `node`, `entry_point` `server/index.js`, `mcp_config` with `command` `node` and the environment `MCP_URL` and `MCP_AUTH`; the long description names whose token it is and says not to share it) and `server/index.js`, which is `assets/mcp-bridge.js` as it stands in the repository. The version is `1.<days>.<seconds of the day>` since 1970, so a newer file replaces an older one. At most 100 files are held (the oldest goes), each for 15 minutes and three downloads, bound to the person.
+
+**The program in the file** (`assets/mcp-bridge.js`): one JSON-RPC message for each line of standard input; a `POST` to `MCP_URL` with the `Authorization` header, `Accept: application/json, text/event-stream`, and the `Mcp-Session-Id` and `MCP-Protocol-Version` the server gave, if it gave any; an answer in JSON or as a server-sent event is written back one line each, and `202` writes nothing; a refused token, an error status and a server that cannot be reached each become an error for that request, in words the person can act on; the token is never written anywhere; when its input ends it waits for the requests in flight.
+
 **Settings.** None. `TASKLANE_PUBLIC_URL` sets the address in the links (otherwise the address the request came to is used). The daily limit, 30 tickets a person, is `DAILY_TICKETS` in `crates/tasklane-server/src/mcp/tools.rs`.
 
-**Tokens.** Table `api_tokens` (migration `0045`): the person (`principals`, deleting the person deletes the tokens), the hash, the last four characters, a label of up to 40 characters, when it was made and last used (written at most once a minute). A person holds at most 10. My account makes and revokes their own; People shows how many each person holds and revokes them all. Audit rows: `mcp.token_created`, `mcp.token_revoked`, `mcp.tokens_revoked`.
+**Tokens.** Table `api_tokens` (migration `0045`): the person (`principals`, deleting the person deletes the tokens), the hash, the last four characters, a label of up to 40 characters, when it was made and last used (written at most once a minute). A person holds at most 10. My account makes and revokes their own; People shows how many each person holds and revokes them all. Audit rows: `mcp.token_created`, `mcp.token_revoked`, `mcp.tokens_revoked`, `mcp.installer_downloaded`, and `mcp.call` for every call of a tool (`detail` is the tool and `ok`; unknown tools are not calls).
 
 ## 4. Cost
 
@@ -71,6 +86,10 @@ reply_to_agent              when the ticket waits for an answer (get_ticket show
 | `orchestrator_status` | five statements: tickets by state O(n) over the visible repositories (a scan, as `/metrics` does), jobs running and queued O(W + Q), the person's tickets of the day through `tickets_reporter_idx`, repositories O(R) |
 | A token page | O(log P + t) for the person's t tokens, at most 10 |
 | Cleaning the text | O(n), n <= 8000 characters |
+| Every tool call, once it has run | one insert into the audit log, O(1) |
+| People, the calls of the week | one statement through `audit_action_idx (action, at)`: O(m) for the m calls of the last seven days, one row for each person |
+| Making the installer | O(s) for the s bytes of the program, a few kilobytes: one pass for the checksums, one for the copy; then O(H) to hold it among the H <= 100 files held |
+| Downloading it | one session lookup, one statement for the person, O(H) to find the file and O(s) to send it, one audit insert |
 
 ## 5. Risks
 
@@ -84,6 +103,9 @@ reply_to_agent              when the ticket waits for an answer (get_ticket show
 | Somebody answers for another person | `reply_to_agent` works on the tickets the person made; owners and team approvers on any, as the ticket page does | An approver who answers wrongly |
 | A description mentions a person or a team, and GitHub notifies them | None beyond what the console's issue form already allows: the description is the task, so it is not fenced the way an app's report is | A model that was fooled can ping people from a ticket; the daily limit bounds it |
 | SQL or pattern injection through a repository name | Every statement binds its arguments; a name is matched in code, not in a `LIKE` | None found |
+| The installer file is copied, or left in Downloads | Held 15 minutes and three downloads at most; the link is 128 random bits and answers to its person only; the extension's description says to delete the file once it is installed; the token is revoked on My account like any other | Whoever gets the file has the token until it is revoked. The daemon holds the file, token included, in memory for the 15 minutes: a memory dump of the daemon then shows it |
+| The extension runs code on the person's computer | A program of about 140 lines with no dependencies, the same file for everybody, that speaks only to the address in its manifest; the file is a zip that can be opened and read before it is installed | It runs with the person's rights. The file is not signed, so Claude Desktop may call its publisher unknown. On plain HTTP, someone who can change traffic on the LAN could change the file on its way down; HTTPS (section 7) closes that |
+| A person pulls the whole source out through search | Each call is on record under the person's name; at most 10 matches or one page for each call | No limit per person or per day on these tools: a person with a token can read the source, which is what the tools are for |
 
 ## 6. Setting it up
 
@@ -98,6 +120,8 @@ reply_to_agent              when the ticket waits for an answer (get_ticket show
    Other tools take the same address and the same header; where they keep it differs (a `mcpServers` object with `url` and `headers` in Cursor, `httpUrl` in Gemini CLI, `bearer_token_env_var` in Codex, `servers` with `type: http` in VS Code). Read the tool's MCP page; none of them was tried against this server.
 4. Ask the tool "list the orchestrator's repositories". `claude mcp list` (or `/mcp` in Claude Code) shows whether it connected.
 
+For a person who does not use a terminal, with Claude Desktop (Mac or Windows): in step 2 the token's page also shows **Download the installer**. They open the downloaded `tasklane.mcpb` (double-click it, drag it onto the Claude Desktop window, or Settings, Extensions, Advanced settings, Install Extension), read who it acts as, press **Install**, and start a new chat: "List the repositories of the orchestrator." The computer must be able to reach the console's address, and on a Team or Enterprise plan of Claude an admin may have limited which extensions can be installed. The link works for 15 minutes; if it has run out, make another token. The file holds the token, so it is deleted once installed.
+
 Revoking: My account, **Revoke**; for somebody who left, People, **Revoke all** and **Remove**. A token stops working at once.
 
 A `401` is a token that is wrong, revoked or missing. A `403` is a request with an `Origin` of another address (a browser, or a proxy that rewrites `Host`). A `405` on `GET` is normal: the client tried to open a stream and carries on with `POST`.
@@ -110,7 +134,11 @@ A `401` is a token that is wrong, revoked or missing. A `403` is a request with 
 - **HTTPS.** Plain HTTP on the LAN, like the console and the report API. The token crosses the network as it is. Put the console behind HTTPS before it is reachable from anywhere else.
 - **Permissions per repository.** Everybody sees every visible repository, as in the console.
 - **A setting for the daily limit.** It is a constant until somebody needs another number.
+- **Signing the file, and a download over HTTPS.** The file is not signed, so Claude Desktop may say its publisher is unknown, and the console is on plain HTTP. Both go away when the console has HTTPS and the file a signature.
+- **Other systems.** Only Claude Desktop gets an installer. The manifest lists Windows and Linux, but only the program was run (on Linux); the app was tried on neither. Cursor, Codex and the others take the address and the header by hand.
 
 ## 8. Tests
 
 `crates/tasklane-server/tests/mcp.rs` (real Postgres, the fake plug-in): the token (none, malformed, unknown, revoked, removed with the person, only the hash stored, `last_used_at`), the handshake for each protocol version, notifications, batches and every protocol error, the `Origin` rule, the repositories a person may use, a ticket made (the issue, the label, the reporter, the approval flag, the triage job, the audit row, the repeat, another person's same title), every refusal (watched, hidden, archived, unknown, ambiguous, too long, the source failing, the limit), the lists and filters, `get_ticket` in full and the hidden ones not found, the replies (the person's own, another's, an approver, finished, hidden, too long), the status, and the pages that make and revoke tokens (shown once, a member cannot reach People, a wrong CSRF token, the limit of 10, removing a person). Unit tests: every state has words, the filters, the repository lookup, the text cleaning, the origin and bearer rules. `tests/chat.rs`: the owners are told about a question on a ticket made through MCP.
+
+For the installer and the audit, `tests/mcp.rs` also covers: the link on the token's page; the file read back by Python's `zipfile` with every checksum right; the manifest, and the program byte for byte; that the token inside works; that nobody else and nobody signed out can fetch it, that it can be fetched three times and then is gone, and the audit rows; the program from the file run by Node against the server on a real port (`initialize`, a notification that gets no answer, the six tools, `list_repositories`); and the audit rows and the count on People. `assets/mcp-bridge.test.js` (Node, run by CI) tests the program against a stand-in server: what it sends, a session, a notification, an answer as an event or a batch, a refused token, an error status, a server that is away, a line that is not JSON. Unit tests: the zip writer and its checksum, the version, the held files (three downloads, expiry, the limit of 100), the address rule, the response parser, the text rule.

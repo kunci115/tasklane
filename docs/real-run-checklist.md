@@ -15,5 +15,6 @@ Setup: a new GitHub organization, the tasklane App installed on it with **All re
 | 7 | Merge `dev` into `main` with a **merge commit** | within a sync pass (about a minute) the issue gets "Closed: the change … is now in `main`" and closes | a squash merge hides the commit; close by hand |
 | 8 | Make an issue whose work already exists | the ticket stops with "Nothing needed changing" and offers "close the issue as done" | |
 | 9 | Add a note on the Knowledge page ("answer in Indonesian"), create an issue | the plan is written in that language; the ticket page shows which model ran | |
+| 10 | On a Mac with Claude Desktop: My account, **Create a token**, **Download the installer**, open the file, press **Install**, start a chat and ask for the orchestrator's repositories | the repositories are listed; People shows "2 calls this week" for that person | the file is not signed, so Claude Desktop may warn; on a Team or Enterprise plan an admin may have limited extensions |
 
 Record what happened (pass, fail, surprise) in an issue, and remove the throwaway organization afterwards.

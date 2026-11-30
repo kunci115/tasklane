@@ -1358,3 +1358,277 @@ async fn a_person_holds_a_few_tokens_and_taking_them_off_the_list_removes_them()
         StatusCode::UNAUTHORIZED
     );
 }
+
+/// What a browser downloads: status, headers and the bytes.
+async fn send_bytes(
+    app: &Router,
+    req: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let res = app.clone().oneshot(req).await.unwrap();
+    let (status, headers) = (res.status(), res.headers().clone());
+    (
+        status,
+        headers,
+        res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+}
+
+/// The name of the installer a token page links to.
+fn installer_link(html: &str) -> String {
+    let marker = "/me/mcp-token/installer/";
+    let i = html.find(marker).expect("a link to the installer");
+    html[i..i + marker.len() + 32].to_string()
+}
+
+/// What a zip file holds, read by a program that is not ours: the names, whether every checksum holds, the manifest.
+fn read_bundle(bytes: &[u8], dir: &std::path::Path) -> Value {
+    let file = dir.join("installer.mcpb");
+    std::fs::write(&file, bytes).unwrap();
+    let out = std::process::Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg("import json, sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nprint(json.dumps({'bad': z.testzip(), 'names': z.namelist(), 'manifest': json.loads(z.read('manifest.json')), 'bridge': z.read('server/index.js').decode()}))")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn the_installer_for_claude_desktop_is_made_with_the_token_and_given_to_its_person_a_few_times(
+) {
+    let Some(e) = env().await else { return };
+    let (st, _, page) = send(
+        &e.app,
+        form(
+            "/me/mcp-token",
+            format!("csrf={}&label=desktop", e.csrf),
+            Some(&e.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{page}");
+    assert!(
+        page.contains("Claude Desktop (Mac or Windows)") && page.contains("Download the installer"),
+        "{page}"
+    );
+    let token = find_token(&page);
+    let link = installer_link(&page);
+
+    let (st, h, bytes) = send_bytes(&e.app, get(&link, Some(&e.cookie))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap()
+        .contains("tasklane.mcpb"));
+    assert_eq!(h[header::CACHE_CONTROL], "no-store");
+    assert_eq!(&bytes[..4], b"PK\x03\x04");
+    let bundle = read_bundle(&bytes, e.dir.path());
+    assert!(bundle["bad"].is_null(), "every checksum holds: {bundle}");
+    assert_eq!(bundle["names"], json!(["manifest.json", "server/index.js"]));
+    let m = &bundle["manifest"];
+    assert_eq!(m["manifest_version"], "0.3");
+    assert_eq!(m["server"]["type"], "node");
+    assert_eq!(
+        m["server"]["mcp_config"]["env"]["MCP_URL"],
+        "http://localhost/mcp"
+    );
+    assert_eq!(
+        m["server"]["mcp_config"]["env"]["MCP_AUTH"],
+        format!("Bearer {token}")
+    );
+    assert!(m["long_description"]
+        .as_str()
+        .unwrap()
+        .contains("console:admin"));
+    let program =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/mcp-bridge.js"))
+            .unwrap();
+    assert_eq!(bundle["bridge"].as_str().unwrap(), program);
+    // the token in the file is the token that was made, and it works
+    let (st, _, _) = send(&e.app, rpc(Some(&token), &request(1, "ping", json!({})))).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // nobody else gets it, not even a signed-in person; and not a person who is not signed in
+    let (alice_id, _) = person(&e, "github", "alice", "member").await;
+    sqlx::query("UPDATE principals SET console_token_hash = $2 WHERE id = $1")
+        .bind(alice_id)
+        .bind(tasklane_orchestrator::sha256_hex("alice-sign-in"))
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (alice_cookie, _) = sign_in(&e, "alice-sign-in").await;
+    assert_eq!(
+        send_bytes(&e.app, get(&link, Some(&alice_cookie))).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send_bytes(&e.app, get(&link, None)).await.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        send_bytes(
+            &e.app,
+            get("/me/mcp-token/installer/not-a-file", Some(&e.cookie))
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // three downloads in all (the first is above), then it is gone
+    assert_eq!(
+        send_bytes(&e.app, get(&link, Some(&e.cookie))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_bytes(&e.app, get(&link, Some(&e.cookie))).await.0,
+        StatusCode::OK
+    );
+    let (st, _, gone) = send_bytes(&e.app, get(&link, Some(&e.cookie))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(String::from_utf8_lossy(&gone).contains("expired"));
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'mcp.installer_downloaded' AND actor = 'console:admin'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 3);
+    // the people who may sign in can reach the download: it is on the list of what a member may do
+    let (st, _, _) = send_bytes(&e.app, get("/me", Some(&alice_cookie))).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_installer_the_bridge_and_the_server_work_together_from_a_file_to_a_list_of_tools() {
+    let Some(e) = env().await else { return };
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: node is not installed");
+        return;
+    }
+    // the server on a real port, so that the program from the installer can reach it
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = e.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let req = Request::post("/me/mcp-token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::COOKIE, &e.cookie)
+        .header(header::HOST, &host)
+        .body(Body::from(format!("csrf={}&label=e2e", e.csrf)))
+        .unwrap();
+    let (st, _, page) = send(&e.app, req).await;
+    assert_eq!(st, StatusCode::OK);
+    let link = installer_link(&page);
+    let (_, _, bytes) = send_bytes(&e.app, get(&link, Some(&e.cookie))).await;
+    let bundle = read_bundle(&bytes, e.dir.path());
+    let env = &bundle["manifest"]["server"]["mcp_config"]["env"];
+    assert_eq!(env["MCP_URL"], format!("http://{host}/mcp"));
+    let program = e.dir.path().join("index.js");
+    std::fs::write(&program, bundle["bridge"].as_str().unwrap()).unwrap();
+
+    let mut child = std::process::Command::new("node")
+        .arg(&program)
+        .env("MCP_URL", env["MCP_URL"].as_str().unwrap())
+        .env("MCP_AUTH", env["MCP_AUTH"].as_str().unwrap())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    use std::io::Write;
+    for m in [
+        request(
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-desktop", "version": "1"}}),
+        ),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        request(2, "tools/list", json!({})),
+        request(
+            3,
+            "tools/call",
+            json!({"name": "list_repositories", "arguments": {}}),
+        ),
+    ] {
+        writeln!(stdin, "{m}").unwrap();
+    }
+    drop(stdin);
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    let answers: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by = |id: i64| {
+        answers
+            .iter()
+            .find(|a| a["id"] == id)
+            .unwrap_or_else(|| panic!("no answer {id}: {answers:?}"))
+    };
+    assert_eq!(by(1)["result"]["serverInfo"]["name"], "tasklane");
+    let names: Vec<&str> = by(2)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 6);
+    assert!(names.contains(&"create_ticket") && names.contains(&"list_tickets"));
+    let repos = by(3)["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(repos.contains("org/repo"), "{repos}");
+    assert_eq!(answers.len(), 3, "the notification got no answer");
+}
+
+#[tokio::test]
+async fn every_call_of_a_tool_is_in_the_audit_log_under_the_persons_name_and_the_owner_sees_the_count(
+) {
+    let Some(e) = env().await else { return };
+    let (alice_id, alice) = person(&e, "github", "alice", "member").await;
+    call(&e, &alice, "list_repositories", json!({})).await;
+    call(&e, &alice, "list_repositories", json!({})).await;
+    let (bad, _) = call(&e, &alice, "get_ticket", json!({})).await;
+    assert!(bad);
+    // a tool that does not exist is not a call
+    let (_, _, text) = send(
+        &e.app,
+        rpc(
+            Some(&alice),
+            &request(1, "tools/call", json!({"name": "nothing", "arguments": {}})),
+        ),
+    )
+    .await;
+    assert!(text.contains("-32602"));
+    let rows: Vec<(String, bool)> = sqlx::query_as("SELECT detail->>'tool', (detail->>'ok')::boolean FROM audit_events WHERE action = 'mcp.call' AND actor = 'github:alice' ORDER BY id")
+        .fetch_all(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("list_repositories".to_string(), true),
+            ("list_repositories".to_string(), true),
+            ("get_ticket".to_string(), false)
+        ]
+    );
+    // what was asked is not kept
+    let detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE action = 'mcp.call' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(detail, json!({"tool": "get_ticket", "ok": false}));
+    let (_, people) = send_text(&e, get("/people", Some(&e.cookie))).await;
+    assert!(people.contains("3 calls this week"), "{people}");
+    let _ = alice_id;
+}
