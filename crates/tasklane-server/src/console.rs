@@ -218,6 +218,12 @@ fn cookie_value(headers: &HeaderMap) -> Option<String> {
         })
 }
 
+/// A session ends this many days after it was last used, so a device that is used stays signed in.
+const SESSION_IDLE_DAYS: i32 = 30;
+/// How long the browser keeps the cookie. The server decides when the session ends; this is only the
+/// longest a browser will hold a cookie (400 days), so the cookie does not end before the session.
+const COOKIE_MAX_AGE_SECS: u32 = 400 * 24 * 3600;
+
 async fn session(st: &AppState, headers: &HeaderMap) -> Option<Session> {
     let id = cookie_value(headers)?;
     if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -234,6 +240,17 @@ async fn session(st: &AppState, headers: &HeaderMap) -> Option<Session> {
     .await
     .ok()
     .flatten();
+    if row.is_some() {
+        // A session in use stays alive: the end moves forward, at most once a day per session.
+        let _ = sqlx::query(
+            "UPDATE console_sessions SET expires_at = now() + make_interval(days => $2)
+             WHERE id = $1 AND expires_at < now() + make_interval(days => $2 - 1)",
+        )
+        .bind(&id)
+        .bind(SESSION_IDLE_DAYS)
+        .execute(st.orch.pool())
+        .await;
+    }
     row.map(
         |(csrf, channel, reference, role)| match (channel, reference, role) {
             (Some(channel), Some(reference), Some(role)) => Session {
@@ -286,8 +303,8 @@ fn login_page(message: &str) -> Html<String> {
 <meta name=\"theme-color\" content=\"#03040a\"><link rel=\"icon\" href=\"/static/icon.svg\"><link rel=\"manifest\" href=\"/manifest.webmanifest\"><link rel=\"stylesheet\" href=\"/static/app.css\"></head>\
 <body><div class=\"login\"><div class=\"card\"><div class=\"logo\">{MARK_SVG}</div>\
 <h1>tasklane</h1><p class=\"muted\">Issues in, reviewed changes out. Sign in to manage it.</p>{message}\
-<form method=\"post\" action=\"/login\"><div class=\"field\"><label for=\"token\">Your token</label><input id=\"token\" type=\"password\" name=\"token\" autocomplete=\"current-password\" autofocus required></div>\
-<button class=\"btn primary\" style=\"width:100%\">Sign in</button><p class=\"hint\">The admin token is the value of TASKLANE_ADMIN_TOKEN on the server. A person signs in with the token an owner made for them under People.</p></form></div></div><script src=\"/static/app.js\" defer></script></body></html>"
+<form method=\"post\" action=\"/login\"><input type=\"text\" name=\"username\" value=\"tasklane\" autocomplete=\"username\" readonly tabindex=\"-1\" aria-hidden=\"true\" style=\"position:absolute;width:1px;height:1px;opacity:0;pointer-events:none\"><div class=\"field\"><label for=\"token\">Your token</label><input id=\"token\" type=\"password\" name=\"token\" autocomplete=\"current-password\" autofocus required></div>\
+<button class=\"btn primary\" style=\"width:100%\">Sign in</button><p class=\"hint\">The admin token is the value of TASKLANE_ADMIN_TOKEN on the server. A person signs in with the token an owner made for them under People. This device stays signed in until it has not been used for 30 days; let the browser save the token and you do not need to keep it anywhere else.</p></form></div></div><script src=\"/static/app.js\" defer></script></body></html>"
     ))
 }
 
@@ -422,10 +439,11 @@ async fn login(
         .unwrap_or_else(|e| e.into_inner())
         .right(&client);
     let (id, csrf) = (random_hex(), random_hex());
-    if sqlx::query("INSERT INTO console_sessions (id, csrf, expires_at, principal_id) VALUES ($1, $2, now() + interval '8 hours', $3)")
+    if sqlx::query("INSERT INTO console_sessions (id, csrf, expires_at, principal_id) VALUES ($1, $2, now() + make_interval(days => $4), $3)")
         .bind(&id)
         .bind(&csrf)
         .bind(person)
+        .bind(SESSION_IDLE_DAYS)
         .execute(st.orch.pool())
         .await
         .is_err()
@@ -438,7 +456,9 @@ async fn login(
         [
             (
                 SET_COOKIE,
-                format!("tl={id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=28800{secure}"),
+                format!(
+                    "tl={id}; HttpOnly; SameSite=Lax; Path=/; Max-Age={COOKIE_MAX_AGE_SECS}{secure}"
+                ),
             ),
             (LOCATION, "/".to_string()),
         ],

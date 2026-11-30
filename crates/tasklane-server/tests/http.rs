@@ -641,6 +641,79 @@ async fn signing_out_ends_the_session_on_the_server_and_expired_sessions_stop_wo
 }
 
 #[tokio::test]
+async fn a_session_in_use_stays_alive_and_the_browser_can_save_the_token() {
+    let Some(e) = env().await else { return };
+    // The form names a user, so a password manager offers to keep the token, and the extra field
+    // does not get in the way of signing in.
+    let (_, _, page) = send(&e.app, get("/login", None)).await;
+    assert!(page.contains("autocomplete=\"username\""), "{page}");
+    assert!(page.contains("autocomplete=\"current-password\""));
+    let (st, h, _) = send(
+        &e.app,
+        form(
+            "/login",
+            format!("username=tasklane&token={ADMIN}"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    // The browser keeps the cookie for as long as it will; the server decides when the session ends.
+    let set = h[header::SET_COOKIE].to_str().unwrap().to_string();
+    assert!(set.contains("Max-Age=34560000"), "{set}");
+    assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax"));
+
+    let id = e.cookie.trim_start_matches("tl=").to_string();
+    let days_left = || async {
+        sqlx::query_scalar::<_, f64>(
+            "SELECT (extract(epoch FROM expires_at - now()) / 86400)::float8 FROM console_sessions WHERE id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap()
+    };
+    let fresh = days_left().await;
+    assert!((29.9..30.1).contains(&fresh), "{fresh}");
+    // two days from its end, one page view moves the end back to thirty days
+    sqlx::query("UPDATE console_sessions SET expires_at = now() + interval '2 days' WHERE id = $1")
+        .bind(&id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&e.app, get("/", Some(e.cookie.clone()))).await.0,
+        StatusCode::OK
+    );
+    let renewed = days_left().await;
+    assert!((29.9..30.1).contains(&renewed), "{renewed}");
+    // renewed less than a day ago: left alone, so a page view is not a write every time
+    sqlx::query(
+        "UPDATE console_sessions SET expires_at = now() + interval '29 days 12 hours' WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    send(&e.app, get("/", Some(e.cookie.clone()))).await;
+    let untouched = days_left().await;
+    assert!((29.4..29.6).contains(&untouched), "{untouched}");
+    // a session nobody used for that long is over, and using the dead cookie does not revive it
+    sqlx::query(
+        "UPDATE console_sessions SET expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        send(&e.app, get("/", Some(e.cookie.clone()))).await.0,
+        StatusCode::SEE_OTHER
+    );
+    assert!(days_left().await < 0.0);
+}
+
+#[tokio::test]
 async fn five_wrong_tokens_lock_sign_in_for_a_while() {
     let Some(e) = env().await else { return };
     for _ in 0..5 {
