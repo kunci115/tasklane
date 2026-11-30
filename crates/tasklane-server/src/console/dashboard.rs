@@ -227,7 +227,7 @@ pub async fn home(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
     let mut b = head(
         "Overview",
         "<span class=\"live-dot\"></span>Live. This page updates by itself.",
-        "<a class=\"btn\" href=\"/tickets\">All tickets</a>",
+        "<a class=\"btn\" href=\"/tickets\">Open tickets</a>",
     );
     if !setup.complete() {
         b.push_str(&format!(

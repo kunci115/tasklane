@@ -160,7 +160,10 @@ pub fn state_info(state: &str) -> (&'static str, &'static str) {
         "merged" => ("Merged", "ok"),
         "failed" => ("Failed", "bad"),
         "stopped" => ("Stopped", "warn"),
-        "closed_stale" | "closed_duplicate" | "closed_rejected" | "closed_done" => ("Closed", ""),
+        "closed_done" => ("Closed: done", ""),
+        "closed_rejected" => ("Closed by a person", ""),
+        "closed_duplicate" => ("Closed: duplicate", ""),
+        "closed_stale" => ("Closed: nobody answered", ""),
         _ => ("Unknown", ""),
     }
 }

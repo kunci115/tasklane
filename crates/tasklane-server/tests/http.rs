@@ -884,12 +884,74 @@ async fn the_ticket_list_filters_by_view_and_searches_without_trusting_the_query
     let Some(e) = env().await else { return };
     seed_ticket(&e, "1", "Printing fails", "failed", 1).await;
     seed_ticket(&e, "2", "Footer typo", "merged", 1).await;
-    let (_, _, all) = send(&e.app, get("/tickets", Some(e.cookie.clone()))).await;
-    assert!(all.contains("Printing fails") && all.contains("Footer typo"));
+    seed_ticket(&e, "3", "Wrong total", "closed_rejected", 2).await;
+    // without a choice the list holds what is still open: a merged or closed ticket has left it
+    let (_, _, open) = send(&e.app, get("/tickets", Some(e.cookie.clone()))).await;
+    assert!(open.contains("Printing fails"), "{open}");
+    assert!(
+        !open.contains("Footer typo") && !open.contains("Wrong total"),
+        "{open}"
+    );
+    // every tab says how many tickets it holds
+    for tab in [
+        "view=open\">Open (1)<",
+        "view=you\">Needs you (1)<",
+        "view=working\">In progress (0)<",
+        "view=failed\">Failed (1)<",
+        "view=done\">Done (2)<",
+        "view=all\">All (3)<",
+    ] {
+        assert!(open.contains(tab), "{tab}: {open}");
+    }
+    let (_, _, all) = send(&e.app, get("/tickets?view=all", Some(e.cookie.clone()))).await;
+    assert!(
+        all.contains("Printing fails")
+            && all.contains("Footer typo")
+            && all.contains("Wrong total")
+    );
+    // a closed ticket says how it closed, and shows no level: nobody decides on it any more
+    let (_, _, done) = send(&e.app, get("/tickets?view=done", Some(e.cookie.clone()))).await;
+    assert!(
+        done.contains("Footer typo")
+            && done.contains("Wrong total")
+            && !done.contains("Printing fails")
+    );
+    assert!(
+        done.contains("Closed by a person") && !done.contains(">L2<"),
+        "{done}"
+    );
+    // a view that does not exist is the open list
+    let (_, _, odd) = send(
+        &e.app,
+        get("/tickets?view=nonsense", Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(odd.contains("Printing fails") && !odd.contains("Footer typo"));
     let (_, _, failed) = send(&e.app, get("/tickets?view=failed", Some(e.cookie.clone()))).await;
     assert!(failed.contains("Printing fails") && !failed.contains("Footer typo"));
-    let (_, _, found) = send(&e.app, get("/tickets?q=footer", Some(e.cookie.clone()))).await;
+    // a search of the open list says where the ticket is when it is finished
+    let (_, _, missed) = send(&e.app, get("/tickets?q=footer", Some(e.cookie.clone()))).await;
+    assert!(!missed.contains("Footer typo"));
+    assert!(
+        missed.contains("href=\"/tickets?view=all&q=footer\">1 in All</a>"),
+        "{missed}"
+    );
+    let (_, _, found) = send(
+        &e.app,
+        get("/tickets?view=all&q=footer", Some(e.cookie.clone())),
+    )
+    .await;
     assert!(found.contains("Footer typo") && !found.contains("Printing fails"));
+    // with nothing open the page says where the tickets went
+    sqlx::query("UPDATE tickets SET state = 'closed_done' WHERE state = 'failed'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, none) = send(&e.app, get("/tickets", Some(e.cookie.clone()))).await;
+    assert!(
+        none.contains("Nothing is open.") && none.contains("href=\"/tickets?view=done\">Done</a>"),
+        "{none}"
+    );
     let (st, _, evil) = send(
         &e.app,
         get(
@@ -930,7 +992,7 @@ async fn the_ticket_list_can_show_one_repository_and_keeps_that_choice() {
     let id = |name: &str| ids.iter().find(|(n, _)| n == name).unwrap().1;
     let (repo, watched) = (id("org/repo"), id("org/watched"));
 
-    let (_, _, all) = send(&e.app, get("/tickets", Some(e.cookie.clone()))).await;
+    let (_, _, all) = send(&e.app, get("/tickets?view=all", Some(e.cookie.clone()))).await;
     assert!(all.contains("Printing fails") && all.contains("Slow export"));
     assert!(all.contains("All repositories (3)"), "{all}");
     assert!(all.contains(&format!("<option value=\"{repo}\">repo (2)</option>")));
@@ -3892,13 +3954,13 @@ async fn each_person_manages_only_their_own_model_account() {
 async fn tickets_of_an_archived_repository_leave_the_lists_but_not_the_database() {
     let Some(e) = env().await else { return };
     let id = seed_ticket(&e, "7", "Old account work", "merged", 1).await;
-    let (_, _, before) = send(&e.app, get("/tickets", Some(e.cookie.clone()))).await;
+    let (_, _, before) = send(&e.app, get("/tickets?view=all", Some(e.cookie.clone()))).await;
     assert!(before.contains("Old account work"));
     sqlx::query("UPDATE services SET archived = true WHERE external_id = 'org/repo'")
         .execute(&e.pool)
         .await
         .unwrap();
-    let (_, _, after) = send(&e.app, get("/tickets", Some(e.cookie.clone()))).await;
+    let (_, _, after) = send(&e.app, get("/tickets?view=all", Some(e.cookie.clone()))).await;
     assert!(!after.contains("Old account work"));
     let (_, _, home) = send(&e.app, get("/", Some(e.cookie.clone()))).await;
     assert!(!home.contains("Old account work"));

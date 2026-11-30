@@ -604,7 +604,7 @@ pub async fn detail(
             head(
                 "Not found",
                 "",
-                "<a class=\"btn\" href=\"/tickets\">All tickets</a>"
+                "<a class=\"btn\" href=\"/tickets\">Open tickets</a>"
             ),
             empty("search", "There is no such ticket.")
         );
@@ -780,6 +780,51 @@ pub struct ListQuery {
 
 const PER_PAGE: u32 = 25;
 
+/// The states a view of the list shows; none means every state.
+fn view_states(view: &str) -> &'static [&'static str] {
+    match view {
+        "open" => &[
+            "new",
+            "needs_info",
+            "duplicate_proposed",
+            "triaged",
+            "awaiting_approval",
+            "queued",
+            "developing",
+            "rescoring",
+            "pr_open",
+            "ci_running",
+            "reviewing",
+            "merge_ready",
+            "failed",
+            "stopped",
+        ],
+        "you" => &["awaiting_approval", "failed", "duplicate_proposed"],
+        "working" => &[
+            "new",
+            "needs_info",
+            "duplicate_proposed",
+            "triaged",
+            "queued",
+            "developing",
+            "rescoring",
+            "pr_open",
+            "ci_running",
+            "reviewing",
+            "merge_ready",
+        ],
+        "done" => &[
+            "merged",
+            "closed_done",
+            "closed_stale",
+            "closed_duplicate",
+            "closed_rejected",
+        ],
+        "failed" => &["failed"],
+        _ => &[],
+    }
+}
+
 /// The repositories that have tickets, each with its number of tickets in the chosen view.
 async fn repos_with_tickets(st: &AppState, states: &[String]) -> Vec<(i64, String, i64)> {
     sqlx::query_as(
@@ -818,32 +863,13 @@ pub async fn list(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let view = q.view.as_deref().unwrap_or("all");
-    let states: &[&str] = match view {
-        "you" => &["awaiting_approval", "failed", "duplicate_proposed"],
-        "working" => &[
-            "new",
-            "needs_info",
-            "duplicate_proposed",
-            "triaged",
-            "queued",
-            "developing",
-            "rescoring",
-            "pr_open",
-            "ci_running",
-            "reviewing",
-            "merge_ready",
-        ],
-        "done" => &[
-            "merged",
-            "closed_done",
-            "closed_stale",
-            "closed_duplicate",
-            "closed_rejected",
-        ],
-        "failed" => &["failed"],
-        _ => &[],
-    };
+    // Without a choice the list shows what is still open: a ticket that is merged or closed has left it.
+    let view = q
+        .view
+        .as_deref()
+        .filter(|v| matches!(*v, "all" | "you" | "working" | "done" | "failed"))
+        .unwrap_or("open");
+    let states = view_states(view);
     let needle =
         q.q.as_deref()
             .map(str::trim)
@@ -889,26 +915,56 @@ pub async fn list(
     .unwrap_or_default();
     // the chosen repository stays chosen across the tabs and the pages
     let repo_arg = repo.map(|id| format!("&repo={id}")).unwrap_or_default();
+    // each tab says how many tickets it holds, so an empty one need not be opened to find out
+    let by_state: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT t.state, count(*) FROM tickets t JOIN services s ON s.id = t.service_id
+         WHERE NOT s.archived AND ($1::bigint IS NULL OR s.id = $1) GROUP BY t.state",
+    )
+    .bind(repo)
+    .fetch_all(st.orch.pool())
+    .await
+    .unwrap_or_default();
+    let held = |key: &str| -> i64 {
+        let states = view_states(key);
+        by_state
+            .iter()
+            .filter(|(s, _)| states.is_empty() || states.contains(&s.as_str()))
+            .map(|(_, n)| n)
+            .sum()
+    };
     let tab = |key: &str, label: &str| {
         format!(
-            "<a class=\"btn small{}\" href=\"/tickets?view={key}{repo_arg}\">{label}</a>",
-            if key == view { " primary" } else { "" }
+            "<a class=\"btn small{}\" href=\"/tickets?view={key}{repo_arg}\">{label} ({})</a>",
+            if key == view { " primary" } else { "" },
+            held(key)
         )
     };
     let chosen = repo.and_then(|id| repos.iter().find(|(r, _, _)| *r == id));
     let mut b = head(
         "Tickets",
-        &match chosen {
-            Some((_, name, _)) => format!("The issues of {}.", esc(name)),
-            None => "Every issue tasklane picked up.".to_string(),
-        },
         &format!(
-            "{}{}{}{}{}",
-            tab("all", "All"),
+            "{} {}",
+            match chosen {
+                Some((_, name, _)) => format!("The issues of {}.", esc(name)),
+                None => "Every issue tasklane picked up.".to_string(),
+            },
+            match view {
+                "open" => "Open: still in work or waiting for a person. A ticket that is merged or closed moves to Done.",
+                "you" => "Needs you: these wait for a person's decision.",
+                "working" => "In progress: tasklane is working on these.",
+                "done" => "Done: merged or closed. Nothing more happens to these.",
+                "failed" => "Failed: these stopped and wait for Try again or Close it.",
+                _ => "All: open and finished together.",
+            }
+        ),
+        &format!(
+            "{}{}{}{}{}{}",
+            tab("open", "Open"),
             tab("you", "Needs you"),
             tab("working", "In progress"),
+            tab("failed", "Failed"),
             tab("done", "Done"),
-            tab("failed", "Failed")
+            tab("all", "All")
         ),
     );
     // The choice of repository is offered once there is more than one to choose from. It applies as
@@ -936,9 +992,39 @@ pub async fn list(
         icon("search")
     ));
     if rows.is_empty() {
+        let search = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let text = match (search, view) {
+            (Some(s), v) if v != "all" => {
+                // a search of one tab says so when the ticket is in another
+                let elsewhere: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM tickets t JOIN services s ON s.id = t.service_id
+                     WHERE NOT s.archived AND ($1::bigint IS NULL OR s.id = $1)
+                       AND (t.title ILIKE $2 OR t.external_ref ILIKE $2 OR s.external_id ILIKE $2)",
+                )
+                .bind(repo)
+                .bind(needle.as_deref())
+                .fetch_one(st.orch.pool())
+                .await
+                .unwrap_or(0);
+                if elsewhere > 0 {
+                    format!(
+                        "No tickets match in this list. <a href=\"/tickets?view=all{repo_arg}&q={}\">{elsewhere} in All</a>.",
+                        url_encode(s)
+                    )
+                } else {
+                    "No tickets match.".to_string()
+                }
+            }
+            (Some(_), _) => "No tickets match.".to_string(),
+            (None, "open") if held("done") > 0 => format!(
+                "Nothing is open. The tickets that are merged or closed are under <a href=\"/tickets?view=done{repo_arg}\">Done</a>."
+            ),
+            (None, "open") => "Nothing is open.".to_string(),
+            (None, _) => "No tickets in this list.".to_string(),
+        };
         b.push_str(&format!(
             "<div class=\"card\">{}</div>",
-            empty("list", "No tickets match.")
+            empty("list", &text)
         ));
     } else {
         // with one repository chosen, its name on every row says nothing
@@ -950,6 +1036,13 @@ pub async fn list(
             let id: i64 = r.get("id");
             let title: String = r.get("title");
             let ext: String = r.get("external_ref");
+            let state: String = r.get("state");
+            // on a finished ticket nobody decides anything any more, so its level is left out
+            let level = if view_states("done").contains(&state.as_str()) {
+                String::new()
+            } else {
+                level_pill(r.get("level"))
+            };
             let repo_cell = if chosen.is_some() {
                 String::new()
             } else {
@@ -960,8 +1053,8 @@ pub async fn list(
                 "<tr><td><a href=\"/tickets/{id}\"><strong>{}</strong></a> <span class=\"muted\">#{}</span></td>{repo_cell}<td>{}</td><td>{}</td><td class=\"muted nw\">{}</td></tr>",
                 if title.is_empty() { "(no title)".to_string() } else { esc(&title) },
                 esc(&ext),
-                state_pill(&r.get::<String, _>("state")),
-                level_pill(r.get("level")),
+                state_pill(&state),
+                level,
                 ago(r.get("secs"))
             ));
         }
