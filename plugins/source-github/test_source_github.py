@@ -311,6 +311,33 @@ class Reading(Base):
         self.assertEqual((r["head_sha"], r["state"]), ("abc", "pending"))
         self.assertEqual(r["checks"], [{"name": "ci", "state": "success"}, {"name": "lint", "state": "pending"}])
 
+    def test_get_checks_counts_only_the_newest_run_of_each_check(self):
+        # the same commit was run three times: two failures, then a pass (workflow run again by a person)
+        run = lambda i, when, conclusion, name="tests", app="github-actions": {
+            "id": i, "name": name, "status": "completed", "conclusion": conclusion,
+            "started_at": when, "app": {"slug": app}}
+        self.fake.routes[("GET", "/repos/acme/one/pulls/3")] = (200, {}, {"head": {"sha": "abc"}})
+        self.fake.routes[("GET", "/repos/acme/one/commits/abc/check-runs")] = (200, {}, {"check_runs": [
+            run(3, "2026-11-18T06:15:00Z", "success"),
+            run(1, "2026-11-18T05:39:00Z", "failure"),
+            run(2, "2026-11-18T06:11:00Z", "failure"),
+            run(4, "2026-11-18T06:16:00Z", "success", name="lint")]})
+        self.fake.routes[("GET", "/repos/acme/one/commits/abc/status")] = (200, {}, {"statuses": []})
+        r = self.ok("get_checks", {"service": "acme/one", "pr": "3"})
+        self.assertEqual(r["state"], "success")
+        self.assertEqual(r["checks"], [{"name": "tests", "state": "success"}, {"name": "lint", "state": "success"}])
+        # the other way round: a pass that a newer run replaced with a failure still fails
+        self.fake.routes[("GET", "/repos/acme/one/commits/abc/check-runs")] = (200, {}, {"check_runs": [
+            run(1, "2026-11-18T05:39:00Z", "success"), run(2, "2026-11-18T06:11:00Z", "failure")]})
+        r = self.ok("get_checks", {"service": "acme/one", "pr": "3"})
+        self.assertEqual((r["state"], len(r["checks"])), ("failure", 1))
+        # one name from two different apps is two checks
+        self.fake.routes[("GET", "/repos/acme/one/commits/abc/check-runs")] = (200, {}, {"check_runs": [
+            run(1, "2026-11-18T05:39:00Z", "failure", app="other-ci"),
+            run(2, "2026-11-18T06:11:00Z", "success")]})
+        r = self.ok("get_checks", {"service": "acme/one", "pr": "3"})
+        self.assertEqual((r["state"], len(r["checks"])), ("failure", 2))
+
     def test_get_checks_reports_why_a_check_failed(self):
         self.fake.routes[("GET", "/repos/acme/one/pulls/3")] = (200, {}, {"head": {"sha": "abc"}})
         self.fake.routes[("GET", "/repos/acme/one/commits/abc/check-runs")] = (200, {}, {"check_runs": [

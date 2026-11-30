@@ -1063,12 +1063,27 @@ def job_log_tail(svc, job_id):
         return ""
 
 
+def latest_runs(runs):
+    """Only the newest run of each check. One commit can hold several generations of the same check (a
+    workflow run again, or a failed job run again); GitHub lists them all, and an old failure that a later
+    run replaced must not count. Checks of the same name from different apps stay apart."""
+    newest, order = {}, []
+    for c in runs:
+        key = (c.get("name", ""), (c.get("app") or {}).get("slug", ""))
+        if key not in newest:
+            order.append(key)
+        elif (newest[key].get("started_at") or "", newest[key].get("id") or 0) >= (c.get("started_at") or "", c.get("id") or 0):
+            continue
+        newest[key] = c
+    return [newest[k] for k in order]
+
+
 def op_get_checks(params):
     svc, pr = p_service(params), p_num(params, "pr")
     sha = ((app_api("GET", f"/repos/{svc}/pulls/{pr}").data or {}).get("head") or {}).get("sha")
     if not sha:
         raise PluginError("transient", "pull request has no head sha")
-    runs = app_paginate(f"/repos/{svc}/commits/{sha}/check-runs?per_page=100", key="check_runs")
+    runs = latest_runs(app_paginate(f"/repos/{svc}/commits/{sha}/check-runs?per_page=100", key="check_runs"))
     checks = []
     logs_read, logs_refused = 0, False
     for c in runs:
