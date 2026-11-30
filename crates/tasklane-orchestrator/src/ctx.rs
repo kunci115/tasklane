@@ -70,6 +70,8 @@ pub struct Config {
     pub stale_needs_info_days: i64,
     /// Days a ticket may wait for an approval before it is closed as stale (never approved by time).
     pub stale_approval_days: i64,
+    /// The disk cleaner (docs/design/08-restart-and-disk.md): off unless the daemon turns it on.
+    pub gc: crate::gc::GcConfig,
 }
 
 impl Config {
@@ -102,6 +104,7 @@ impl Config {
             max_tokens_per_ticket: 3_000_000,
             stale_needs_info_days: 14,
             stale_approval_days: 30,
+            gc: crate::gc::GcConfig::default(),
         }
     }
 }

@@ -278,6 +278,45 @@ pub fn describe_event_full(
             "users",
             String::new(),
         ),
+        "gc.planned" => (
+            format!(
+                "Disk cleaner planned {} item{} ({})",
+                d.get("items").and_then(Value::as_u64).unwrap_or(0),
+                if d.get("items").and_then(Value::as_u64) == Some(1) {
+                    ""
+                } else {
+                    "s"
+                },
+                if d.get("execute").and_then(Value::as_bool) == Some(true) {
+                    "to delete"
+                } else {
+                    "plan only"
+                }
+            ),
+            "info",
+            "info",
+            String::new(),
+        ),
+        "gc.deleted" => (
+            format!(
+                "Disk cleaner deleted {} {}",
+                s(d, "class"),
+                esc(s(d, "ref"))
+            ),
+            "ok",
+            "info",
+            String::new(),
+        ),
+        "gc.skipped" => (
+            format!(
+                "Disk cleaner left {} alone: {}",
+                esc(s(d, "ref")),
+                esc(s(d, "why"))
+            ),
+            "warn",
+            "info",
+            String::new(),
+        ),
         "system.paused" => ("All work was paused".into(), "warn", "pause", String::new()),
         "system.resumed" => ("Work was resumed".into(), "ok", "play", String::new()),
         other => (esc(other), "", "info", String::new()),

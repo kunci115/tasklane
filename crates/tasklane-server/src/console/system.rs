@@ -226,6 +226,7 @@ pub async fn health(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         if oldest > 30 { format!("The oldest waiting job has waited {}. ", ago(oldest).replace(" ago", "")) } else { "Nothing is stuck. ".into() },
         if paused { "Work is paused." } else { "" }
     ));
+    b.push_str(&super::disk::card(&st, sess.role == "owner", &sess.csrf).await);
     // recent failures
     let rows = sqlx::query("SELECT t.id, t.title, t.external_ref, s.external_id, t.last_error, t.updated_at FROM tickets t JOIN services s ON s.id=t.service_id WHERE t.state='failed' AND NOT (s.hidden OR s.external_id = ANY($1)) ORDER BY t.updated_at DESC LIMIT 5").bind(super::repos::hidden_repos()).fetch_all(pool).await.unwrap_or_default();
     if !rows.is_empty() {

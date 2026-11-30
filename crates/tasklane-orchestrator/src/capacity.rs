@@ -4,6 +4,7 @@
 //! `TASKLANE_MIN_FREE_DISK_GB`); zero turns a check off, and a figure that cannot be read counts as room.
 
 use crate::ctx::Config;
+use crate::gc::{DiskState, GcMode};
 
 /// `MemAvailable` from the text of `/proc/meminfo`, in MB.
 fn mem_available_mb(meminfo: &str) -> Option<u64> {
@@ -55,6 +56,26 @@ pub(crate) fn shortfall(cfg: &Config) -> Option<String> {
             }
         }
     }
+    // The cleaner's hard watermark holds new runs too, before the old fixed floor is reached. The state is
+    // remembered with a margin (hysteresis), so runs do not start and stop around the line.
+    if cfg.gc.mode != GcMode::Off {
+        let path = cfg
+            .gc
+            .df_path
+            .clone()
+            .unwrap_or_else(|| cfg.data_dir.clone());
+        if let Some(free) = crate::gc::disk::free_bytes_blocking(&path) {
+            let state = cfg.gc.live.observe(free, &cfg.gc.marks);
+            if state >= DiskState::Hard {
+                return Some(format!(
+                    "only {} GB of disk is free, which is the {} watermark (runs wait until {} GB are free)",
+                    free / 1_000_000_000,
+                    state.as_str(),
+                    (cfg.gc.marks.hard + cfg.gc.marks.hysteresis) / 1_000_000_000
+                ));
+            }
+        }
+    }
     None
 }
 
@@ -81,5 +102,31 @@ mod tests {
         cfg.min_free_mem_mb = 0;
         cfg.min_free_disk_gb = u64::MAX;
         assert!(shortfall(&cfg).unwrap().contains("disk"));
+    }
+
+    #[test]
+    fn the_cleaners_hard_watermark_holds_runs_and_off_does_not() {
+        use crate::gc::Marks;
+        let mut cfg = Config::new("t", std::env::temp_dir());
+        // every disk is "below" a hard mark of u64::MAX
+        cfg.gc.marks = Marks {
+            soft: u64::MAX,
+            hard: u64::MAX,
+            critical: 0,
+            hysteresis: 0,
+        };
+        assert_eq!(shortfall(&cfg), None, "off by default");
+        cfg.gc.mode = GcMode::Dry;
+        assert!(shortfall(&cfg).unwrap().contains("hard watermark"));
+        assert_eq!(cfg.gc.live.state(), DiskState::Hard);
+        // a disk with room is not held
+        cfg.gc.marks = Marks {
+            soft: 2,
+            hard: 1,
+            critical: 0,
+            hysteresis: 0,
+        };
+        cfg.gc.live = Default::default();
+        assert_eq!(shortfall(&cfg), None);
     }
 }

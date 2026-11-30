@@ -82,11 +82,15 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     cfg.attribution = s.attribution;
     cfg.cleanup_ended = s.cleanup_ended;
     cfg.watch_failed = s.watch_failed;
+    cfg.gc = tasklane_orchestrator::gc::GcConfig::from_vars(&std::env::vars().collect())?;
     // what the console connected (an App, the agent's key and isolation) is added to what the environment says
     let connections_rev = connections::revision(&pool).await;
     let gh: Option<connections::GithubConn> = connections::get(&pool, "github").await;
     let agent: connections::AgentSettings =
         connections::get(&pool, "agent").await.unwrap_or_default();
+    if !agent.image.is_empty() {
+        cfg.gc.policy.protect.push(agent.image.clone()); // the sandbox image set in the console is never cleaned
+    }
     let source_spec = connections::source_spec(&s.source, gh.as_ref(), &secrets);
     let engine_spec = connections::engine_spec(&s.engine, &agent, &secrets);
     let orch = Arc::new(Orchestrator::new(
@@ -99,6 +103,9 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = vec![];
+    if s.role.runs_jobs() {
+        tasks.push(orch.spawn_gc(stop_rx.clone())); // the disk cleaner; one pass at a time across daemons
+    }
     let chat_bridge = match &s.chat {
         Some(spec) if s.role.runs_jobs() => Some(Arc::new(tasklane_server::chat::ChatBridge {
             orch: orch.clone(),

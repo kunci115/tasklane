@@ -98,6 +98,7 @@ async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respons
 # HELP tasklane_model_runs_total Model runs recorded.\n# TYPE tasklane_model_runs_total counter\ntasklane_model_runs_total {runs}\n"
     ));
     out.push_str(&outcome_metrics(pool).await);
+    out.push_str(&st.orch.gc_metrics().await);
     (
         [(
             axum::http::header::CONTENT_TYPE,

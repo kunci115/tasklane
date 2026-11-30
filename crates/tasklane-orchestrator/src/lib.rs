@@ -21,6 +21,7 @@ mod ctx;
 mod deps;
 mod duplicates;
 mod feedback;
+pub mod gc;
 pub mod host;
 pub mod memory;
 mod messages;

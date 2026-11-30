@@ -1,0 +1,164 @@
+//! The Disk card on the Health page and its "Run now (plan only)" button.
+
+use std::sync::Arc;
+
+use axum::extract::{Form, State};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use tasklane_orchestrator::gc::{DiskState, GcMode, Scope};
+
+use super::ui::ago;
+use super::{csrf_ok, forbidden, guard, redirect, AppState};
+use crate::esc;
+
+/// Bytes as the card shows them: decimal units, like `df -H` and Docker.
+fn human(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1000.0 && i < UNITS.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    if i == 0 || v >= 100.0 {
+        format!("{:.0} {}", v, UNITS[i])
+    } else {
+        format!("{:.1} {}", v, UNITS[i])
+    }
+}
+
+pub(super) async fn card(st: &AppState, owner: bool, csrf: &str) -> String {
+    let s = st.orch.gc_status().await;
+    let mut h = String::from("<div class=\"card\" id=\"disk\"><h2>Disk</h2>");
+    if s.mode == GcMode::Off {
+        h.push_str(
+            "<p class=\"muted small\">The disk cleaner is off (<code>TASKLANE_GC=off</code>).",
+        );
+        if let Some(f) = s.free {
+            h.push_str(&format!(" {} free.", human(f)));
+        }
+        h.push_str("</p></div>");
+        return h;
+    }
+    let pill = match s.state {
+        DiskState::Ok => "ok",
+        DiskState::Soft => "warn",
+        DiskState::Hard | DiskState::Critical => "bad",
+    };
+    h.push_str(&format!(
+        "<div class=\"grid g3\"><div class=\"stat\"><span class=\"n\">{}</span><span class=\"l\">free</span></div>\
+<div class=\"stat\"><span class=\"n\"><span class=\"pill {pill}\">{}</span></span><span class=\"l\">state (soft {}, hard {}, critical {})</span></div>\
+<div class=\"stat\"><span class=\"n\">{}</span><span class=\"l\">cleaner</span></div></div>",
+        s.free.map(human).unwrap_or_else(|| "?".into()),
+        s.state.as_str(),
+        human(s.marks.soft),
+        human(s.marks.hard),
+        human(s.marks.critical),
+        if s.mode == GcMode::On { "deleting" } else { "planning only" },
+    ));
+    match &s.last {
+        None => h.push_str("<p class=\"muted small\" style=\"margin-top:.8rem\">No pass has run yet. The first one starts a minute after the daemon.</p>"),
+        Some(l) => {
+            let r = &l.report;
+            h.push_str(&format!(
+                "<table style=\"margin-top:.8rem\"><thead><tr><th>Class</th><th>Holds</th><th>Planned to remove</th></tr></thead><tbody>\
+<tr><td>Images</td><td>{} ({})</td><td>{} ({})</td></tr>\
+<tr><td>Build cache</td><td>{}</td><td>{}</td></tr>\
+<tr><td>Volumes</td><td>{} ({})</td><td>{} ({})</td></tr></tbody></table>",
+                human(r.images.bytes), r.images.count,
+                human(r.images_planned.bytes), r.images_planned.count,
+                human(r.build_cache.bytes), human(r.build_cache_planned.bytes),
+                human(r.volumes.bytes), r.volumes.count,
+                human(r.volumes_planned.bytes), r.volumes_planned.count,
+            ));
+            let result = if l.status == "failed" {
+                format!("failed: {}", esc(l.error.as_deref().unwrap_or("unknown")))
+            } else if l.executed {
+                format!(
+                    "{}: {} planned, {} deleted ({}), {} skipped, {} failed",
+                    esc(&l.status), l.planned, l.deleted, human(l.deleted_bytes), l.skipped, l.failed
+                )
+            } else {
+                format!("plan only: {} items, up to {}", l.planned, human(l.planned_bytes))
+            };
+            h.push_str(&format!(
+                "<p class=\"muted small\" style=\"margin-top:.8rem\">Last pass {} ({}, {} scope, disk {}): {}.{}</p>",
+                ago(l.secs_ago),
+                esc(&l.trigger),
+                esc(&l.scope),
+                esc(&l.state),
+                result,
+                match (l.free_before, l.free_after) {
+                    (Some(a), Some(b)) if l.executed => format!(" Free space {} to {}.", human(a), human(b)),
+                    _ => String::new(),
+                }
+            ));
+            if !s.items.is_empty() {
+                h.push_str("<div class=\"scroll\"><table><thead><tr><th>Class</th><th>What</th><th>Size</th><th>Status</th></tr></thead><tbody>");
+                for i in &s.items {
+                    h.push_str(&format!(
+                        "<tr><td>{}</td><td title=\"{}\">{}</td><td>{}</td><td>{}</td></tr>",
+                        esc(&i.class),
+                        esc(&i.reason),
+                        esc(&i.reference.chars().take(70).collect::<String>()),
+                        human(i.bytes),
+                        esc(i.error.as_deref().filter(|_| i.status != "planned").map(|e| format!("{}: {e}", i.status)).as_deref().unwrap_or(&i.status)),
+                    ));
+                }
+                h.push_str("</tbody></table></div>");
+            }
+            if !r.volumes_report_only.is_empty() {
+                h.push_str("<p class=\"muted small\" style=\"margin-top:.6rem\">Never deleted, only reported: ");
+                h.push_str(
+                    &r.volumes_report_only
+                        .iter()
+                        .take(5)
+                        .map(|(n, b, _)| format!("{} ({})", esc(n), human(*b)))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+                h.push_str(".</p>");
+            }
+        }
+    }
+    if owner {
+        h.push_str(&format!(
+            "<form method=\"post\" action=\"/health/gc/plan\" style=\"margin-top:.8rem\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+<button class=\"btn small\" type=\"submit\">Run now (plan only)</button> <span class=\"muted small\">Makes a plan of everything that could go. Deletes nothing. It takes up to a minute; reload to see it.</span></form>",
+            esc(csrf)
+        ));
+    }
+    h.push_str("</div>");
+    h
+}
+
+#[derive(Deserialize)]
+pub(super) struct PlanForm {
+    csrf: String,
+}
+
+pub(super) async fn plan_now(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(f): Form<PlanForm>,
+) -> Response {
+    let sess = match guard(&st, &headers).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if sess.role != "owner" || !csrf_ok(&st, &headers, &f.csrf).await {
+        return forbidden();
+    }
+    let orch = st.orch.clone();
+    let actor = format!("console:{}", sess.reference);
+    tokio::spawn(async move {
+        if let Err(e) = orch
+            .gc_pass(Some(Scope::All), "manual", &actor, true, None)
+            .await
+        {
+            eprintln!("gc: {e}");
+        }
+    });
+    redirect("/health#disk").into_response()
+}

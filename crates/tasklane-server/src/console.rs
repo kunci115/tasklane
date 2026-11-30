@@ -6,6 +6,7 @@
 mod accounts;
 mod connect;
 mod dashboard;
+mod disk;
 mod knowledge;
 mod map;
 mod me;
@@ -119,6 +120,7 @@ pub fn routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/map/replay", get(map::replay))
         .route("/activity", get(system::activity))
         .route("/health", get(system::health))
+        .route("/health/gc/plan", post(disk::plan_now))
         .route("/pause", post(pause))
         .route("/resume", post(resume))
         .route("/static/app.css", get(|| async { ui::asset_css() }))
