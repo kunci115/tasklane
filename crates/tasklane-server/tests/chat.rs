@@ -282,6 +282,12 @@ async fn an_unregistered_group_gets_one_hint_with_its_id_and_nothing_else() {
         "the engine was never called"
     );
     assert_eq!(e.count("SELECT count(*) FROM tickets").await, 0);
+    // and the bot leaves the group it is not registered in, once
+    let left: Vec<String> = serde_json::from_str(
+        &std::fs::read_to_string(e.dir.path().join("state/left.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(left, vec!["-999"]);
 }
 
 #[tokio::test]

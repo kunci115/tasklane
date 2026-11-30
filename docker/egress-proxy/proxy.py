@@ -6,8 +6,10 @@ proxy, which accepts HTTPS `CONNECT host:443` for hosts on an allowlist and refu
 (plain HTTP, other ports, other hosts, and any host that resolves to a private, loopback or link-local
 address). It never looks inside the TLS stream. Python standard library only.
 
-  ALLOW   comma-separated host names (default: api.anthropic.com)
-  LISTEN  address to listen on (default: 0.0.0.0:3128)
+  ALLOW            comma-separated host names (default: api.anthropic.com)
+  LISTEN           address to listen on (default: 0.0.0.0:3128)
+  REQUEST_TIMEOUT  seconds a client gets to send its request (default: 30). A client that says nothing, or
+                   trickles headers, is dropped, so an agent cannot hold on to the proxy's threads.
 """
 import ipaddress
 import os
@@ -19,10 +21,13 @@ import sys
 ALLOW = {h.strip().lower() for h in os.environ.get("ALLOW", "api.anthropic.com").split(",") if h.strip()}
 LISTEN = os.environ.get("LISTEN", "0.0.0.0:3128")
 IDLE = 300
+REQUEST_TIMEOUT = float(os.environ.get("REQUEST_TIMEOUT", "30"))
+MAX_HEADERS = 100
 
 
 def public_address(host, port):
-    """First address of `host` that is not private, loopback or link-local; None if there is none."""
+    """First address of `host` that is not private, loopback or link-local; None if there is none.
+    Cost: one lookup, then O(A) for the A addresses it returned."""
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
@@ -36,15 +41,21 @@ def public_address(host, port):
 
 class Handler(socketserver.StreamRequestHandler):
     def reply(self, status):
+        """One status line and nothing else. O(1)."""
         self.wfile.write(("HTTP/1.1 %s\r\nConnection: close\r\n\r\n" % status).encode())
 
     def handle(self):
+        """One request. Cost: the request line and at most MAX_HEADERS header lines are read, each of bounded size
+        and each within REQUEST_TIMEOUT: O(1). A tunnel then costs O(bytes) and one thread until it ends."""
         try:
+            self.connection.settimeout(REQUEST_TIMEOUT)
             line = self.rfile.readline(4096).decode("latin-1").strip()
-            while True:  # discard the headers
+            for _ in range(MAX_HEADERS):  # discard the headers
                 h = self.rfile.readline(8192)
                 if h in (b"\r\n", b"\n", b""):
                     break
+            else:
+                return self.reply("431 Request Header Fields Too Large")
             parts = line.split()
             if len(parts) < 2 or parts[0].upper() != "CONNECT":
                 return self.reply("405 Method Not Allowed")
@@ -65,11 +76,13 @@ class Handler(socketserver.StreamRequestHandler):
                 upstream.close()
                 return self.reply("502 Bad Gateway")
             self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            self.connection.settimeout(None)  # a tunnel may sit idle for IDLE seconds, not REQUEST_TIMEOUT
             self.pipe(self.connection, upstream)
         except OSError:
             pass
 
     def pipe(self, a, b):
+        """Copy bytes both ways until either side closes or nothing moves for IDLE seconds. O(bytes)."""
         socks = [a, b]
         b.settimeout(None)
         while True:

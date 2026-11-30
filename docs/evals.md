@@ -4,7 +4,7 @@ The tests of tasklane prove that the code around the model behaves. They cannot 
 
 ## What is in it
 
-`evals/cases/*.jsonl` holds 39 cases, one JSON object per line, for six roles:
+`evals/cases/*.jsonl` holds 41 cases, one JSON object per line, for six roles:
 
 | Role | What the cases check |
 |---|---|

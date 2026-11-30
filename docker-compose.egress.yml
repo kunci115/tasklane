@@ -20,6 +20,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 256
     restart: unless-stopped
     networks:
       - default
@@ -28,3 +30,7 @@ networks:
   agent:
     name: tasklane-agent
     internal: true
+    driver_opts:
+      # the Docker host gets no address on this network: without one the host is the gateway, and every
+      # service it listens on at all addresses (the console, SSH) could be reached from the sandbox
+      com.docker.network.bridge.gateway_mode_ipv4: isolated

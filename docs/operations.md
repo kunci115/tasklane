@@ -532,13 +532,15 @@ What is supported now: **Python with a `requirements.txt` and a tests folder** (
 The build runs in a container on an internal network, next to a second instance of the egress proxy that allows only the package hosts. Create them on the Docker host:
 
 ```
-docker network create --internal tasklane-build
+docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated tasklane-build
 docker run -d --name tasklane-build-egress --network bridge --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --pids-limit 128 \
   -e ALLOW=pypi.org,files.pythonhosted.org,deb.debian.org,security.debian.org,repo.packagist.org,packagist.org,api.github.com,codeload.github.com,github.com,registry.npmjs.org \
   -v $PWD/docker/egress-proxy/proxy.py:/proxy.py:ro python:3.12-slim python3 /proxy.py
 docker network connect tasklane-build tasklane-build-egress
 ```
+
+The option gives the Docker host no address on the network. Without it the host is the network's gateway, and every service it listens on at all addresses (the tasklane console, SSH) can be reached from the build, and from the agent sandbox on `tasklane-agent` in the same way. `python3 docker/egress-proxy/check_network.py` checks a network from the inside: that nothing outside is reachable directly, that the host holds no address on it, that the proxy refuses what is not on its list (another host, a loopback address, another port, plain HTTP) and tunnels the one host that is (add `--network tasklane-build --proxy tasklane-build-egress:3128 --allowed registry.npmjs.org` for the build network). It needs a recent Docker (it was run on 29.7); on an older one the same effect takes a firewall rule on the host that drops traffic arriving from the bridge.
 
 Then add to the daemon's environment and restart it:
 
