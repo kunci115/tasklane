@@ -20,6 +20,7 @@ pub struct ListQuery {
     page: Option<u32>,
     per: Option<u32>,
     archived: Option<String>,
+    hidden: Option<String>,
 }
 
 /// `%`, `_` and `\` mean something in a LIKE pattern; the search text is meant literally.
@@ -55,11 +56,14 @@ pub async fn page(
     let pattern = format!("%{}%", like_literal(&q));
     // repositories the source no longer lists (account switched, access removed) stay out of sight
     let show_archived = lq.archived.as_deref() == Some("1");
+    // repositories a person hid stay out of the list until asked for
+    let show_hidden = lq.hidden.as_deref() == Some("1");
     // how many repositories each mode has, for the filter tabs (they follow the search text)
     let mut counts = std::collections::HashMap::new();
-    for r in sqlx::query("SELECT mode, count(*) AS n FROM services WHERE external_id ILIKE $1 ESCAPE '\\' AND ($2 OR NOT archived) GROUP BY mode")
+    for r in sqlx::query("SELECT mode, count(*) AS n FROM services WHERE external_id ILIKE $1 ESCAPE '\\' AND ($2 OR NOT archived) AND ($3 OR NOT hidden) GROUP BY mode")
         .bind(&pattern)
         .bind(show_archived)
+        .bind(show_hidden)
         .fetch_all(st.orch.pool())
         .await
         .unwrap_or_default()
@@ -75,7 +79,7 @@ pub async fn page(
     let pages = ((total + per as i64 - 1) / per as i64).max(1) as u32;
     let page = lq.page.unwrap_or(1).clamp(1, pages);
     let rows = sqlx::query(
-        "SELECT s.id, s.external_id, s.mode, s.archived, s.facts, s.agent_profile, s.owner_state, s.owner_name,
+        "SELECT s.id, s.external_id, s.mode, s.archived, s.hidden, s.facts, s.agent_profile, s.owner_state, s.owner_name,
                 (SELECT count(*) FROM tickets t WHERE t.service_id = s.id AND t.state NOT LIKE 'closed_%' AND t.state <> 'merged') AS open,
                 (SELECT count(*) FROM tickets t WHERE t.service_id = s.id AND t.state = 'merged') AS merged,
                 (SELECT count(*) FROM tickets t WHERE t.service_id = s.id AND (t.state IN ('awaiting_approval','failed') OR (t.state = 'merged' AND t.remaining IS NOT NULL))) AS attention,
@@ -84,7 +88,7 @@ pub async fn page(
                    FROM runs r JOIN jobs j ON j.id = r.job_id JOIN tickets t ON t.id = j.ticket_id
                   WHERE t.service_id = s.id AND r.started_at > now() - interval '30 days') AS tokens
          FROM services s
-         WHERE s.external_id ILIKE $1 ESCAPE '\\' AND ($2 = 'all' OR s.mode = $2) AND ($5 OR NOT s.archived)
+         WHERE s.external_id ILIKE $1 ESCAPE '\\' AND ($2 = 'all' OR s.mode = $2) AND ($5 OR NOT s.archived) AND ($6 OR NOT s.hidden)
          ORDER BY s.archived, s.external_id LIMIT $3 OFFSET $4",
     )
     .bind(&pattern)
@@ -92,6 +96,7 @@ pub async fn page(
     .bind(per as i64)
     .bind((page as i64 - 1) * per as i64)
     .bind(show_archived)
+    .bind(show_hidden)
     .fetch_all(st.orch.pool())
     .await
     .unwrap_or_default();
@@ -109,6 +114,9 @@ pub async fn page(
         }
         if show_archived {
             v.push("archived=1".to_string());
+        }
+        if show_hidden {
+            v.push("hidden=1".to_string());
         }
         v.join("&")
     };
@@ -139,6 +147,9 @@ pub async fn page(
     if show_archived {
         hidden.push_str("<input type=\"hidden\" name=\"archived\" value=\"1\">");
     }
+    if show_hidden {
+        hidden.push_str("<input type=\"hidden\" name=\"hidden\" value=\"1\">");
+    }
     let mut links = String::new();
     if !q.is_empty() {
         links.push_str("<a class=\"btn ghost\" href=\"/services\">Clear</a>");
@@ -147,6 +158,11 @@ pub async fn page(
         "<a class=\"btn ghost\" href=\"/services\">Hide archived</a>"
     } else {
         "<a class=\"btn ghost\" href=\"/services?archived=1\">Show archived</a>"
+    });
+    links.push_str(if show_hidden {
+        "<a class=\"btn ghost\" href=\"/services\">Leave out hidden</a>"
+    } else {
+        "<a class=\"btn ghost\" href=\"/services?hidden=1\">Show hidden</a>"
     });
     let mut b = head(
         "Repositories",
@@ -212,6 +228,12 @@ pub async fn page(
         let name: String = r.get("external_id");
         let mode: String = r.get("mode");
         let archived: bool = r.get("archived");
+        let is_hidden: bool = r.get("hidden");
+        let status_pills = [(archived, "archived"), (is_hidden, "hidden")]
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, w)| format!("<span class=\"pill\">{w}</span>"))
+            .collect::<String>();
         let owner_state: String = r.get("owner_state");
         let owner_name: Option<String> = r.get("owner_name");
         let facts: Value = r.get("facts");
@@ -327,7 +349,7 @@ pub async fn page(
 <div class=\"field\"><label for=\"md{id}\">Model</label><input id=\"md{id}\" type=\"text\" name=\"model\" maxlength=\"100\" value=\"{}\" placeholder=\"account default\"><div class=\"hint\">Empty uses the default of the connected Claude account, which can change. Set a name such as claude-sonnet-5-5 to pin it. The ticket page shows the model each run reported.</div></div>\
 <button class=\"btn primary small\">Save</button></form>{}</details></div>",
             if link.is_empty() { esc(&name) } else { format!("<a href=\"{}\" target=\"_blank\" rel=\"noopener\">{} {}</a>", esc(&link), esc(&name), icon("external")) },
-            if archived { "<span class=\"pill\">archived</span>" } else { "" },
+            status_pills,
             if private { "<span class=\"pill\">private</span>" } else { "<span class=\"pill warn\" title=\"Anyone can open issues on a public repository\">public</span>" },
             if lang.is_empty() { String::new() } else { format!("<span class=\"pill info\">{}</span>", esc(lang)) },
             if attention > 0 { format!("<span class=\"pill warn\">{attention} need you</span>") } else { String::new() },
@@ -336,10 +358,18 @@ pub async fn page(
             seg("triage"),
             seg("full"),
             notice_html,
-            if archived || mode == "watch" {
-                String::new()
-            } else {
-                format!("<form method=\"post\" action=\"/services/{id}/import\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"ret\" value=\"{here}\"><button class=\"btn small\" title=\"Issues that were already open before tasklane was connected are not picked up on their own. This turns them into tickets.\" data-confirm=\"Turn the open issues of this repository into tickets? In triage mode the agent will comment on each.\">Import open issues</button></form>", sess.csrf)
+            {
+                let import = if archived || mode == "watch" {
+                    String::new()
+                } else {
+                    format!("<form method=\"post\" action=\"/services/{id}/import\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"ret\" value=\"{here}\"><button class=\"btn small\" title=\"Issues that were already open before tasklane was connected are not picked up on their own. This turns them into tickets.\" data-confirm=\"Turn the open issues of this repository into tickets? In triage mode the agent will comment on each.\">Import open issues</button></form>", sess.csrf)
+                };
+                let (to, label, tip) = if is_hidden {
+                    ("0", "Show in list", "Bring this repository back into the list.")
+                } else {
+                    ("1", "Hide from list", "Keep this repository out of the list. It keeps working as before.")
+                };
+                format!("{import}<form method=\"post\" action=\"/services/{id}/hide\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"ret\" value=\"{here}\"><input type=\"hidden\" name=\"hide\" value=\"{to}\"><button class=\"btn small ghost\" title=\"{tip}\">{label}</button></form>", sess.csrf)
             },
             human_tokens(tokens),
             last.map(|s| format!("<span>active {}</span>", ago(s))).unwrap_or_else(|| "<span>no activity yet</span>".into()),
@@ -505,6 +535,36 @@ pub async fn set_mode(
         let orch = st.orch.clone();
         tokio::spawn(async move { orch.release_owner(id).await });
     }
+    back(f.ret.as_deref())
+}
+
+#[derive(Deserialize)]
+pub struct HideIn {
+    csrf: String,
+    hide: String,
+    ret: Option<String>,
+}
+
+/// Keep a repository out of the list, or bring it back. Nothing else about it changes.
+pub async fn set_hidden(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<HideIn>,
+) -> Response {
+    if !csrf_ok(&st, &headers, &f.csrf).await {
+        return forbidden();
+    }
+    let hide = f.hide == "1";
+    let _ = sqlx::query("UPDATE services SET hidden = $2 WHERE id = $1")
+        .bind(id)
+        .bind(hide)
+        .execute(st.orch.pool())
+        .await;
+    let _ = sqlx::query("INSERT INTO audit_events (actor, action, detail) VALUES ('console:admin', 'service.hidden', $1)")
+        .bind(json!({"service_id": id, "hidden": hide}))
+        .execute(st.orch.pool())
+        .await;
     back(f.ret.as_deref())
 }
 

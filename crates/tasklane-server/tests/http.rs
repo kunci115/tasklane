@@ -2748,6 +2748,55 @@ async fn repositories_the_source_no_longer_lists_are_hidden_until_asked_for() {
 }
 
 #[tokio::test]
+async fn a_repository_can_be_hidden_from_the_list_and_brought_back() {
+    let Some(e) = env().await else { return };
+    let id: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let url = format!("/services/{id}/hide");
+    let (st, _, _) = send(
+        &e.app,
+        form(&url, "csrf=nope&hide=1".into(), Some(e.cookie.clone())),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &url,
+            format!("csrf={}&hide=1", e.csrf),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert!(st.is_redirection());
+    let (_, _, page) = send(&e.app, get("/services", Some(e.cookie.clone()))).await;
+    assert!(!page.contains("org/repo") && page.contains("org/watched"));
+    assert!(page.contains("Show hidden"));
+    let (_, _, all) = send(&e.app, get("/services?hidden=1", Some(e.cookie.clone()))).await;
+    assert!(all.contains("org/repo") && all.contains("Show in list"));
+    let mode: String = sqlx::query_scalar("SELECT mode FROM services WHERE id = $1")
+        .bind(id)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(mode, "triage", "hiding changes nothing else");
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &url,
+            format!("csrf={}&hide=0", e.csrf),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert!(st.is_redirection());
+    let (_, _, back) = send(&e.app, get("/services", Some(e.cookie.clone()))).await;
+    assert!(back.contains("org/repo"));
+}
+
+#[tokio::test]
 async fn issues_that_were_open_before_the_connection_can_be_imported_on_request() {
     let Some(e) = env().await else { return };
     std::fs::write(
