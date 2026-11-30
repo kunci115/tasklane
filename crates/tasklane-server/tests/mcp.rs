@@ -1627,8 +1627,131 @@ async fn every_call_of_a_tool_is_in_the_audit_log_under_the_persons_name_and_the
     .fetch_one(&e.pool)
     .await
     .unwrap();
-    assert_eq!(detail, json!({"tool": "get_ticket", "ok": false}));
+    assert_eq!(detail["tool"], "get_ticket");
+    assert_eq!(detail["ok"], false);
+    assert_eq!(
+        detail["label"], "test",
+        "the label the person gave the token"
+    );
+    assert!(detail["token"].is_i64(), "the token's own id");
+    assert_eq!(
+        detail.as_object().unwrap().len(),
+        4,
+        "nothing else: in particular not what was asked"
+    );
     let (_, people) = send_text(&e, get("/people", Some(&e.cookie))).await;
     assert!(people.contains("3 calls this week"), "{people}");
     let _ = alice_id;
+}
+
+#[tokio::test]
+async fn the_audit_tells_one_persons_tokens_apart_and_the_activity_page_and_my_account_say_so() {
+    let Some(e) = env().await else { return };
+    // the owner (the admin) holds two tokens: one is on a laptop that belongs to a manager
+    let make = |label: &str| {
+        form(
+            "/me/mcp-token",
+            format!("csrf={}&label={label}", e.csrf),
+            Some(&e.cookie),
+        )
+    };
+    let (st, _, page) = send(&e.app, make("manager+laptop")).await;
+    assert_eq!(st, StatusCode::OK);
+    let manager = find_token(&page);
+    let (st, _, page) = send(&e.app, make("mac+mini")).await;
+    assert_eq!(st, StatusCode::OK);
+    let mini = find_token(&page);
+
+    call(&e, &manager, "list_repositories", json!({})).await;
+    call(&e, &manager, "list_repositories", json!({})).await;
+    let (bad, _) = call(&e, &mini, "get_ticket", json!({})).await;
+    assert!(bad);
+
+    // the rows say which token, though both act as the same person
+    let rows: Vec<(String, String, bool, i64)> = sqlx::query_as(
+        "SELECT detail->>'label', detail->>'tool', (detail->>'ok')::boolean, (detail->>'token')::bigint
+         FROM audit_events WHERE action = 'mcp.call' AND actor = 'console:admin' ORDER BY id",
+    )
+    .fetch_all(&e.pool)
+    .await
+    .unwrap();
+    let ids: Vec<(String, i64)> = sqlx::query_as("SELECT label, id FROM api_tokens ORDER BY id")
+        .fetch_all(&e.pool)
+        .await
+        .unwrap();
+    let id_of = |label: &str| ids.iter().find(|(l, _)| l == label).unwrap().1;
+    assert_eq!(
+        rows,
+        [
+            (
+                "manager laptop".to_string(),
+                "list_repositories".to_string(),
+                true,
+                id_of("manager laptop")
+            ),
+            (
+                "manager laptop".to_string(),
+                "list_repositories".to_string(),
+                true,
+                id_of("manager laptop")
+            ),
+            (
+                "mac mini".to_string(),
+                "get_ticket".to_string(),
+                false,
+                id_of("mac mini")
+            ),
+        ]
+    );
+
+    // My account: the calls of the week, for each token
+    let (_, me) = send_text(&e, get("/me", Some(&e.cookie))).await;
+    let row_of = |label: &str| {
+        let i = me.find(&format!("<td>{label}</td>")).expect(label);
+        me[i..i + me[i..].find("</tr>").unwrap()].to_string()
+    };
+    assert!(row_of("manager laptop").contains("<td>2</td>"), "{me}");
+    assert!(row_of("mac mini").contains("<td>1</td>"), "{me}");
+
+    // the Activity page names the AI tool by its label, on its own tab, and not as a bare action
+    let (_, activity) = send_text(&e, get("/activity?kind=mcp", Some(&e.cookie))).await;
+    assert!(
+        activity.contains("the AI tool “manager laptop” used list_repositories"),
+        "{activity}"
+    );
+    assert!(
+        activity.contains("the AI tool “mac mini” tried get_ticket and it did not work"),
+        "{activity}"
+    );
+    assert!(
+        activity.contains("Made a token for an AI tool “manager laptop”"),
+        "{activity}"
+    );
+    assert!(!activity.contains(">mcp.call<"), "{activity}");
+    let (_, tickets_tab) = send_text(&e, get("/activity?kind=tickets", Some(&e.cookie))).await;
+    assert!(!tickets_tab.contains("manager laptop"), "{tickets_tab}");
+
+    // a revoked token's calls keep the label it had
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &format!("/me/mcp-token/{}/remove", id_of("manager laptop")),
+            format!("csrf={}", e.csrf),
+            Some(&e.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'mcp.call' AND detail->>'label' = 'manager laptop'",
+    )
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, 2);
+    let (_, activity) = send_text(&e, get("/activity?kind=mcp", Some(&e.cookie))).await;
+    assert!(
+        activity.contains("the AI tool “manager laptop” used list_repositories"),
+        "{activity}"
+    );
 }

@@ -325,7 +325,67 @@ pub fn describe_event_full(
         ),
         "system.paused" => ("All work was paused".into(), "warn", "pause", String::new()),
         "system.resumed" => ("Work was resumed".into(), "ok", "play", String::new()),
+        "mcp.call" => {
+            let by = ai_tool(d);
+            let tool = esc(s(d, "tool"));
+            if d.get("ok").and_then(Value::as_bool) == Some(false) {
+                (
+                    format!("{by} tried {tool} and it did not work"),
+                    "warn",
+                    "info",
+                    String::new(),
+                )
+            } else {
+                (format!("{by} used {tool}"), "info", "info", String::new())
+            }
+        }
+        "mcp.ticket_created" => (
+            format!("Made through MCP by {}", ai_tool(d)),
+            "info",
+            "info",
+            String::new(),
+        ),
+        "mcp.token_created" => (
+            format!("Made a token for an AI tool{}", quoted_label(d)),
+            "info",
+            "info",
+            String::new(),
+        ),
+        "mcp.token_revoked" => (
+            "Revoked a token of an AI tool".into(),
+            "info",
+            "info",
+            String::new(),
+        ),
+        "mcp.tokens_revoked" => (
+            "Revoked every AI tool token of a person".into(),
+            "warn",
+            "info",
+            String::new(),
+        ),
+        "mcp.installer_downloaded" => (
+            "Downloaded the installer for Claude Desktop".into(),
+            "info",
+            "info",
+            String::new(),
+        ),
         other => (esc(other), "", "info", String::new()),
+    }
+}
+
+/// `“label”` for an AI tool token, or nothing when it has none: html, escaped. Cost: O(len).
+fn quoted_label(d: &Value) -> String {
+    match s(d, "label") {
+        "" => String::new(),
+        l => format!(" “{}”", esc(l)),
+    }
+}
+
+/// How the Activity page names the AI tool of an `mcp.*` event: by the label of its token. Cost: O(len).
+fn ai_tool(d: &Value) -> String {
+    match quoted_label(d).as_str() {
+        "" => "an AI tool".into(),
+        q => format!("the AI tool{q}"),
     }
 }
 
@@ -1687,6 +1747,50 @@ pub async fn retry_form(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ai_tool_is_named_by_the_label_of_its_token_and_the_label_is_escaped() {
+        let said = |action: &str, d: Value| describe_event(action, &d).0;
+        assert_eq!(
+            said(
+                "mcp.call",
+                serde_json::json!({"tool": "create_ticket", "ok": true, "token": 4, "label": "manager laptop"})
+            ),
+            "the AI tool “manager laptop” used create_ticket"
+        );
+        assert_eq!(
+            said(
+                "mcp.call",
+                serde_json::json!({"tool": "get_ticket", "ok": false, "label": ""})
+            ),
+            "an AI tool tried get_ticket and it did not work"
+        );
+        assert_eq!(
+            said("mcp.call", serde_json::json!({"tool": "x", "ok": true})),
+            "an AI tool used x"
+        );
+        assert_eq!(
+            said(
+                "mcp.call",
+                serde_json::json!({"tool": "x", "ok": true, "label": "<b>&</b>"})
+            ),
+            "the AI tool “&lt;b&gt;&amp;&lt;/b&gt;” used x"
+        );
+        assert_eq!(
+            said(
+                "mcp.token_created",
+                serde_json::json!({"label": "mac mini"})
+            ),
+            "Made a token for an AI tool “mac mini”"
+        );
+        assert_eq!(
+            said(
+                "mcp.ticket_created",
+                serde_json::json!({"label": "manager laptop"})
+            ),
+            "Made through MCP by the AI tool “manager laptop”"
+        );
+    }
 
     fn live_file(lines: &[String]) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();

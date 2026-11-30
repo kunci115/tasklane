@@ -108,13 +108,19 @@ async fn mcp_card(st: &AppState, sess: &Session, headers: &HeaderMap) -> String 
     };
     let base = crate::mcp::base_url(st, headers);
     let mut rows = String::new();
+    let calls = crate::mcp::token::calls_by_token(
+        st.orch.pool(),
+        &format!("{}:{}", sess.channel, sess.reference),
+    )
+    .await;
     for t in crate::mcp::token::list(st.orch.pool(), pid).await {
         rows.push_str(&format!(
-            "<tr><td>{}</td><td><code>…{}</code></td><td>{}</td><td>{}</td><td style=\"text-align:right\"><form method=\"post\" action=\"/me/mcp-token/{}/remove\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn small danger\" data-confirm=\"Revoke this token? The AI tool that uses it stops working.\">{} Revoke</button></form></td></tr>",
+            "<tr><td>{}</td><td><code>…{}</code></td><td>{}</td><td>{}</td><td>{}</td><td style=\"text-align:right\"><form method=\"post\" action=\"/me/mcp-token/{}/remove\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn small danger\" data-confirm=\"Revoke this token? The AI tool that uses it stops working.\">{} Revoke</button></form></td></tr>",
             if t.label.is_empty() { "<span class=\"muted\">no label</span>".to_string() } else { esc(&t.label) },
             esc(&t.hint),
             esc(&t.created),
             t.last_used.as_deref().map(esc).unwrap_or_else(|| "<span class=\"muted\">never</span>".to_string()),
+            calls.get(&t.id).copied().unwrap_or(0),
             t.id,
             esc(&sess.csrf),
             icon("trash")
@@ -123,7 +129,7 @@ async fn mcp_card(st: &AppState, sess: &Session, headers: &HeaderMap) -> String 
     let table = if rows.is_empty() {
         "<p class=\"muted\">You have no token yet.</p>".to_string()
     } else {
-        format!("<div class=\"scroll\"><table><thead><tr><th>Label</th><th>Token</th><th>Made (UTC)</th><th>Last used (UTC)</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>")
+        format!("<div class=\"scroll\"><table><thead><tr><th>Label</th><th>Token</th><th>Made (UTC)</th><th>Last used (UTC)</th><th>Calls, 7 days</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>")
     };
     let may_answer = if matches!(sess.role.as_str(), "owner" | "team_approver") {
         "answer the agent on any ticket"

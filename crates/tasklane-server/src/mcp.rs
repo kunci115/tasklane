@@ -286,13 +286,15 @@ async fn dispatch(ctx: &Ctx<'_>, method: &str, params: Value) -> Result<Value, R
     }
 }
 
-/// Every call of a tool is a row in the audit log under the person's name: which tool, and whether it worked (never what
-/// was asked or answered). This is how the owner sees who uses the orchestrator from their own tools. Cost: one insert.
+/// Every call of a tool is a row in the audit log under the person's name: which tool, whether it worked, and which token
+/// made it (its id and the label the person gave it, kept in the row so it outlives the token); never what was asked or
+/// answered. This is how the owner sees who uses the orchestrator from their own tools, and tells one person's tokens apart.
+/// Cost: one insert.
 async fn record_call(ctx: &Ctx<'_>, tool: &str, ok: bool) {
     let _ =
         sqlx::query("INSERT INTO audit_events (actor, action, detail) VALUES ($1, 'mcp.call', $2)")
             .bind(ctx.caller.who())
-            .bind(json!({"tool": tool, "ok": ok}))
+            .bind(json!({"tool": tool, "ok": ok, "token": ctx.caller.token_id, "label": ctx.caller.token_label}))
             .execute(ctx.st.orch.pool())
             .await;
 }

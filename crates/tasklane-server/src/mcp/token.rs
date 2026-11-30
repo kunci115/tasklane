@@ -4,6 +4,8 @@
 //! nothing that can be used; the last four characters are kept in the clear to tell a person's tokens apart. A token
 //! has the identity and the role of the person it was made for, and nothing more: it is not a console sign-in.
 
+use std::collections::HashMap;
+
 use sqlx::PgPool;
 
 use crate::reports::one_line;
@@ -22,6 +24,9 @@ const TOUCH_SECS: f64 = 60.0;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     pub token_id: i64,
+    /// What the person called the token when they made it (empty when they gave none). The audit log keeps it with every
+    /// call, so the tokens of one person can be told apart: the owner's own laptop from the one given to a manager.
+    pub token_label: String,
     pub principal_id: i64,
     pub channel: String,
     pub reference: String,
@@ -90,8 +95,8 @@ pub async fn authenticate(pool: &PgPool, token: &str) -> Option<Caller> {
     if !looks_like_token(token) {
         return None;
     }
-    let found: Option<(i64, i64, String, String, String)> = sqlx::query_as(
-        "SELECT k.id, p.id, p.channel, p.ref, p.role
+    let found: Option<(i64, String, i64, String, String, String)> = sqlx::query_as(
+        "SELECT k.id, k.label, p.id, p.channel, p.ref, p.role
          FROM api_tokens k JOIN principals p ON p.id = k.principal_id
          WHERE k.token_hash = $1",
     )
@@ -100,7 +105,7 @@ pub async fn authenticate(pool: &PgPool, token: &str) -> Option<Caller> {
     .await
     .ok()
     .flatten();
-    let (token_id, principal_id, channel, reference, role) = found?;
+    let (token_id, token_label, principal_id, channel, reference, role) = found?;
     let _ = sqlx::query(
         "UPDATE api_tokens SET last_used_at = now()
          WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < now() - make_interval(secs => $2::float8))",
@@ -111,6 +116,7 @@ pub async fn authenticate(pool: &PgPool, token: &str) -> Option<Caller> {
     .await;
     Some(Caller {
         token_id,
+        token_label,
         principal_id,
         channel,
         reference,
@@ -162,6 +168,23 @@ pub async fn list(pool: &PgPool, principal_id: i64) -> Vec<Row> {
             last_used,
         })
         .collect()
+}
+
+/// How many times each token of a person was used for a tool in the last seven days, by the token's id (every `mcp.call` row
+/// of the audit log has it). Revoked tokens are not in the person's list, so their calls are not asked for. Cost: one
+/// statement through `audit_action_idx (action, at)`, O(m) for the m calls of the last seven days.
+pub async fn calls_by_token(pool: &PgPool, who: &str) -> HashMap<i64, i64> {
+    sqlx::query_as::<_, (i64, i64)>(
+        "SELECT (detail->>'token')::bigint, count(*) FROM audit_events
+         WHERE action = 'mcp.call' AND actor = $1 AND at > now() - interval '7 days' AND detail->>'token' IS NOT NULL
+         GROUP BY 1",
+    )
+    .bind(who)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect()
 }
 
 /// Revoke one token of a person; true when there was one. Cost: O(log T).
@@ -231,6 +254,7 @@ mod tests {
     fn a_caller_is_named_the_way_the_console_names_a_person() {
         let c = Caller {
             token_id: 1,
+            token_label: "laptop".into(),
             principal_id: 2,
             channel: "github".into(),
             reference: "alice".into(),

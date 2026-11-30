@@ -701,7 +701,7 @@ async fn create_ticket(ctx: &Ctx<'_>, input: CreateIn) -> Result<Value, ToolErro
         )
         .bind(ctx.caller.who())
         .bind(id)
-        .bind(json!({"repo": repo.name, "issue": reference}))
+        .bind(json!({"repo": repo.name, "issue": reference, "token": ctx.caller.token_id, "label": ctx.caller.token_label}))
         .execute(ctx.st.orch.pool())
         .await;
     }

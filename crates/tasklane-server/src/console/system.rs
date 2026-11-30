@@ -265,6 +265,7 @@ pub async fn activity(
         "tickets" => "ticket.%",
         "chat" => "chat.%",
         "admin" => "service.%",
+        "mcp" => "mcp.%",
         _ => "%",
     };
     let rows = sqlx::query(
@@ -285,11 +286,12 @@ pub async fn activity(
         "Activity",
         "Everything tasklane and people did, newest first.",
         &format!(
-            "{}{}{}{}",
+            "{}{}{}{}{}",
             tab("all", "All"),
             tab("tickets", "Tickets"),
             tab("chat", "Chat"),
-            tab("admin", "Settings")
+            tab("admin", "Settings"),
+            tab("mcp", "AI tools")
         ),
     );
     if rows.is_empty() {
