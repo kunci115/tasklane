@@ -128,6 +128,33 @@ fn push_python_with_frontend(w: &World, lock: &str) {
 
 const GOOD_LOCK: &str = r#"{"lockfileVersion":3,"packages":{"":{"name":"frontend"},"node_modules/react":{"resolved":"https://registry.npmjs.org/react/-/react-19.0.0.tgz"}}}"#;
 
+/// A new commit on the remote's `main` that makes it a monorepo: a Go API in `api/`, a Go tool two
+/// directories down, an Astro site in `web/` and a React admin in `admin/`, each with its lock file, and, to be left
+/// alone, a committed `node_modules` and `vendor` that hold manifests of their own.
+fn push_go_with_front_ends(w: &World) {
+    let dir = w.dir.path();
+    let _ = std::fs::remove_dir_all(dir.join("gowork"));
+    std::fs::write(dir.join("front.lock"), GOOD_LOCK).unwrap();
+    sh(
+        dir,
+        &format!(
+            "git clone -q {r} gowork && cd gowork && git config user.email a@b.c && git config user.name t && \
+             mkdir -p api tools/extract web admin node_modules/dep vendor/x && \
+             printf 'module example/api\\n\\ngo 1.22\\n\\nrequire github.com/lib/pq v1.10.9\\n' > api/go.mod && \
+             printf 'github.com/lib/pq v1.10.9 h1:abc=\\ngithub.com/lib/pq v1.10.9/go.mod h1:def=\\n' > api/go.sum && \
+             printf 'module example/tools/extract\\n\\ngo 1.26\\n' > tools/extract/go.mod && \
+             echo '{{\"name\":\"web\",\"scripts\":{{\"build\":\"astro build\",\"test\":\"node --test\"}}}}' > web/package.json && \
+             cp ../front.lock web/package-lock.json && \
+             echo '{{\"name\":\"admin\",\"scripts\":{{\"build\":\"vite build\"}}}}' > admin/package.json && \
+             cp ../front.lock admin/package-lock.json && \
+             echo '{{\"name\":\"dep\"}}' > node_modules/dep/package.json && \
+             printf 'module x\\n' > vendor/x/go.mod && \
+             git add -f . && git commit -q -m go && git push -q origin main",
+            r = w.remote().display()
+        ),
+    );
+}
+
 /// A new commit on the remote's `main` that makes it a PHP project: a manifest, a lock file that needs the gd
 /// extension, a PHPStan configuration, and a CI definition that pins the PHPStan version.
 fn push_php(w: &World) {
@@ -554,6 +581,108 @@ async fn a_python_repository_with_a_front_end_gets_one_environment_whose_node_mo
         excluded,
         "the checkout never stages the copied node_modules"
     );
+}
+
+#[tokio::test]
+async fn a_go_service_with_two_front_ends_gets_one_environment_with_a_toolchain_and_every_check() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    push_go_with_front_ends(&w);
+    turn_on(&w).await;
+    w.orch.envs_tick().await;
+    let (env_state, image, test_command, error) = row(&w).await;
+    assert_eq!(env_state, "ready", "{error:?}");
+    let image = image.unwrap();
+    assert_eq!(
+        test_command.as_deref(),
+        Some("/opt/env/bin/env-check"),
+        "one command for every check"
+    );
+    let (language, links): (String, serde_json::Value) =
+        sqlx::query_as("SELECT language, links FROM repo_envs")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(language, "go+node");
+    assert_eq!(
+        links,
+        serde_json::json!([
+            {"src": "/opt/env/admin/node_modules", "dst": "admin/node_modules"},
+            {"src": "/opt/env/web/node_modules", "dst": "web/node_modules"}
+        ])
+    );
+    // the builder got the dependency files of every project, in their own directories, and nothing else: not the
+    // manifests that sit in a committed node_modules or vendor directory
+    let listing = d.deps_listing();
+    let got: Vec<&str> = listing.lines().collect();
+    assert_eq!(
+        got,
+        vec![
+            "./admin/package-lock.json",
+            "./admin/package.json",
+            "./api/go.mod",
+            "./api/go.sum",
+            "./build.sh",
+            "./tools/extract/go.mod",
+            "./web/package-lock.json",
+            "./web/package.json"
+        ],
+        "{listing}"
+    );
+    let script = d.build_script();
+    assert_eq!(
+        script.matches("go.dev/dl/go1.26.11.linux-").count(),
+        1,
+        "one toolchain, the oldest that is new enough for go 1.26: {script}"
+    );
+    assert!(script.contains("(cd \"/deps/api\" && go mod download)"));
+    assert!(
+        !script.contains("tools/extract\" && go mod download"),
+        "a module that requires nothing downloads nothing"
+    );
+    assert!(script.contains("for m in api tools/extract; do"));
+    assert!(script.contains("npm ci --ignore-scripts"));
+    assert!(
+        script.find("go.dev/dl").unwrap() < script.find("npm ci").unwrap(),
+        "Go first, then Node"
+    );
+    for check in [
+        "/opt/env/bin/go-check || fail=1",
+        "/opt/env/bin/node-check-admin || fail=1",
+        "/opt/env/bin/node-check-web || fail=1",
+    ] {
+        assert!(script.contains(check), "{check}");
+    }
+
+    // a developer run in it is given both node_modules to copy in, and what is copied is kept out of the change
+    let t = ticket(&w, "T-plain").await;
+    let _ = drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let dev: Vec<serde_json::Value> = w
+        .read_state("profile.log")
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &serde_json::Value| v["role"] == "dev")
+        .collect();
+    assert!(!dev.is_empty());
+    assert_eq!(dev[0]["env_image"], image);
+    assert_eq!(dev[0]["env_links"].as_array().map(Vec::len), Some(2));
+    assert_eq!(dev[0]["test_command"], "/opt/env/bin/env-check");
+    let mirrors = w.dir.path().join("data/mirrors");
+    let excluded: Vec<String> = std::fs::read_dir(&mirrors)
+        .unwrap()
+        .filter_map(|e| std::fs::read_to_string(e.unwrap().path().join("info/exclude")).ok())
+        .flat_map(|t| t.lines().map(str::to_string).collect::<Vec<_>>())
+        .collect();
+    for pattern in ["/web/node_modules/", "/admin/node_modules/"] {
+        assert!(
+            excluded.iter().any(|l| l == pattern),
+            "{pattern} in {excluded:?}"
+        );
+    }
 }
 
 #[tokio::test]

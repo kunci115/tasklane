@@ -2,10 +2,12 @@
 //! `package-lock.json` installed without running any of their code, and one command that runs the checks the
 //! repository defines for them (lint, type check, tests, build), offline.
 //!
-//! A repository may have this on its own, or next to Python or PHP: a Python API with a React front end in
-//! `frontend/` is one environment holding both, and one test command that runs both checks. The front end's
-//! `node_modules` is copied into the checkout when a developer run starts (the same `links` as a PHP `vendor`),
-//! which is also what lets a preview server such as Vite start inside the sandbox.
+//! A repository may have this on its own, or next to Python, PHP or Go: a Python API with a React front end in
+//! `frontend/` is one environment holding both, and one test command that runs both checks. A repository may have
+//! several Node projects (a site in `web/` and an admin panel in `admin/`): each is installed on its own and has its
+//! own check, and `env-check` runs them all. A project's `node_modules` is copied into the checkout when a developer
+//! run starts (the same `links` as a PHP `vendor`), which is also what lets a preview server such as Vite start inside
+//! the sandbox.
 //!
 //! Nothing a package carries runs during the build: `npm ci --ignore-scripts` only downloads and unpacks what the
 //! lock file names. The build can reach the npm registry only through the allowlist proxy, so a lock file that
@@ -15,18 +17,18 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::envs::{EnvLink, Recipe};
+use crate::envs::{join_path, safe_dir, EnvLink, Part};
 
-/// The files read to work out this part: a project at the root, or the one directory a front end usually lives in.
-pub const FILES: &[&str] = &[
-    "package.json",
-    "package-lock.json",
-    "frontend/package.json",
-    "frontend/package-lock.json",
-];
+/// The files that make a Node project. They are looked for in the root and up to two directories below it.
+pub const MANIFESTS: &[&str] = &["package.json", "package-lock.json"];
 
-/// Where a project may be, relative to the root of the repository: the root itself, or `frontend`.
-const DIRS: &[&str] = &["", "frontend"];
+/// At most this many Node projects go into one environment; a repository with more gets the first ones, in path order.
+const MAX_PROJECTS: usize = 4;
+
+/// What a project's dependencies are installed under in the image (`/opt/env/<dir>`) must not be what something else
+/// of the image is: the check commands, the Go toolchain and its module cache, the root project's home, and PHP's tools.
+const RESERVED_FIRST: &[&str] = &["bin", "go", "gomod", "node"];
+const RESERVED_WHOLE: &[&str] = &["tools"];
 
 const MAX_MANIFEST: usize = 200_000;
 const MAX_LOCK: usize = 8_000_000;
@@ -34,21 +36,6 @@ const REGISTRY: &str = "https://registry.npmjs.org/";
 
 /// The command a repository gets when Node is all it has.
 pub const NODE_CHECK: &str = "/opt/env/bin/node-check";
-/// The command a repository gets when Node is one of two things it has: the first check, then this one.
-pub const ENV_CHECK: &str = "/opt/env/bin/env-check";
-
-/// The part of a recipe that Node adds. `dir` is "" for a project at the root, else its directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Part {
-    pub dir: String,
-    /// What the build is made from, with the path each has in the repository (so `frontend/package.json`).
-    pub files: Vec<(String, String)>,
-    /// `node_modules` of the image, to copy into the checkout.
-    pub links: Vec<EnvLink>,
-    /// The shell the builder runs after the language's own: installs the dependencies and writes `node-check`.
-    pub script: String,
-}
-
 /// Run as root in the builder, in this order. `@FROM@` is where the project's files are, `@HOME@` where its
 /// dependencies go, `@AT@` where its checks run in the checkout.
 const INSTALL: &str = r#"
@@ -82,45 +69,6 @@ exit $fail
 CHECK
 chmod a+rx /opt/env/bin/node-check
 "#;
-
-/// The script that runs the first language's check and then this one's, so one run shows everything that is wrong.
-/// `previous` is a command this code made (`python -m pytest -q`, the PHP check), never text from a repository.
-fn env_check_script(previous: &str) -> String {
-    format!(
-        r#"cat > {ENV_CHECK} <<'CHECK'
-#!/bin/sh
-# Every check of this repository, one after the other. Cost: the sum of the checks.
-fail=0
-cd /work || exit 2
-echo "== {previous}"
-{previous} || fail=1
-echo "== {NODE_CHECK}"
-{NODE_CHECK} || fail=1
-exit $fail
-CHECK
-chmod a+rx {ENV_CHECK}
-"#
-    )
-}
-
-/// The proxy and the registry, for a recipe that has no other language before it.
-const HEADER: &str = r#"set -eu
-proxy="$1"
-export HTTPS_PROXY="$proxy" https_proxy="$proxy"
-"#;
-
-const FOOTER: &str = r#"chmod -R a+rX /opt/env
-rm -rf /tmp/npm-cache /root/.npm
-node --version
-"#;
-
-fn join(dir: &str, name: &str) -> String {
-    if dir.is_empty() {
-        name.to_string()
-    } else {
-        format!("{dir}/{name}")
-    }
-}
 
 /// The first thing in the lock file that the build cannot fetch, said in words: a package taken from somewhere other
 /// than the npm registry, or a link to a directory of the checkout. Cost: O(P) in the packages of the lock file, one
@@ -178,18 +126,78 @@ fn unreachable_package(lock: &Value) -> Option<String> {
     None
 }
 
-/// The Node project of a repository, if it has one: None when there is no `package.json` where one may be, else the
-/// part to build or the plain reason it cannot be. Cost: O(n) in the manifest and the lock file (one parse each,
-/// bounded at 200 KB and 8 MB) and O(P) in the packages (`unreachable_package`).
-pub fn detect(names: &[String], files: &BTreeMap<String, String>) -> Option<Result<Part, String>> {
-    for dir in DIRS {
-        let manifest_path = join(dir, "package.json");
+/// Where each Node project is: the directory of every `package.json` that was read, the root first and then by depth
+/// and name. Cost: O(F log F) for F files read.
+fn project_dirs(files: &BTreeMap<String, String>) -> Vec<String> {
+    let depth = |d: &str| {
+        if d.is_empty() {
+            0
+        } else {
+            d.matches('/').count() + 1
+        }
+    };
+    let mut dirs: Vec<String> = files
+        .keys()
+        .filter_map(|k| match k.strip_suffix("package.json") {
+            Some("") => Some(String::new()),
+            Some(d) if d.ends_with('/') => Some(d.trim_end_matches('/').to_string()),
+            _ => None,
+        })
+        .collect();
+    dirs.sort_by(|a, b| depth(a).cmp(&depth(b)).then(a.cmp(b)));
+    dirs
+}
+
+/// The directory name as a word of the check scripts: `web`, `tools-ui`, and `root` for the root project.
+fn slug(dir: &str) -> String {
+    if dir.is_empty() {
+        "root".into()
+    } else {
+        dir.replace('/', "-")
+    }
+}
+
+/// The Node projects of a repository: one entry per `package.json` that was read, each the part to build or the plain
+/// reason it cannot be; empty when the repository has none. With more than one, each part's check command gets its
+/// directory in its name, so that they do not write over each other. Cost: O(n) in the manifests and the lock files
+/// (one parse each, bounded at 200 KB and 8 MB) and O(P) in the packages (`unreachable_package`), for at most
+/// `MAX_PROJECTS` projects.
+pub fn detect(names: &[String], files: &BTreeMap<String, String>) -> Vec<Result<Part, String>> {
+    let dirs = project_dirs(files);
+    let mut out: Vec<Result<Part, String>> = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        if i == MAX_PROJECTS {
+            out.push(Err(format!(
+                "more than {MAX_PROJECTS} Node projects; only the first {MAX_PROJECTS} are prepared"
+            )));
+            break;
+        }
+        let first = dir.split('/').next().unwrap_or("");
+        if !safe_dir(dir)
+            || RESERVED_FIRST.contains(&first)
+            || RESERVED_WHOLE.contains(&dir.as_str())
+        {
+            let shown: String = dir.chars().take(40).collect();
+            out.push(Err(format!(
+                "the Node project in {shown} is in a directory this build cannot use"
+            )));
+            continue;
+        }
+        let manifest_path = join_path(dir, "package.json");
         let Some(manifest_text) = files.get(&manifest_path) else {
             continue;
         };
-        return Some(part(dir, names, manifest_text, files));
+        out.push(part(dir, names, manifest_text, files));
     }
-    None
+    let built = out.iter().filter(|p| p.is_ok()).count();
+    if built > 1 {
+        for p in out.iter_mut().flatten() {
+            let check = format!("{NODE_CHECK}-{}", slug(&p.dir));
+            p.script = p.script.replace(NODE_CHECK, &check);
+            p.check = check;
+        }
+    }
+    out
 }
 
 fn part(
@@ -198,7 +206,7 @@ fn part(
     manifest_text: &str,
     files: &BTreeMap<String, String>,
 ) -> Result<Part, String> {
-    let lock_path = join(dir, "package-lock.json");
+    let lock_path = join_path(dir, "package-lock.json");
     let has = |n: &str| names.iter().any(|x| x == n);
     if dir.is_empty()
         && (has("pnpm-lock.yaml") || has("yarn.lock"))
@@ -218,7 +226,7 @@ fn part(
         return Err("package.json or package-lock.json is too large".into());
     }
     let manifest: Value = serde_json::from_str(manifest_text)
-        .map_err(|_| format!("{} is not valid JSON", join(dir, "package.json")))?;
+        .map_err(|_| format!("{} is not valid JSON", join_path(dir, "package.json")))?;
     let lock: Value =
         serde_json::from_str(lock_text).map_err(|_| format!("{lock_path} is not valid JSON"))?;
     if manifest.get("workspaces").is_some() {
@@ -249,69 +257,19 @@ fn part(
         .replace("@HOME@", &home)
         .replace("@AT@", &at);
     Ok(Part {
+        kind: "node",
         dir: dir.to_string(),
         files: vec![
-            (join(dir, "package.json"), manifest_text.to_string()),
+            (join_path(dir, "package.json"), manifest_text.to_string()),
             (lock_path, lock_text.clone()),
         ],
         links: vec![EnvLink {
             src: format!("{home}/node_modules"),
-            dst: join(dir, "node_modules"),
+            dst: join_path(dir, "node_modules"),
         }],
         script,
+        check: NODE_CHECK.into(),
     })
-}
-
-/// The recipe when Node is all there is. Cost: O(size of the script and the files).
-pub fn node_only(p: Part) -> Recipe {
-    Recipe {
-        language: "node",
-        files: p.files,
-        test_command: NODE_CHECK.into(),
-        script: format!("{HEADER}{}{FOOTER}", p.script),
-        env: vec![],
-        links: p.links,
-    }
-}
-
-/// `r` with Node added: its files and links, the install after its own script, and one command that runs both checks.
-/// Cost: O(size of the script and the files).
-pub fn with_node(mut r: Recipe, p: Part) -> Recipe {
-    let previous = r.test_command.clone();
-    r.language = match r.language {
-        "python" => "python+node",
-        "php" => "php+node",
-        _ => "node",
-    };
-    r.files.extend(p.files);
-    r.links.extend(p.links);
-    r.script = format!(
-        "{}{}{}{FOOTER}",
-        r.script,
-        p.script,
-        env_check_script(&previous)
-    );
-    r.test_command = ENV_CHECK.into();
-    r
-}
-
-/// What a repository gets from its first language and its Node project. Node is added to what already works, never
-/// a reason to lose it: a Node part that cannot be built leaves the rest as it was. Cost: O(1) beyond the two parts.
-pub fn combine(
-    main: Result<Recipe, String>,
-    node: Option<Result<Part, String>>,
-) -> Result<Recipe, String> {
-    match (main, node) {
-        (main, None) => main,
-        (Ok(r), Some(Ok(p))) => Ok(with_node(r, p)),
-        (Err(_), Some(Ok(p))) => Ok(node_only(p)),
-        (Ok(r), Some(Err(_))) => Ok(r),
-        (Err(m), Some(Err(n))) => Err(if m.starts_with("no dependency file") {
-            n
-        } else {
-            m
-        }),
-    }
 }
 
 #[cfg(test)]
@@ -327,19 +285,34 @@ mod tests {
     const LOCK: &str = r#"{"lockfileVersion":3,"packages":{"":{"name":"web"},"node_modules/react":{"version":"19.0.0","resolved":"https://registry.npmjs.org/react/-/react-19.0.0.tgz"},"node_modules/@scope/pkg":{"resolved":"https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz"}}}"#;
 
     fn files(dir: &str, manifest: &str, lock: Option<&str>) -> BTreeMap<String, String> {
-        let mut m = BTreeMap::from([(join(dir, "package.json"), manifest.to_string())]);
+        let mut m = BTreeMap::from([(join_path(dir, "package.json"), manifest.to_string())]);
         if let Some(l) = lock {
-            m.insert(join(dir, "package-lock.json"), l.to_string());
+            m.insert(join_path(dir, "package-lock.json"), l.to_string());
         }
         m
     }
 
+    /// The files of several projects at once, each with the same manifest and lock file.
+    fn projects(dirs: &[&str]) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        for d in dirs {
+            m.extend(files(d, MANIFEST, Some(LOCK)));
+        }
+        m
+    }
+
+    /// The one part a repository with one project has.
+    fn one(names: &[String], files: &BTreeMap<String, String>) -> Result<Part, String> {
+        let mut all = detect(names, files);
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.remove(0)
+    }
+
     #[test]
-    fn a_project_at_the_root_or_in_frontend_is_found_and_the_root_wins() {
-        let root = detect(&names(&["package.json"]), &files("", MANIFEST, Some(LOCK)))
-            .unwrap()
-            .unwrap();
-        assert_eq!(root.dir, "");
+    fn a_project_at_the_root_or_in_a_directory_is_found() {
+        let root = one(&names(&["package.json"]), &files("", MANIFEST, Some(LOCK))).unwrap();
+        assert_eq!((root.kind, root.dir.as_str()), ("node", ""));
+        assert_eq!(root.check, NODE_CHECK);
         assert_eq!(
             root.links,
             vec![EnvLink {
@@ -352,11 +325,10 @@ mod tests {
             "{}",
             root.script
         );
-        let front = detect(
+        let front = one(
             &names(&["frontend"]),
             &files("frontend", MANIFEST, Some(LOCK)),
         )
-        .unwrap()
         .unwrap();
         assert_eq!(front.dir, "frontend");
         assert_eq!(
@@ -383,17 +355,97 @@ mod tests {
             "every placeholder was filled: {}",
             front.script
         );
-        let mut both = files("", MANIFEST, Some(LOCK));
-        both.extend(files("frontend", MANIFEST, Some(LOCK)));
-        assert_eq!(detect(&names(&[]), &both).unwrap().unwrap().dir, "");
-        assert!(detect(&names(&["README.md"]), &BTreeMap::new()).is_none());
+        // a project two directories down is found as well
+        let deep = one(&names(&[]), &files("tools/ui", MANIFEST, Some(LOCK))).unwrap();
+        assert_eq!(deep.dir, "tools/ui");
+        assert!(deep.script.contains("cd \"/work/tools/ui\" || exit 2"));
+        assert!(detect(&names(&["README.md"]), &BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn several_projects_are_each_installed_and_checked_on_their_own() {
+        let all = detect(&names(&[]), &projects(&["web", "admin"]));
+        let parts: Vec<Part> = all.into_iter().map(Result::unwrap).collect();
+        assert_eq!(
+            parts.iter().map(|p| p.dir.as_str()).collect::<Vec<_>>(),
+            vec!["admin", "web"],
+            "by depth, then by name"
+        );
+        assert_eq!(
+            parts.iter().map(|p| p.check.as_str()).collect::<Vec<_>>(),
+            vec![
+                "/opt/env/bin/node-check-admin",
+                "/opt/env/bin/node-check-web"
+            ]
+        );
+        for p in &parts {
+            assert!(
+                p.script.contains(&format!("cat > {} <<'CHECK'", p.check)),
+                "{}",
+                p.script
+            );
+            assert!(
+                !p.script.contains("cat > /opt/env/bin/node-check <<"),
+                "no project writes the shared name: {}",
+                p.script
+            );
+            assert!(p.script.contains(&format!("chmod a+rx {}", p.check)));
+        }
+        assert_eq!(
+            parts[1].links,
+            vec![EnvLink {
+                src: "/opt/env/web/node_modules".into(),
+                dst: "web/node_modules".into()
+            }]
+        );
+        // the root project comes first, and a project beside it is not lost
+        let both = detect(&names(&[]), &projects(&["", "frontend"]));
+        let both: Vec<Part> = both.into_iter().map(Result::unwrap).collect();
+        assert_eq!(
+            both.iter().map(|p| p.check.as_str()).collect::<Vec<_>>(),
+            vec![
+                "/opt/env/bin/node-check-root",
+                "/opt/env/bin/node-check-frontend"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_directory_the_build_cannot_name_or_the_image_already_uses_is_refused_in_words() {
+        for bad in [
+            "go", "bin/x", "tools", "node", "gomod/a", "a b", "a$b", "x/.y",
+        ] {
+            let all = detect(&names(&[]), &projects(&[bad, "web"]));
+            assert_eq!(all.len(), 2, "{bad}: {all:?}");
+            let e = all
+                .iter()
+                .find_map(|r| r.as_ref().err())
+                .unwrap_or_else(|| panic!("{bad} was accepted"));
+            assert!(e.contains("cannot use"), "{bad}: {e}");
+            assert!(
+                all.iter().any(|r| r.as_ref().is_ok_and(|p| p.dir == "web")),
+                "{bad}: the good project is still built"
+            );
+        }
+        // an ordinary name that only looks like one of those is fine
+        assert!(
+            detect(&names(&[]), &projects(&["tools/ui", "golang", "binary"]))
+                .iter()
+                .all(Result::is_ok)
+        );
+    }
+
+    #[test]
+    fn the_first_four_projects_are_prepared_and_the_rest_is_said() {
+        let all = detect(&names(&[]), &projects(&["a", "b", "c", "d", "e", "f"]));
+        assert_eq!(all.iter().filter(|r| r.is_ok()).count(), 4);
+        let e = all.iter().find_map(|r| r.as_ref().err()).unwrap();
+        assert!(e.contains("more than 4 Node projects"), "{e}");
     }
 
     #[test]
     fn the_install_runs_no_package_code_and_keeps_nothing_it_does_not_need() {
-        let p = detect(&names(&[]), &files("", MANIFEST, Some(LOCK)))
-            .unwrap()
-            .unwrap();
+        let p = one(&names(&[]), &files("", MANIFEST, Some(LOCK))).unwrap();
         assert!(
             p.script
                 .contains("npm ci --ignore-scripts --no-audit --no-fund"),
@@ -401,7 +453,7 @@ mod tests {
             p.script
         );
         assert!(!p.script.contains("npm install"));
-        let r = node_only(p);
+        let r = crate::envs::assemble(Err("no dependency file found".into()), vec![Ok(p)]).unwrap();
         assert!(r.script.starts_with("set -eu\nproxy=\"$1\""));
         assert!(r.script.contains("rm -rf /tmp/npm-cache /root/.npm"));
         assert_eq!((r.language, r.test_command.as_str()), ("node", NODE_CHECK));
@@ -410,9 +462,7 @@ mod tests {
     #[test]
     fn what_cannot_be_built_is_said_in_words_before_a_build_starts() {
         let one = |manifest: &str, lock: Option<&str>, extra: &[&str]| {
-            detect(&names(extra), &files("", manifest, lock))
-                .unwrap()
-                .unwrap_err()
+            one(&names(extra), &files("", manifest, lock)).unwrap_err()
         };
         assert!(one(MANIFEST, None, &[]).contains("no package-lock.json"));
         assert!(one(MANIFEST, None, &["yarn.lock"]).contains("pnpm or yarn"));
@@ -451,102 +501,12 @@ mod tests {
         }
         packages.push_str("}}");
         let started = std::time::Instant::now();
-        let p = detect(&names(&[]), &files("", MANIFEST, Some(&packages)));
-        assert!(p.unwrap().is_ok());
+        let p = one(&names(&[]), &files("", MANIFEST, Some(&packages)));
+        assert!(p.is_ok());
         assert!(
             started.elapsed() < std::time::Duration::from_secs(3),
             "{:?}",
             started.elapsed()
         );
-    }
-
-    fn python() -> Recipe {
-        Recipe {
-            language: "python",
-            files: vec![("requirements.txt".into(), "fastapi\n".into())],
-            test_command: "python -m pytest -q".into(),
-            script: "set -eu\necho python\n".into(),
-            env: vec!["PYTHONDONTWRITEBYTECODE=1".into()],
-            links: vec![],
-        }
-    }
-
-    #[test]
-    fn python_with_a_front_end_is_one_environment_with_one_command_that_runs_both_checks() {
-        let p = detect(
-            &names(&["frontend"]),
-            &files("frontend", MANIFEST, Some(LOCK)),
-        )
-        .unwrap()
-        .unwrap();
-        let r = combine(Ok(python()), Some(Ok(p))).unwrap();
-        assert_eq!(r.language, "python+node");
-        assert_eq!(r.test_command, ENV_CHECK);
-        assert_eq!(r.files.len(), 3);
-        assert_eq!(r.links.len(), 1);
-        assert_eq!(
-            r.env,
-            vec!["PYTHONDONTWRITEBYTECODE=1"],
-            "the first language's environment is kept"
-        );
-        assert!(
-            r.script.starts_with("set -eu\necho python\n"),
-            "its own script comes first"
-        );
-        assert!(
-            r.script.contains("python -m pytest -q || fail=1"),
-            "{}",
-            r.script
-        );
-        assert!(r.script.contains("/opt/env/bin/node-check || fail=1"));
-        assert!(r.script.contains("npm ci --ignore-scripts"));
-        assert!(r.script.trim_end().ends_with("node --version"));
-    }
-
-    #[test]
-    fn node_is_added_to_what_works_and_never_takes_it_away() {
-        let p = detect(&names(&[]), &files("", MANIFEST, Some(LOCK)))
-            .unwrap()
-            .unwrap();
-        let php = Recipe {
-            language: "php",
-            test_command: "/opt/env/bin/php-check".into(),
-            ..python()
-        };
-        assert_eq!(
-            combine(Ok(php), Some(Ok(p.clone()))).unwrap().language,
-            "php+node"
-        );
-        // a Node part that cannot be built leaves the first language as it was
-        let kept = combine(Ok(python()), Some(Err("no package-lock.json".into()))).unwrap();
-        assert_eq!(
-            (kept.language, kept.test_command.as_str()),
-            ("python", "python -m pytest -q")
-        );
-        // nothing else to build: Node alone, or its own reason
-        assert_eq!(
-            combine(Err("no dependency file found".into()), Some(Ok(p)))
-                .unwrap()
-                .language,
-            "node"
-        );
-        assert_eq!(
-            combine(
-                Err("no dependency file found".into()),
-                Some(Err("no package-lock.json".into()))
-            )
-            .unwrap_err(),
-            "no package-lock.json"
-        );
-        // the first language's own reason is kept when it has one
-        assert_eq!(
-            combine(
-                Err("no tests found".into()),
-                Some(Err("no package-lock.json".into()))
-            )
-            .unwrap_err(),
-            "no tests found"
-        );
-        assert_eq!(combine(Err("x".into()), None).unwrap_err(), "x");
     }
 }

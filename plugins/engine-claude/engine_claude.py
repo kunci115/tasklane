@@ -443,11 +443,11 @@ def env_links_of(params, role):
     """What the daemon says must be copied from the environment image into the checkout before the developer starts
     (a PHP project's `vendor`): [(src in the image, dst below the checkout)]. Only paths of the shapes the daemon
     makes: the source under /opt/env/, the destination a plain relative path that is not `.git` and never climbs.
-    Cost: O(L * |path|) for L <= 4 links."""
+    Cost: O(L * |path|) for L <= 6 links (a PHP `vendor` and up to four Node projects)."""
     links = params.get("env_links")
     if role != "dev" or not links:
         return []
-    if not isinstance(links, list) or len(links) > 4:
+    if not isinstance(links, list) or len(links) > 6:
         raise EngineError("permanent", "env_links is not a short list")
     out = []
     for link in links:

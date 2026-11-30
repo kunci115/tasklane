@@ -639,9 +639,13 @@ class Docker(unittest.TestCase):
         self.assertEqual(m.env_links_of({}, "dev"), [])
         for bad in ([{"src": "/etc/passwd", "dst": "vendor"}], [{"src": "/opt/env/vendor", "dst": "/abs"}], [{"src": "/opt/env/vendor", "dst": "../x"}],
                     [{"src": "/opt/env/../etc", "dst": "v"}], [{"src": "/opt/env/vendor", "dst": ".git/hooks"}], [{"src": "/opt/env/v", "dst": 'a"; rm -rf /; "'}],
-                    [{"src": "/opt/env/v", "dst": "a b"}], "vendor", [{"src": "/opt/env/v"}], [{"src": "/opt/env/v", "dst": "v"}] * 5):
+                    [{"src": "/opt/env/v", "dst": "a b"}], "vendor", [{"src": "/opt/env/v"}], [{"src": "/opt/env/v", "dst": "v"}] * 7):
             with self.assertRaises(m.EngineError, msg=str(bad)):
                 m.env_links_of({"env_links": bad}, "dev")
+        # a PHP vendor and four Node projects, some of them two directories down, are all copied
+        five = [{"src": "/opt/env/vendor", "dst": "vendor"}] + [
+            {"src": "/opt/env/%s/node_modules" % d, "dst": "%s/node_modules" % d} for d in ("a", "b", "tools/ui", "web")]
+        self.assertEqual(len(m.env_links_of({"env_links": five}, "dev")), 5)
 
     def test_the_prompt_says_what_is_installed_and_which_command_checks_the_work(self):
         m = self.load()

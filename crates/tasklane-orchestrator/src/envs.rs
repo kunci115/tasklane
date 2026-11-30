@@ -163,23 +163,208 @@ pub struct Recipe {
     pub links: Vec<EnvLink>,
 }
 
-/// The files read to work out a recipe, by language.
+/// The files read by name to work out a recipe: Python's and PHP's, which sit in the root.
 pub fn recipe_files() -> Vec<&'static str> {
     let mut v = vec!["requirements.txt"];
     v.extend(crate::envs_php::FILES);
-    v.extend(crate::envs_node::FILES);
     v
 }
 
-/// The recipe for a repository, or the plain reason there is none. `names` are the entries at the root. Python or PHP
-/// decide the first part; a Node project (at the root or in `frontend/`) is added to it, or stands alone.
-/// Cost: O(n) in the dependency files (one pass each, see `check_requirements`, `envs_php::detect` and
-/// `envs_node::detect`) plus O(F) membership tests over the F root entries, a constant number of them.
-pub fn detect(names: &[String], files: &BTreeMap<String, String>) -> Result<Recipe, String> {
-    crate::envs_node::combine(
-        detect_main(names, files),
-        crate::envs_node::detect(names, files),
+/// The files looked for in the root and up to two directories below it: a Go module or a Node project may live in
+/// `api/`, `web/` or `tools/extract/` as well as at the root (`Workspaces::read_root`).
+pub fn discover_files() -> Vec<&'static str> {
+    let mut v = Vec::new();
+    v.extend(crate::envs_go::MANIFESTS);
+    v.extend(crate::envs_node::MANIFESTS);
+    v
+}
+
+/// The command that runs every check of an environment that has more than one language: each language's own, one after
+/// the other, so one run shows everything that is wrong.
+pub const ENV_CHECK: &str = "/opt/env/bin/env-check";
+
+/// What a repository needs besides its first language (Python or PHP): a Go toolchain with its modules, or a Node
+/// project's dependencies. Each part brings its own files, links, builder script and the command that checks it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    /// "go" or "node".
+    pub kind: &'static str,
+    /// Where the project is, relative to the root of the repository ("" for the root, and for a Go part, which holds
+    /// every module the repository has).
+    pub dir: String,
+    /// What the build is made from, with the path each has in the repository (so `frontend/package.json`).
+    pub files: Vec<(String, String)>,
+    /// What to copy from the image into the checkout when a developer run starts (a Node project's `node_modules`).
+    pub links: Vec<EnvLink>,
+    /// The shell the builder runs after the first language's own: installs what the part needs and writes its check.
+    pub script: String,
+    /// The command, made by this code and never taken from a repository, that runs the part's checks in the checkout.
+    pub check: String,
+}
+
+/// `dir` and `name` as a path in the repository: just `name` for the root.
+pub(crate) fn join_path(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// A directory name this code puts into a shell script and into paths of the image: plain names only, at most three
+/// levels, none hidden and none that climbs. A directory that is not like this is not made into a project, whatever it
+/// holds: names come from the repository. Cost: O(|dir|).
+pub(crate) fn safe_dir(dir: &str) -> bool {
+    if dir.is_empty() {
+        return true;
+    }
+    dir.len() <= 100
+        && dir.split('/').count() <= 3
+        && dir.split('/').all(|c| {
+            !c.is_empty()
+                && !c.starts_with('.')
+                && c.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+}
+
+/// The label of a recipe: its first language, then what was added to it.
+fn label(first: Option<&str>, parts: &[Part]) -> &'static str {
+    let go = parts.iter().any(|p| p.kind == "go");
+    let node = parts.iter().any(|p| p.kind == "node");
+    match (first, go, node) {
+        (Some("python"), false, false) => "python",
+        (Some("python"), true, false) => "python+go",
+        (Some("python"), false, true) => "python+node",
+        (Some("python"), true, true) => "python+go+node",
+        (Some("php"), false, false) => "php",
+        (Some("php"), true, false) => "php+go",
+        (Some("php"), false, true) => "php+node",
+        (Some("php"), true, true) => "php+go+node",
+        (_, true, false) => "go",
+        (_, true, true) => "go+node",
+        _ => "node",
+    }
+}
+
+/// The script that runs every check one after the other. Each `commands` entry is a command this code made
+/// (`python -m pytest -q`, the PHP check, a part's check), never text from a repository. Cost: O(commands).
+fn env_check_script(commands: &[String]) -> String {
+    let mut run = String::new();
+    for c in commands {
+        run.push_str(&format!("echo \"== {c}\"\n{c} || fail=1\n"));
+    }
+    format!(
+        r#"cat > {ENV_CHECK} <<'CHECK'
+#!/bin/sh
+# Every check of this repository, one after the other. Cost: the sum of the checks.
+fail=0
+cd /work || exit 2
+{run}exit $fail
+CHECK
+chmod a+rx {ENV_CHECK}
+"#
     )
+}
+
+/// Run as root in the builder when no first language came before: the proxy for the package hosts.
+const PARTS_HEADER: &str = r#"set -eu
+proxy="$1"
+export HTTPS_PROXY="$proxy" https_proxy="$proxy"
+"#;
+
+/// Run last, after every part: the image is readable by the user the sandbox runs as, and the npm cache is gone.
+const PARTS_FOOTER: &str = r#"chmod -R a+rX /opt/env
+rm -rf /tmp/npm-cache /root/.npm
+node --version
+"#;
+
+/// `r` with the parts added: their files and links, their scripts after its own, and one command that runs every
+/// check. Cost: O(size of the scripts and the files).
+fn add_parts(mut r: Recipe, parts: Vec<Part>) -> Recipe {
+    let mut checks = vec![r.test_command.clone()];
+    r.language = label(Some(r.language), &parts);
+    for p in parts {
+        r.files.extend(p.files);
+        r.links.extend(p.links);
+        r.script.push_str(&p.script);
+        checks.push(p.check);
+    }
+    r.script = format!("{}{}{PARTS_FOOTER}", r.script, env_check_script(&checks));
+    r.test_command = ENV_CHECK.into();
+    r
+}
+
+/// The recipe when the parts are all there is: one command that is the part's own check, or `env-check` for several.
+/// Cost: O(size of the scripts and the files).
+fn parts_only(parts: Vec<Part>) -> Recipe {
+    let language = label(None, &parts);
+    let checks: Vec<String> = parts.iter().map(|p| p.check.clone()).collect();
+    let mut r = Recipe {
+        language,
+        files: vec![],
+        test_command: String::new(),
+        script: PARTS_HEADER.to_string(),
+        env: vec![],
+        links: vec![],
+    };
+    for p in parts {
+        r.files.extend(p.files);
+        r.links.extend(p.links);
+        r.script.push_str(&p.script);
+    }
+    if checks.len() == 1 {
+        r.test_command = checks.into_iter().next().unwrap_or_default();
+        r.script.push_str(PARTS_FOOTER);
+    } else {
+        r.script.push_str(&env_check_script(&checks));
+        r.script.push_str(PARTS_FOOTER);
+        r.test_command = ENV_CHECK.into();
+    }
+    r
+}
+
+/// What a repository gets from its first language and the parts found next to it. A part is added to what already
+/// works, never a reason to lose it: parts that cannot be built leave the rest as it was. Cost: O(parts) beyond the
+/// parts themselves.
+pub fn assemble(
+    first: Result<Recipe, String>,
+    parts: Vec<Result<Part, String>>,
+) -> Result<Recipe, String> {
+    if parts.is_empty() {
+        return first;
+    }
+    let mut built = Vec::new();
+    let mut why: Option<String> = None;
+    for p in parts {
+        match p {
+            Ok(p) => built.push(p),
+            Err(e) => {
+                why.get_or_insert(e);
+            }
+        }
+    }
+    match (first, built.is_empty()) {
+        (Ok(r), true) => Ok(r),
+        (Ok(r), false) => Ok(add_parts(r, built)),
+        (Err(_), false) => Ok(parts_only(built)),
+        (Err(m), true) => Err(match why {
+            Some(w) if m.starts_with("no dependency file") => w,
+            _ => m,
+        }),
+    }
+}
+
+/// The recipe for a repository, or the plain reason there is none. `names` are the entries at the root. Python or PHP
+/// decide the first part; a Go toolchain with the repository's modules and the Node projects (at the root, or in a
+/// directory up to two levels down) are added to it, or stand alone.
+/// Cost: O(n) in the dependency files (one pass each, see `check_requirements`, `envs_php::detect`, `envs_go::detect`
+/// and `envs_node::detect`) plus O(F) membership tests over the F root entries, a constant number of them.
+pub fn detect(names: &[String], files: &BTreeMap<String, String>) -> Result<Recipe, String> {
+    let mut parts = Vec::new();
+    parts.extend(crate::envs_go::detect(names, files));
+    parts.extend(crate::envs_node::detect(names, files));
+    assemble(detect_main(names, files), parts)
 }
 
 fn detect_main(names: &[String], files: &BTreeMap<String, String>) -> Result<Recipe, String> {
@@ -211,16 +396,16 @@ fn detect_main(names: &[String], files: &BTreeMap<String, String>) -> Result<Rec
         ("pyproject.toml", "a pyproject.toml project"),
         ("Pipfile", "a Pipfile project"),
         ("Cargo.toml", "a Rust project"),
-        ("go.mod", "a Go project"),
     ] {
         if has(file) {
-            return Err(format!(
-                "this is {what}; only Python with a requirements.txt, PHP with a composer.json and Node with a package-lock.json are supported so far"
-            ));
+            return Err(format!("this is {what}; {SUPPORTED}"));
         }
     }
-    Err("no dependency file found; only Python with a requirements.txt, PHP with a composer.json and Node with a package-lock.json are supported so far".into())
+    Err(format!("no dependency file found; {SUPPORTED}"))
 }
+
+/// What the cards say when a repository is none of the kinds an environment can be made for.
+const SUPPORTED: &str = "only Python with a requirements.txt, PHP with a composer.json, Go with a go.mod and go.sum and Node with a package-lock.json are supported so far";
 
 /// A requirements file the build can use: only names from the package index. Cost: O(n) in its size, one pass over
 /// the lines, bounded at 200 000 bytes before it is read. Anything that points at an
@@ -635,7 +820,7 @@ impl Orchestrator {
         let base = crate::branch::wanted_base(profile, facts);
         let (sha, names, files) = self
             .ws
-            .read_root(service, &url, &base, &recipe_files())
+            .read_root(service, &url, &base, &recipe_files(), &discover_files())
             .await?;
 
         let recipe = match detect(&names, &files) {
@@ -968,5 +1153,306 @@ mod tests {
         }
         assert!(EnvConfig::from_vars(&v(&[("TASKLANE_ENV_MAX_GB", "0")])).is_err());
         assert!(EnvConfig::from_vars(&v(&[("TASKLANE_ENV_BUILD_SECS", "5")])).is_err());
+    }
+    /// What the three kinds of environment that already exist hash to. A change to how recipes are put together must
+    /// not make a repository whose environment works build it again, so these stay as they are unless a recipe's own
+    /// text is meant to change (then RECIPE_VERSION goes up and these are written again on purpose).
+    #[test]
+    fn environments_that_already_exist_keep_their_hash() {
+        let manifest = r#"{"name":"web","scripts":{"build":"vite build","lint":"oxlint","test":"vitest run"}}"#;
+        let lock = r#"{"lockfileVersion":3,"packages":{"":{"name":"web"},"node_modules/react":{"resolved":"https://registry.npmjs.org/react/-/react-19.0.0.tgz"}}}"#;
+        let python_files = |dir: &str| {
+            let mut m = BTreeMap::from([("requirements.txt".to_string(), "fastapi\n".to_string())]);
+            if !dir.is_empty() {
+                m.insert(format!("{dir}/package.json"), manifest.to_string());
+                m.insert(format!("{dir}/package-lock.json"), lock.to_string());
+            } else {
+                m.insert("package.json".into(), manifest.to_string());
+                m.insert("package-lock.json".into(), lock.to_string());
+            }
+            m
+        };
+        let python_front = detect(
+            &names(&["requirements.txt", "tests", "frontend"]),
+            &python_files("frontend"),
+        )
+        .unwrap();
+        let node_root = detect(
+            &names(&["package.json", "package-lock.json"]),
+            &BTreeMap::from([
+                ("package.json".to_string(), manifest.to_string()),
+                ("package-lock.json".to_string(), lock.to_string()),
+            ]),
+        )
+        .unwrap();
+        let php = detect(
+            &names(&["composer.json", "composer.lock"]),
+            &BTreeMap::from([
+                (
+                    "composer.json".to_string(),
+                    r#"{"require":{"php":"^8.2","ext-json":"*"}}"#.to_string(),
+                ),
+                (
+                    "composer.lock".to_string(),
+                    r#"{"packages":[],"packages-dev":[]}"#.to_string(),
+                ),
+            ]),
+        )
+        .unwrap();
+        let python = detect(
+            &names(&["requirements.txt", "tests"]),
+            &BTreeMap::from([("requirements.txt".to_string(), "fastapi\n".to_string())]),
+        )
+        .unwrap();
+        let got = [
+            ("python", dep_hash(&python, "sha256:base")),
+            ("python+node", dep_hash(&python_front, "sha256:base")),
+            ("node", dep_hash(&node_root, "sha256:base")),
+            ("php", dep_hash(&php, "sha256:base")),
+        ];
+        let want = [
+            ("python", "eacfd6e8b6cb4adf"),
+            ("python+node", "795a5b8afec45bb6"),
+            ("node", "aefb3ad1cf16ea76"),
+            ("php", "e8f28c2503bbe973"),
+        ];
+        for ((lang, hash), (wlang, whash)) in got.iter().zip(want.iter()) {
+            assert_eq!(lang, wlang);
+            assert_eq!(hash, whash, "the {lang} environment would be built again");
+        }
+    }
+
+    const MANIFEST: &str =
+        r#"{"name":"web","scripts":{"build":"tsc && vite build","lint":"oxlint","dev":"vite"}}"#;
+    const LOCK: &str = r#"{"lockfileVersion":3,"packages":{"":{"name":"web"},"node_modules/react":{"version":"19.0.0","resolved":"https://registry.npmjs.org/react/-/react-19.0.0.tgz"}}}"#;
+    const GO_MOD: &str = "module example/api\n\ngo 1.22\n\nrequire github.com/lib/pq v1.10.9\n";
+    const GO_SUM: &str =
+        "github.com/lib/pq v1.10.9 h1:abc=\ngithub.com/lib/pq v1.10.9/go.mod h1:def=\n";
+
+    fn first() -> Recipe {
+        Recipe {
+            language: "python",
+            files: vec![("requirements.txt".into(), "fastapi\n".into())],
+            test_command: "python -m pytest -q".into(),
+            script: "set -eu\necho python\n".into(),
+            env: vec!["PYTHONDONTWRITEBYTECODE=1".into()],
+            links: vec![],
+        }
+    }
+
+    fn node_files(dirs: &[&str]) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        for d in dirs {
+            m.insert(
+                crate::envs::join_path(d, "package.json"),
+                MANIFEST.to_string(),
+            );
+            m.insert(
+                crate::envs::join_path(d, "package-lock.json"),
+                LOCK.to_string(),
+            );
+        }
+        m
+    }
+
+    fn node_parts(dirs: &[&str]) -> Vec<Result<Part, String>> {
+        crate::envs_node::detect(&names(&[]), &node_files(dirs))
+    }
+
+    #[test]
+    fn python_with_a_front_end_is_one_environment_with_one_command_that_runs_both_checks() {
+        let r = assemble(Ok(first()), node_parts(&["frontend"])).unwrap();
+        assert_eq!(r.language, "python+node");
+        assert_eq!(r.test_command, ENV_CHECK);
+        assert_eq!(r.files.len(), 3);
+        assert_eq!(r.links.len(), 1);
+        assert_eq!(
+            r.env,
+            vec!["PYTHONDONTWRITEBYTECODE=1"],
+            "the first language's environment is kept"
+        );
+        assert!(
+            r.script.starts_with("set -eu\necho python\n"),
+            "its own script comes first"
+        );
+        assert!(
+            r.script.contains("python -m pytest -q || fail=1"),
+            "{}",
+            r.script
+        );
+        assert!(r.script.contains("/opt/env/bin/node-check || fail=1"));
+        assert!(r.script.contains("npm ci --ignore-scripts"));
+        assert!(r.script.trim_end().ends_with("node --version"));
+    }
+
+    #[test]
+    fn parts_are_added_to_what_works_and_never_take_it_away() {
+        let php = Recipe {
+            language: "php",
+            test_command: "/opt/env/bin/php-check".into(),
+            ..first()
+        };
+        assert_eq!(
+            assemble(Ok(php), node_parts(&["frontend"]))
+                .unwrap()
+                .language,
+            "php+node"
+        );
+        // parts that cannot be built leave the first language as it was
+        let kept = assemble(Ok(first()), vec![Err("no package-lock.json".into())]).unwrap();
+        assert_eq!(
+            (kept.language, kept.test_command.as_str()),
+            ("python", "python -m pytest -q")
+        );
+        // one part that cannot be built does not take the other away
+        let mixed = assemble(
+            Ok(first()),
+            vec![Err("no go.sum".into()), node_parts(&["web"]).remove(0)],
+        )
+        .unwrap();
+        assert_eq!(mixed.language, "python+node");
+        // nothing else to build: the parts alone, or their own reason
+        assert_eq!(
+            assemble(
+                Err("no dependency file found; only x".into()),
+                node_parts(&["web"])
+            )
+            .unwrap()
+            .language,
+            "node"
+        );
+        assert_eq!(
+            assemble(
+                Err("no dependency file found; only x".into()),
+                vec![Err("no package-lock.json".into())]
+            )
+            .unwrap_err(),
+            "no package-lock.json"
+        );
+        // the first language's own reason is kept when it has one
+        assert_eq!(
+            assemble(
+                Err("no tests found".into()),
+                vec![Err("no package-lock.json".into())]
+            )
+            .unwrap_err(),
+            "no tests found"
+        );
+        assert_eq!(assemble(Err("x".into()), vec![]).unwrap_err(), "x");
+        assert_eq!(assemble(Ok(first()), vec![]).unwrap().language, "python");
+    }
+
+    /// A monorepo: a Go API in `api/`, a Go tool, an Astro site in `web/` and a React admin in `admin/`.
+    fn monorepo() -> (Vec<String>, BTreeMap<String, String>) {
+        let mut files = node_files(&["web", "admin"]);
+        for (k, v) in [
+            ("api/go.mod", GO_MOD),
+            ("api/go.sum", GO_SUM),
+            (
+                "tools/extract/go.mod",
+                "module example/tools/extract\ngo 1.26\n",
+            ),
+        ] {
+            files.insert(k.into(), v.into());
+        }
+        (names(&["api", "web", "admin", "tools", "README.md"]), files)
+    }
+
+    #[test]
+    fn go_and_node_projects_are_one_environment_with_one_command_that_runs_every_check() {
+        let (n, f) = monorepo();
+        let r = detect(&n, &f).unwrap();
+        assert_eq!(r.language, "go+node");
+        assert_eq!(r.test_command, ENV_CHECK);
+        assert_eq!(
+            r.files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            vec![
+                "api/go.mod",
+                "api/go.sum",
+                "tools/extract/go.mod",
+                "admin/package.json",
+                "admin/package-lock.json",
+                "web/package.json",
+                "web/package-lock.json"
+            ]
+        );
+        assert_eq!(
+            r.links.iter().map(|l| l.dst.as_str()).collect::<Vec<_>>(),
+            vec!["admin/node_modules", "web/node_modules"]
+        );
+        // the check commands run in the order the parts were built, each once
+        let order: Vec<usize> = [
+            "/opt/env/bin/go-check || fail=1",
+            "/opt/env/bin/node-check-admin || fail=1",
+            "/opt/env/bin/node-check-web || fail=1",
+        ]
+        .iter()
+        .map(|c| r.script.find(c).unwrap_or_else(|| panic!("{c} is not run")))
+        .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        // the toolchain is installed before the Node projects, and the footer is last
+        assert!(r.script.find("go.dev/dl").unwrap() < r.script.find("npm ci").unwrap());
+        assert!(r.script.trim_end().ends_with("node --version"));
+        assert_eq!(r.script.matches("go.dev/dl/go").count(), 1);
+        // a repository with Python as well keeps Python first
+        let mut with_python = f.clone();
+        with_python.insert("requirements.txt".into(), "fastapi\n".into());
+        let mut n2 = n.clone();
+        n2.extend(names(&["requirements.txt", "tests"]));
+        let r = detect(&n2, &with_python).unwrap();
+        assert_eq!(r.language, "python+go+node");
+        assert!(r
+            .script
+            .starts_with("set -eu\nproxy=\"$1\"\nexport HTTPS_PROXY"));
+        assert!(r.script.find("pip install").unwrap() < r.script.find("go.dev/dl").unwrap());
+    }
+
+    #[test]
+    fn go_on_its_own_gets_the_go_check_and_a_go_module_is_no_longer_unsupported() {
+        let f = BTreeMap::from([
+            ("go.mod".to_string(), GO_MOD.to_string()),
+            ("go.sum".to_string(), GO_SUM.to_string()),
+        ]);
+        let r = detect(&names(&["go.mod", "go.sum", "main.go"]), &f).unwrap();
+        assert_eq!(
+            (r.language, r.test_command.as_str()),
+            ("go", "/opt/env/bin/go-check")
+        );
+        assert!(r.script.starts_with("set -eu\nproxy=\"$1\""));
+        assert!(r.links.is_empty());
+        // the way it was said before: Go is one of the kinds that have an environment
+        for text in [
+            detect(&names(&["Cargo.toml"]), &BTreeMap::new()).unwrap_err(),
+            detect(&names(&["README.md"]), &BTreeMap::new()).unwrap_err(),
+        ] {
+            assert!(text.contains("Go with a go.mod and go.sum"), "{text}");
+        }
+        // a go.mod whose go.sum is missing says so, and a Node project next to it is still built
+        let mut broken = node_files(&["web"]);
+        broken.insert("go.mod".into(), GO_MOD.into());
+        let r = detect(&names(&["go.mod"]), &broken).unwrap();
+        assert_eq!(r.language, "node");
+        let only = BTreeMap::from([("go.mod".to_string(), GO_MOD.to_string())]);
+        let e = detect(&names(&["go.mod"]), &only).unwrap_err();
+        assert!(e.contains("there is no go.sum"), "{e}");
+    }
+
+    #[test]
+    fn the_files_looked_for_in_directories_are_the_manifests_of_go_and_node() {
+        let mut d = discover_files();
+        d.sort();
+        assert_eq!(
+            d,
+            vec!["go.mod", "go.sum", "package-lock.json", "package.json"]
+        );
+        assert!(
+            safe_dir("") && safe_dir("api") && safe_dir("tools/extract") && safe_dir("a_b-c.d")
+        );
+        for bad in [
+            "a b", "../x", ".git", "a/.b", "a//b", "a/b/c/d", "x;y", "a$b", "é",
+        ] {
+            assert!(!safe_dir(bad), "{bad}");
+        }
+        assert!(!safe_dir(&"a".repeat(101)));
     }
 }

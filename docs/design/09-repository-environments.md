@@ -40,9 +40,9 @@ From the files of the default branch at one commit, the plug-in reports a recipe
 | Language | Signals | Environment |
 |---|---|---|
 | Python | `requirements.txt`, `pyproject.toml`, `uv.lock`, `poetry.lock`; version from `.python-version`, `requires-python` or `runtime.txt`, else a default | Python of that version and the dependencies, in `/opt/venv` |
-| Node | `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`; version from `.nvmrc` | dependencies from the lock file |
+| Node | `package-lock.json` (pnpm and yarn are refused with their reason), in the root or up to two directories down | dependencies from the lock file, one project at a time |
 | Rust | `Cargo.lock` | toolchain and fetched crates |
-| Go | `go.sum` | modules |
+| Go | `go.mod` and `go.sum`, in the root or up to two directories down | an official toolchain pinned by checksum, and the modules |
 
 The first slice is **Python only**, and it includes the missing rule above: `requirements.txt` plus a `tests/` folder means `python -m pytest -q`. The others follow the same pattern once it has been proved.
 
@@ -125,6 +125,42 @@ One new table:
 
 A new job kind, `env_build`, runs one build with a lease and a heartbeat like any other job.
 
+### 8. Go, and projects in directories
+
+The repository this phase was built for has a Go API in `api/`, a Go tool in `tools/extract/`, an Astro site in `web/` and a React admin in `admin/`. Before this phase an environment could hold one Node project, at the root or in `frontend/`, and no Go, so nothing of that repository could be run.
+
+**Finding the projects.** `Workspaces::read_root` reads the root's entries, then looks for `go.mod`, `go.sum`, `package.json` and `package-lock.json` in the root and at most two directories below it, with three `git ls-tree` calls (the root, then every directory one level down in one call, then every directory two levels down in one call) and one `git show` per file it keeps. Directories that hold dependencies, build output or assets (`node_modules`, `vendor`, `dist`, `public`, `docs`, `data`, ...) and hidden ones are not entered, names with anything but letters, digits, `.`, `_` and `-` are not used (they are written into shell scripts and into paths of the image), and at most 200 directories per step and 40 files are read. A Node project is a directory with a `package.json`; at most four are prepared, each installed under `/opt/env/<directory>` with its own check `node-check-<directory>`; a Go repository is one part whatever the number of its modules (at most six), because there is one toolchain and one module cache.
+
+**The toolchain.** Debian's Go is too old for any `go.mod` written this year, so the build downloads the official release from `go.dev` (it redirects to `dl.google.com`) and checks its SHA-256 against the value pinned in the code before unpacking it; the pinned values are those go.dev publishes for the newest patch release of each minor version this build keeps up with, and a table entry is added when a new minor version comes out. The one used is the oldest that is at least what the `go` and `toolchain` lines ask for, so a module is built with what its CI most likely uses. Go itself never downloads a toolchain (`GOTOOLCHAIN=local`). The download is done by the image's Node (`NODE_USE_ENV_PROXY=1`, so it goes through the proxy like everything else) because the image has no `curl` and installing one would need `apt` for a single download.
+
+**The modules.** `go mod download` in a directory that holds only that module's `go.mod` and `go.sum`, from `proxy.golang.org`. Go checks each download against `go.sum`, which the repository committed, so the checksum database is not consulted (`GOSUMDB=off`) and one host less is allowed. Module code is not run: there is no `go generate`, `go install` or `go run`, cgo is off, and a `replace` that points at a directory of the checkout is refused because the build has no checkout.
+
+**Running the check in the sandbox.** Two facts of the sandbox decided the shape of `go-check`, and both were found by running it, not by reading: `/tmp` and `/home/agent` are tmpfs mounts and Docker mounts a tmpfs `noexec` unless told otherwise, so `go test` failed with `fork/exec ... permission denied`; and compiling the standard library takes 43 of the 60 seconds of a first run on two CPUs, which is half of the two-minute default limit of the agent's shell tool, and more on a busy host. So Go's temporary files and build cache live in `/work/.tl-go`, which is on the host's disk (programs can run there) and holds a `.gitignore` containing `*`, so it never reaches a commit even if the run is cut short; and the standard library is compiled once at build time into `/opt/env/gocache` and copied to the checkout on the first run (a first check went from about a minute to 22 seconds, a second takes 4). The sandbox itself is unchanged: its mounts, limits and the single allowed test command stay as they are.
+
+A package that embeds a directory only a build makes (`//go:embed all:dist` in a repository whose CI runs `mkdir -p api/adminui/dist && touch ...` first) does not compile in a fresh checkout. `go-check` asks `go list` for the embed patterns, and for a pattern that is a plain directory name that does not exist it makes the directory with one placeholder file for the length of the run, then removes it.
+
+**Cost** (M modules, P Node projects, D directories listed, F files kept, n bytes of manifests):
+
+| What | Cost |
+|---|---|
+| Finding the projects, every ten minutes per repository with an environment | 3 `git ls-tree` calls over at most 2 x 200 directories and the root, plus F <= 40 `git show`: O(D + F), not the size of the repository |
+| Detecting the recipe | O(n): one pass over each `go.mod` (<= 200 KB), one parse of each `package.json` and lock file (<= 8 MB), at most 6 + 4 projects |
+| One build, only when the inputs change | the toolchain (67 MB, once), `go build std` (43 s on two CPUs), one `go mod download` per module with requirements, `npm ci` per Node project. Measured on a Go monorepo with two Node projects: 128 s; 740 MB as Docker counts it |
+| The check | copying the compiled standard library once per checkout (170 MB), then per module one build, one vet and one test run, and what they do. Measured: 22 s for the three Go modules the first time, 4 s the second |
+| Disk | about 450 MB per environment for Go (270 toolchain, 170 standard library, 9 modules) on top of the Node projects; the cleaner's keep-five rule applies as before |
+
+**Risks.**
+
+| Risk | Control | Residual |
+|---|---|---|
+| The toolchain archive is replaced on the way | SHA-256 pinned in the code, checked before unpacking; only `go.dev` and `dl.google.com` are reachable for it | None short of a break in SHA-256 |
+| A module is replaced on the way or in the proxy | Go checks it against the committed `go.sum` | A `go.sum` that was wrong when it was committed |
+| A module runs code during the build | The build only downloads and unpacks; no generate, install, run or cgo | The same trust as the repository's own CI when the checks run, in the sandbox, without a network |
+| A directory name from the repository reaches a shell script | Names are limited to plain characters, at most three levels, none hidden, and none that the image already uses (`bin`, `go`, `gomod`, `node`, `tools`) | None found |
+| The placeholder logic deletes something | It removes only the paths it created in that run, recorded in a file in the checkout; the sandbox could already delete anything it can write | None beyond the sandbox's own limits |
+
+Not done: private modules (the proxy cannot serve them and the build has no credentials), `go.work`, cgo, `-race`, Rust, and a way to give a repository's checks environment variables other than in the test command.
+
 ## Risks and controls
 
 | Risk | Control | Residual |
@@ -140,8 +176,9 @@ A new job kind, `env_build`, runs one build with a lease and a heartbeat like an
 0. **Spike. Done**, see the table above. The 3 GB and 10 minute caps are far above what this repository needs; they stay as ceilings.
 1. **Python slice. Done.** Recipe detection, table `repo_envs` (migration 0038), a loop in the daemon instead of a queue job (builds are per repository, not per ticket, and a row is claimed with an update so two daemons cannot build the same one), per-run image selection with the name check in the engine, the repository card with the opt-in switch and state, the default test command, documentation and tests (detection, requirements checks, a build with a recording fake Docker, the engine's name check, the fallback to the shared image, the card). Not done: a protected pattern for the cleaner (its keep-five rule was enough so far).
 2. **PHP (composer). Done**, see "PHP" in the operations guide: the same builder, with `composer install --no-scripts --no-plugins` (no package code runs), a `php-check` command (syntax and PHPStan, offline) as the test command, and `links` (migration 0041) to copy the image's `vendor` into the checkout when a run starts.
-3. **Node. Done**, see "Node" in the operations guide: `npm ci --ignore-scripts` from `package-lock.json` (at the root or in `frontend/`), alone or added to Python or PHP as one environment with one command (`env-check`) that runs both checks; `node_modules` is copied into the checkout through the same `links`.
-4. **Rust and Go.**
+3. **Node. Done**, see "Node" in the operations guide: `npm ci --ignore-scripts` from `package-lock.json`, alone or added to Python or PHP as one environment with one command (`env-check`) that runs every check; `node_modules` is copied into the checkout through the same `links`. Since phase 4 a repository may have several Node projects (`web/`, `admin/`), each with its own check.
+4. **Go, and projects in directories. Done**, see "Go" in the operations guide and section 8 below.
+5. **Rust.** Not done.
 
 ## Open questions
 

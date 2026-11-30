@@ -189,6 +189,105 @@ async fn git_net(dir: &Path, args: &[&str], credentials: Option<String>) -> Resu
     .await
 }
 
+/// Directories that never hold a project of their own: dependencies, build output, assets and documents. They are
+/// not entered while looking for project files, so a vendored copy or a build folder is never taken for a project.
+const NOT_PROJECTS: &[&str] = &[
+    "node_modules",
+    "vendor",
+    "dist",
+    "build",
+    "out",
+    "target",
+    "public",
+    "static",
+    "assets",
+    "images",
+    "img",
+    "fonts",
+    "docs",
+    "doc",
+    "data",
+    "coverage",
+];
+
+/// At most this many directories are listed in one step of the search for project files, and at most this many
+/// project files are read; a repository with more is read up to the limit, in path order.
+const MAX_DIRS: usize = 200;
+pub const MAX_PROJECT_FILES: usize = 40;
+
+/// A directory name worth entering: a plain name that is not on the `NOT_PROJECTS` list and is not hidden.
+fn enterable(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !NOT_PROJECTS.contains(&name)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The entries directly inside each of `dirs` ("" is the root) at commit `sha`: (is a directory, full path). One
+/// `git ls-tree` call whatever the number of directories. Cost: O(entries listed).
+async fn ls_entries(
+    mirror: &Path,
+    sha: &str,
+    dirs: &[String],
+) -> Result<Vec<(bool, String)>, Error> {
+    let mut args: Vec<String> = vec!["ls-tree".into(), "-z".into(), sha.to_string()];
+    if !dirs.is_empty() {
+        args.push("--".into());
+        args.extend(dirs.iter().map(|d| format!("{d}/")));
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = git(mirror, &args).await?;
+    Ok(out
+        .split('\0')
+        .filter_map(|entry| {
+            let (meta, path) = entry.split_once('\t')?;
+            let kind = meta.split_whitespace().nth(1)?;
+            Some((kind == "tree", path.to_string()))
+        })
+        .collect())
+}
+
+/// Paths of the files named in `wanted` (`go.mod`, `package.json`) that sit in the root of commit `sha` or at most two
+/// directories below it, sorted, at most `MAX_PROJECT_FILES`. A project is usually at the root, or one level down
+/// (`api/`, `web/`), or two (`tools/extract/`); further down it is not looked for.
+/// Cost: three `git ls-tree` calls (the root, the directories one level down, the ones two levels down), each over at
+/// most `MAX_DIRS` directories: O(D + entries listed) for D directories, and not the size of the repository.
+async fn project_files(mirror: &Path, sha: &str, wanted: &[&str]) -> Result<Vec<String>, Error> {
+    if wanted.is_empty() {
+        return Ok(vec![]);
+    }
+    let wanted_name = |path: &str| wanted.contains(&path.rsplit('/').next().unwrap_or(""));
+    let mut found = Vec::new();
+    let mut level: Vec<String> = Vec::new();
+    let mut dirs: Vec<String> = vec![];
+    for step in 0..3 {
+        let entries = ls_entries(mirror, sha, &dirs).await?;
+        level.clear();
+        for (is_dir, path) in entries {
+            let name = path.rsplit('/').next().unwrap_or("");
+            if is_dir {
+                if step < 2 && enterable(name) {
+                    level.push(path);
+                }
+            } else if wanted_name(&path) {
+                found.push(path);
+            }
+        }
+        if level.is_empty() {
+            break;
+        }
+        level.sort();
+        level.truncate(MAX_DIRS);
+        dirs = std::mem::take(&mut level);
+    }
+    found.sort();
+    found.dedup();
+    found.truncate(MAX_PROJECT_FILES);
+    Ok(found)
+}
+
 impl Workspaces {
     pub fn new(root: PathBuf) -> Self {
         Workspaces { root }
@@ -408,16 +507,20 @@ impl Workspaces {
         })
     }
 
-    /// Cost: one fetch (network, proportional to the objects that are new), `ls-tree` O(E) for E root entries, and one
-    /// `git show` per path asked for (here one): nothing is checked out and nothing is copied.
-    /// What the base branch holds at its root, read from the source as it is now without a checkout: the
-    /// commit, the names of the root entries and the text of those of `paths` that exist.
+    /// What the base branch holds, read from the source as it is now without a checkout: the commit, the names of the
+    /// root entries, and the text of the files wanted: those of `paths` that exist, and every file named in
+    /// `discover` (`go.mod`, `package.json`) in the root or at most two directories below it, so a project that lives
+    /// in `api/` or `tools/extract/` is found too (see `project_files`).
+    /// Cost: one fetch (network, proportional to the objects that are new), `ls-tree` O(E) for E root entries, three
+    /// more `ls-tree` calls over at most `MAX_DIRS` directories, and one `git show` per file read (the paths asked
+    /// for and at most `MAX_PROJECT_FILES` found): nothing is checked out and nothing is copied.
     pub async fn read_root(
         &self,
         service: &str,
         url: &str,
         base: &str,
         paths: &[&str],
+        discover: &[&str],
     ) -> Result<
         (
             String,
@@ -461,6 +564,14 @@ impl Workspaces {
         for p in paths {
             if let Ok(text) = git(&mirror, &["show", &format!("{sha}:{p}")]).await {
                 files.insert((*p).to_string(), text);
+            }
+        }
+        for p in project_files(&mirror, &sha, discover).await? {
+            if files.contains_key(&p) {
+                continue;
+            }
+            if let Ok(text) = git(&mirror, &["show", &format!("{sha}:{p}")]).await {
+                files.insert(p, text);
             }
         }
         Ok((sha, names, files))
@@ -868,6 +979,30 @@ impl Workspaces {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_directories_that_can_hold_a_project_are_entered() {
+        for ok in ["api", "web", "tools", "a.b", "x_y", "x-y", "Admin2"] {
+            assert!(enterable(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ".github",
+            ".git",
+            "node_modules",
+            "vendor",
+            "dist",
+            "public",
+            "docs",
+            "data",
+            "a b",
+            "a$b",
+            "a;b",
+            "é",
+        ] {
+            assert!(!enterable(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn urls_lose_their_credentials() {
