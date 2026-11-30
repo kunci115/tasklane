@@ -707,6 +707,46 @@ class RunTokens(Base):
         self.assertEqual(r, {"closed": False, "reason": "merged"})
         self.assertEqual(self.writes(), [])
 
+    def test_finish_pr_closes_an_open_pull_request_nobody_touched_and_removes_its_branch(self):
+        self.own_pr()
+        r = self.ok("finish_pr", {"service": "acme/one", "pr": "8", "token": PASSED_TOKEN,
+                                  "expect_head": "aaa", "comment": "The issue was closed."})
+        self.assertEqual(r, {"done": True, "closed": True, "branch_removed": True, "merged": False})
+        self.assertEqual(self.writes(), [("POST", "/repos/acme/one/issues/8/comments"),
+                                         ("PATCH", "/repos/acme/one/pulls/8"),
+                                         ("DELETE", "/repos/acme/one/git/refs/heads/tasklane/288")])
+
+    def test_finish_pr_leaves_a_pull_request_someone_pushed_to_alone(self):
+        self.own_pr()
+        r = self.ok("finish_pr", {"service": "acme/one", "pr": "8", "token": PASSED_TOKEN, "expect_head": "bbb"})
+        self.assertEqual(r, {"done": False, "reason": "changed"})
+        self.assertEqual(self.writes(), [])
+
+    def test_finish_pr_leaves_a_pull_request_of_a_person_alone(self):
+        self.own_pr(user={"login": "alice", "type": "User"})
+        r = self.ok("finish_pr", {"service": "acme/one", "pr": "8", "token": PASSED_TOKEN, "expect_head": "aaa"})
+        self.assertEqual(r, {"done": False, "reason": "not_ours"})
+        self.assertEqual(self.writes(), [])
+
+    def test_finish_pr_removes_only_the_branch_of_a_merged_pull_request(self):
+        self.own_pr(state="closed", merged=True)
+        r = self.ok("finish_pr", {"service": "acme/one", "pr": "8", "token": PASSED_TOKEN})
+        self.assertEqual(r, {"done": True, "closed": False, "branch_removed": True, "merged": True})
+        self.assertEqual(self.writes(), [("DELETE", "/repos/acme/one/git/refs/heads/tasklane/288")])
+
+    def test_finish_pr_again_finds_nothing_left_to_do(self):
+        self.own_pr(state="closed")
+        self.fake.routes[("DELETE", "/repos/acme/one/git/refs/heads/tasklane/288")] = (
+            422, {}, {"message": "Reference does not exist"})
+        r = self.ok("finish_pr", {"service": "acme/one", "pr": "8", "token": PASSED_TOKEN, "expect_head": "aaa"})
+        self.assertEqual(r, {"done": True, "closed": False, "branch_removed": False, "merged": False})
+
+    def test_finish_pr_never_removes_the_base_or_the_default_branch(self):
+        self.own_pr(head={"ref": "main", "sha": "aaa", "repo": {"full_name": "acme/one"}})
+        r = self.ok("finish_pr", {"service": "acme/one", "pr": "8", "token": PASSED_TOKEN, "expect_head": "aaa"})
+        self.assertEqual(r["branch_removed"], False)
+        self.assertEqual(self.writes(), [("PATCH", "/repos/acme/one/pulls/8")])
+
     def test_close_pr_again_only_removes_what_is_left(self):
         self.own_pr(state="closed")
         self.fake.routes[("DELETE", "/repos/acme/one/git/refs/heads/tasklane/288")] = (

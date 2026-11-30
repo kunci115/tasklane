@@ -366,6 +366,10 @@ def handle(op, params):
         open(os.path.join(STATE, "pr_body"), "w").write(params.get("body") or "")
         open(os.path.join(STATE, "pr_base"), "w").write(params.get("base") or "")
         return {"pr": str(7 + len(read_json("closed_prs.json", [])))}
+    if op == "finish_pr":
+        with open(os.path.join(STATE, "finish.log"), "a") as fh:
+            fh.write(json.dumps({k: v for k, v in params.items() if k != "token"}) + "\n")
+        return {"done": True, "closed": True, "branch_removed": True, "merged": False}
     if op == "close_pr":
         if flag("no_close_pr"):
             raise KeyError(op)

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **An ended ticket cleans up after itself.** Ten minutes after a ticket ends (done, closed by a person, stale or duplicate), its pull request is closed if still open and its branch removed; a merged pull request only loses its branch. Only what tasklane made, and only while nobody pushed to it since (the new `finish_pr` operation of the GitHub plug-in refuses a pull request of a person, from a fork, or with a newer head). A ticket with no recorded head is left alone, a failure is retried three times, and `TASKLANE_CLEANUP=off` turns it off. Live logs older than a week are deleted by the hourly sweep.
 - **The ticket page fits a phone.** Its two columns (plan and diff, then details and timeline) did not stack on a narrow screen, so the right column was squeezed to 70 pixels and the page scrolled sideways. They stack below 980 pixels now.
 - **Watch the agent work, live.** Each ticket page has a "Live agent log" card that follows the run as it happens: what the agent says, which tool it calls (file, command, search) and the start of each result, refreshed every two seconds. The engine now asks the Claude CLI for `stream-json` and writes a condensed, secret-scrubbed log per run (at most 1 MiB, `<data dir>/live/t<ticket>.jsonl`); the card says "running" while a job is running and "last run" afterwards.
 - **The agent no longer shows as "not connected" while it works.** The engine answered one request at a time, so its status check waited behind a long run and timed out. Status and capability checks are now answered at once.

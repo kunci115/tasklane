@@ -1287,6 +1287,44 @@ def op_close_pr(params):
     return {"closed": True, "branch_removed": removed}
 
 
+def op_finish_pr(params):
+    """Tidy up after a ticket that ended: close the pull request tasklane opened for it when it is still
+    open, and remove its branch. Touches only what tasklane made: a pull request of a person or from a fork
+    is `not_ours`, and one whose head is no longer `expect_head` (someone pushed to it) is `changed`, so
+    nothing a person has worked on is ever removed. A merged pull request only loses its branch. Safe to
+    repeat: what is already gone is not an error."""
+    svc, pr, tok = p_service(params), p_num(params, "pr"), need_token(params)
+    expect = params.get("expect_head")
+    d = api("GET", f"/repos/{svc}/pulls/{pr}", auth=tok).data or {}
+    head, user = d.get("head") or {}, d.get("user") or {}
+    same_repo = str((head.get("repo") or {}).get("full_name") or "").lower() == svc.lower()
+    try:
+        mine = own_bot_login()
+    except PluginError:
+        mine = ""
+    if not same_repo or user.get("type") != "Bot" or (mine and user.get("login") != mine):
+        return {"done": False, "reason": "not_ours"}
+    merged = bool(d.get("merged"))
+    if not merged and isinstance(expect, str) and expect and head.get("sha") != expect:
+        return {"done": False, "reason": "changed"}
+    closed = False
+    if d.get("state") == "open" and not merged:
+        note = params.get("comment")
+        if isinstance(note, str) and note.strip():
+            api("POST", f"/repos/{svc}/issues/{pr}/comments", auth=tok, body={"body": note})
+        api("PATCH", f"/repos/{svc}/pulls/{pr}", auth=tok, body={"state": "closed"})
+        closed = True
+    branch = str(head.get("ref") or "")
+    base = str((d.get("base") or {}).get("ref") or "")
+    default = str(((d.get("base") or {}).get("repo") or {}).get("default_branch") or "")
+    removed = False
+    if BRANCH_RE.fullmatch(branch) and branch not in (base, default):
+        ref = urllib.parse.quote(branch, safe="/")
+        r = api("DELETE", f"/repos/{svc}/git/refs/heads/{ref}", auth=tok, allow=(404, 422))
+        removed = r.status not in (404, 422)
+    return {"done": True, "closed": closed, "branch_removed": removed, "merged": merged}
+
+
 def op_in_branch(params):
     """Is this commit part of that branch? (Promotion check: a change merged into dev is 'in' main once main has it.)"""
     svc, sha, branch = p_service(params), p_str(params, "sha"), p_str(params, "branch")
@@ -1441,7 +1479,7 @@ OPS = {
     "set_labels": op_set_labels, "detect_facts": op_detect_facts, "read_overrides": op_read_overrides,
     "repo_url": op_repo_url, "mint_run_token": op_mint_run_token,
     "open_pr": op_open_pr, "get_checks": op_get_checks, "get_user": op_get_user, "list_pulls": op_list_pulls, "get_pull": op_get_pull, "create_repo": op_create_repo,
-    "merge_pr": op_merge_pr, "close_pr": op_close_pr, "list_pr_feedback": op_list_pr_feedback, "verify_webhook": op_verify_webhook,
+    "merge_pr": op_merge_pr, "close_pr": op_close_pr, "finish_pr": op_finish_pr, "list_pr_feedback": op_list_pr_feedback, "verify_webhook": op_verify_webhook,
     "app_manifest_convert": op_app_manifest_convert, "list_installations": op_list_installations,
     "claim_repo": op_claim_repo, "release_repo": op_release_repo, "takeover_repo": op_takeover_repo,
 }

@@ -431,6 +431,22 @@ impl Workspaces {
                 }
             }
         }
+        // the agent's live logs: a week is long enough to read what a finished run did
+        if let Ok(mut rd) = tokio::fs::read_dir(self.root.join("live")).await {
+            while let Ok(Some(e)) = rd.next_entry().await {
+                let old = e
+                    .metadata()
+                    .await
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|a| a > Duration::from_secs(7 * 24 * 3600))
+                    .unwrap_or(false);
+                if old && e.path().extension().is_some_and(|x| x == "jsonl") {
+                    let _ = tokio::fs::remove_file(e.path()).await;
+                }
+            }
+        }
         if let Ok(mut rd) = tokio::fs::read_dir(self.root.join("mirrors")).await {
             while let Ok(Some(e)) = rd.next_entry().await {
                 let _ = git(&e.path(), &["worktree", "prune"]).await;

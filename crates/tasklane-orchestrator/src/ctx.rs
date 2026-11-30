@@ -32,6 +32,8 @@ pub struct Config {
     pub min_free_mem_mb: u64,
     /// ... or less free disk than this where mirrors and worktrees live (GB; 0 = no check).
     pub min_free_disk_gb: u64,
+    /// Take away the pull request and branch an ended ticket left behind (off: `TASKLANE_CLEANUP=off`).
+    pub cleanup_ended: bool,
     /// Also ask the model whether a new ticket duplicates a recent one (a person still decides).
     pub duplicate_model: bool,
     /// Seconds between CI checks.
@@ -81,6 +83,7 @@ impl Config {
             max_in_ci: 5,
             min_free_mem_mb: 0,
             min_free_disk_gb: 0,
+            cleanup_ended: true,
             duplicate_model: false,
             ci_poll_secs: 30.0,
             ci_timeout_secs: 3600,

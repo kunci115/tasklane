@@ -135,6 +135,7 @@ impl Orchestrator {
         }
         self.fill_missing_titles().await;
         self.settle_closed_issues().await;
+        self.settle_leftovers().await;
         self.settle_merged().await;
         self.settle_release().await;
         // Advance the cursor only after every item was handled (not while some were held back).
@@ -198,6 +199,83 @@ impl Orchestrator {
                 eprintln!("settle: closing ticket {service}#{reference}: {e}");
             }
         }
+    }
+
+    /// A ticket that ended leaves its pull request and branch on the ticket source. Ten minutes after it ended
+    /// (time to change one's mind) they are taken away, once: the pull request is closed when it is still open,
+    /// the branch removed. Only what tasklane made, and only while nobody pushed to it since: the source
+    /// refuses anything else, and a ticket with no recorded head is left alone. A few per pass; a failure
+    /// is tried again in a quarter of an hour, three times at most.
+    async fn settle_leftovers(&self) {
+        if !self.cfg.cleanup_ended {
+            return;
+        }
+        let rows: Vec<(i64, Option<String>, Option<String>, i16)> = sqlx::query_as(
+            "SELECT t.id, t.pr_ref, t.pushed_head, t.cleanup_tries
+             FROM tickets t JOIN services s ON s.id = t.service_id
+             WHERE s.source = $1 AND NOT s.archived
+               AND t.state IN ('closed_done', 'closed_rejected', 'closed_stale', 'closed_duplicate')
+               AND t.cleaned_at IS NULL
+               AND t.updated_at < now() - interval '10 minutes'
+               AND (t.cleanup_tried_at IS NULL OR t.cleanup_tried_at < now() - interval '15 minutes')
+             ORDER BY t.cleanup_tried_at NULLS FIRST, t.id LIMIT 10",
+        )
+        .bind(&self.cfg.source_name)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        for (id, pr, head, tries) in rows {
+            let _ = sqlx::query(
+                "UPDATE tickets SET cleanup_tried_at = now(), cleanup_tries = cleanup_tries + 1 WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&self.pool)
+            .await;
+            let detail = match (pr, head) {
+                (None, _) => Ok(json!({"left": "no pull request"})),
+                (Some(_), None) => Ok(
+                    json!({"left": "no recorded head, so nothing is known about who changed it"}),
+                ),
+                (Some(pr), Some(head)) => self.finish_pr(id, &pr, &head).await,
+            };
+            let detail = match detail {
+                Ok(d) => d,
+                Err(e) if tries + 1 >= 3 => json!({"gave_up": e.to_string()}),
+                Err(e) => {
+                    eprintln!("cleanup: ticket {id}: {e}");
+                    continue;
+                }
+            };
+            let _ = sqlx::query("UPDATE tickets SET cleaned_at = now() WHERE id = $1")
+                .bind(id)
+                .execute(&self.pool)
+                .await;
+            let _ = sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('sync', 'ticket.cleaned', $1, $2)")
+                .bind(id)
+                .bind(detail)
+                .execute(&self.pool)
+                .await;
+        }
+    }
+
+    async fn finish_pr(&self, id: i64, pr: &str, head: &str) -> Result<Value, Error> {
+        let t = self.load_ticket(id).await?;
+        let token = self
+            .run_token(&t, &["contents:write", "pull_requests:write"])
+            .await?;
+        let note = format!(
+            "Closed: the issue #{} ended, so this pull request is no longer needed.\n\n{}",
+            t.external_ref,
+            crate::MARKER
+        );
+        self.source
+            .call(
+                "finish_pr",
+                json!({"service": t.service, "pr": pr, "expect_head": head, "comment": note, "token": token}),
+                self.cfg.call_timeout,
+            )
+            .await
+            .map_err(Error::from)
     }
 
     /// End one live ticket because its issue was closed on the ticket source.

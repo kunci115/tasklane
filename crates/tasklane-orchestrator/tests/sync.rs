@@ -379,3 +379,71 @@ async fn a_ticket_whose_issue_was_closed_on_the_source_is_closed_and_its_waiting
     w.orch.sync_once().await.unwrap();
     assert_eq!(state(&w.pool, merged).await, "closed_done");
 }
+
+#[tokio::test]
+async fn an_ended_ticket_gets_its_pull_request_and_branch_taken_away_once_and_only_after_a_while() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    write(
+        &w,
+        "services.json",
+        serde_json::json!([
+            {"external_id": "org/repo", "default_branch": "main", "archived": false, "private": true}
+        ]),
+    );
+    let with_pr = ticket(&w, "T-pr").await;
+    let without_pr = ticket(&w, "T-none").await;
+    let fresh = ticket(&w, "T-fresh").await;
+    let unknown_head = ticket(&w, "T-nohead").await;
+    for (id, pr, head, ago) in [
+        (with_pr, Some("7"), Some("abc123"), "1 hour"),
+        (without_pr, None, None, "1 hour"),
+        (fresh, Some("8"), Some("def456"), "1 minute"),
+        (unknown_head, Some("9"), None, "1 hour"),
+    ] {
+        sqlx::query(&format!(
+            "UPDATE tickets SET state = 'closed_rejected', pr_ref = $2, pushed_head = $3, updated_at = now() - interval '{ago}' WHERE id = $1"
+        ))
+        .bind(id)
+        .bind(pr)
+        .bind(head)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+
+    w.orch.sync_once().await.unwrap();
+
+    let log = std::fs::read_to_string(w.state_dir().join("finish.log")).unwrap();
+    let calls: Vec<serde_json::Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(calls.len(), 1, "{log}");
+    assert_eq!(calls[0]["pr"], "7");
+    assert_eq!(calls[0]["expect_head"], "abc123");
+    let cleaned = |id: i64| {
+        let pool = w.pool.clone();
+        async move {
+            count(
+                &pool,
+                &format!("SELECT count(*) FROM tickets WHERE id = {id} AND cleaned_at IS NOT NULL"),
+            )
+            .await
+        }
+    };
+    assert_eq!(cleaned(with_pr).await, 1);
+    assert_eq!(cleaned(without_pr).await, 1);
+    assert_eq!(cleaned(unknown_head).await, 1);
+    assert_eq!(cleaned(fresh).await, 0, "ten minutes have not passed");
+    assert!(audit_actions(&w.pool, with_pr)
+        .await
+        .contains(&"ticket.cleaned".to_string()));
+
+    // a second pass does not touch it again
+    w.orch.sync_once().await.unwrap();
+    let log = std::fs::read_to_string(w.state_dir().join("finish.log")).unwrap();
+    assert_eq!(log.lines().count(), 1);
+}
