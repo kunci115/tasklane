@@ -541,7 +541,7 @@ async fn a_page_on_another_address_is_refused_before_the_token_is_looked_at() {
     for (origin, want) in [
         ("http://evil.example", StatusCode::FORBIDDEN),
         ("null", StatusCode::FORBIDDEN),
-        ("http://dev.lan:18092", StatusCode::FORBIDDEN),
+        ("http://dev.lan:8081", StatusCode::FORBIDDEN),
         ("http://dev.lan:8080", StatusCode::OK),
     ] {
         let mut r = rpc(Some(&t), &ping);
