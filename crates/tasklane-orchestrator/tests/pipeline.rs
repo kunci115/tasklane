@@ -1371,6 +1371,38 @@ async fn a_ticket_made_from_a_security_alert_waits_for_a_person_at_the_alert_s_l
 }
 
 #[tokio::test]
+async fn a_ticket_made_from_an_apps_report_waits_for_a_person_at_any_level_and_says_it_is_one() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    let t = ticket(&w, "T-report").await;
+    sqlx::query(
+        "UPDATE tickets SET require_approval = true, reporter_platform = 'webapp' WHERE id = $1",
+    )
+    .bind(t)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    drive(&w).await;
+    assert_eq!(
+        state(&w.pool, t).await,
+        "awaiting_approval",
+        "the repository is in full mode and the text is plain: only the report decides"
+    );
+    let (level, why): (i16, serde_json::Value) =
+        sqlx::query_as("SELECT level, level_reasons FROM tickets WHERE id = $1")
+            .bind(t)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(level, 1);
+    let why = why.to_string();
+    assert!(why.contains("a report from an app's user"), "{why}");
+    assert!(!why.contains("security alert"), "{why}");
+}
+
+#[tokio::test]
 async fn a_message_reaches_the_next_run_once_and_a_stopped_run_starts_again_without_using_an_attempt(
 ) {
     let Some(pool) = test_pool().await else {

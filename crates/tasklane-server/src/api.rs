@@ -8,12 +8,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::verify_hs256;
-use crate::tickets::{create_ticket, CreateError, Created};
-use crate::{now_unix, AppState};
+use crate::AppState;
 
 /// Just `/healthz` and `/readyz`: all a worker-role process serves.
 pub fn health_routes() -> Router<Arc<AppState>> {
@@ -32,7 +29,9 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route(
             "/api/v1/report",
-            post(report).layer(DefaultBodyLimit::max(64 * 1024)),
+            post(crate::reports::report)
+                .layer(DefaultBodyLimit::max(64 * 1024))
+                .get(crate::reports::list),
         )
         .route(
             "/api/v1/webhook/source",
@@ -251,98 +250,8 @@ async fn ready(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
-fn err(status: StatusCode, msg: &str) -> Response {
+pub(crate) fn err(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({"error": msg}))).into_response()
-}
-
-#[derive(Deserialize)]
-struct ReportIn {
-    title: String,
-    #[serde(default)]
-    body: String,
-}
-
-/// The "report a problem" button. The app signs a short token (HS256) with a
-/// secret it shares with tasklane. Claims: `iss` = platform name, `sub` = the
-/// reporter, `svc` = the repository the report is for, `exp`. The app, not the
-/// browser, decides `svc`, so a reporter cannot aim a report at another repository.
-async fn report(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(input): Json<ReportIn>,
-) -> Response {
-    let Some(token) = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    else {
-        return err(StatusCode::UNAUTHORIZED, "missing bearer token");
-    };
-    // The issuer is read from the unverified payload only to choose which secret to check with.
-    let iss = token
-        .split('.')
-        .nth(1)
-        .and_then(base64_decode)
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.get("iss").and_then(Value::as_str).map(str::to_string));
-    let Some(secret) = iss.as_ref().and_then(|i| st.jwt_secrets.get(i)) else {
-        return err(StatusCode::UNAUTHORIZED, "unknown platform");
-    };
-    let claims = match verify_hs256(token, secret.as_bytes(), now_unix()) {
-        Ok(c) => c,
-        Err(_) => return err(StatusCode::UNAUTHORIZED, "invalid token"),
-    };
-    let (Some(sub), Some(svc)) = (
-        claims.get("sub").and_then(Value::as_str),
-        claims.get("svc").and_then(Value::as_str),
-    ) else {
-        return err(StatusCode::UNAUTHORIZED, "token needs sub and svc");
-    };
-    let reporter = format!("{}:{}", iss.as_deref().unwrap_or(""), sub);
-    let via = format!("{} by {}", iss.as_deref().unwrap_or(""), sub);
-    match create_ticket(
-        &st.orch,
-        svc,
-        &reporter,
-        &input.title,
-        &input.body,
-        &via,
-        st.user_daily_limit,
-    )
-    .await
-    {
-        Ok(Created::New(reference)) => (
-            StatusCode::CREATED,
-            Json(json!({"ref": reference, "duplicate": false})),
-        )
-            .into_response(),
-        Ok(Created::Duplicate(reference)) => (
-            StatusCode::OK,
-            Json(json!({"ref": reference, "duplicate": true})),
-        )
-            .into_response(),
-        Err(CreateError::BadTitle) => err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "title must be 1 to 200 characters",
-        ),
-        Err(CreateError::BodyTooLong) => err(StatusCode::UNPROCESSABLE_ENTITY, "body is too long"),
-        Err(CreateError::UnknownService) => err(StatusCode::NOT_FOUND, "unknown service"),
-        Err(CreateError::ReadOnlyService) => err(
-            StatusCode::CONFLICT,
-            "this service is not accepting reports",
-        ),
-        Err(CreateError::LimitReached) => {
-            err(StatusCode::TOO_MANY_REQUESTS, "daily report limit reached")
-        }
-        Err(CreateError::Source) => err(StatusCode::BAD_GATEWAY, "could not create the ticket"),
-        Err(CreateError::Db) => err(StatusCode::INTERNAL_SERVER_ERROR, "database error"),
-    }
-}
-
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine;
-    URL_SAFE_NO_PAD.decode(s).ok()
 }
 
 /// Webhooks from the ticket source: the plug-in checks the signature; a valid

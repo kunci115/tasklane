@@ -46,10 +46,15 @@ pub async fn create_ticket(
 }
 
 /// What a ticket must go through whatever triage says: wait for a person, and a level it can not be below.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TicketOpts {
     pub require_approval: bool,
     pub min_level: i16,
+    /// Labels the issue gets besides `tasklane`.
+    pub labels: Vec<String>,
+    /// The app the report came from (the report button's platform), kept on the ticket so that the platform's
+    /// reports can be counted and listed through an index.
+    pub platform: Option<String>,
 }
 
 impl Default for TicketOpts {
@@ -57,6 +62,8 @@ impl Default for TicketOpts {
         TicketOpts {
             require_approval: false,
             min_level: 1,
+            labels: Vec::new(),
+            platform: None,
         }
     }
 }
@@ -116,10 +123,12 @@ pub async fn create_ticket_with(
     }
 
     let body = format!("{body}\n\n_Reported through {via}._");
+    let mut labels = vec!["tasklane".to_string()];
+    labels.extend(opts.labels.iter().cloned());
     let made = orch
         .source_call(
             "create_item",
-            json!({"service": service, "title": title, "body": body, "labels": ["tasklane"]}),
+            json!({"service": service, "title": title, "body": body, "labels": labels}),
         )
         .await
         .map_err(|e| {
@@ -134,9 +143,10 @@ pub async fn create_ticket_with(
 
     let mut tx = pool.begin().await.map_err(|_| CreateError::Db)?;
     let inserted: Option<bool> = sqlx::query_scalar(
-        "INSERT INTO tickets (service_id, external_ref, reporter_ref, title, require_approval, min_level) VALUES ($1,$2,$3,$4,$5,$6)
+        "INSERT INTO tickets (service_id, external_ref, reporter_ref, title, require_approval, min_level, reporter_platform) VALUES ($1,$2,$3,$4,$5,$6,$7)
          ON CONFLICT (service_id, external_ref) DO UPDATE SET reporter_ref = COALESCE(tickets.reporter_ref, $3), title = COALESCE(tickets.title, $4),
-           require_approval = tickets.require_approval OR $5, min_level = GREATEST(tickets.min_level, $6)
+           require_approval = tickets.require_approval OR $5, min_level = GREATEST(tickets.min_level, $6),
+           reporter_platform = COALESCE(tickets.reporter_platform, $7)
          RETURNING (xmax = 0)",
     )
     .bind(service_id)
@@ -145,6 +155,7 @@ pub async fn create_ticket_with(
     .bind(title)
     .bind(opts.require_approval)
     .bind(opts.min_level)
+    .bind(&opts.platform)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|_| CreateError::Db)?;

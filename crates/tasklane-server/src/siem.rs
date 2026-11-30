@@ -171,6 +171,7 @@ pub async fn alert(State(st): State<Arc<AppState>>, headers: HeaderMap, body: By
         TicketOpts {
             require_approval: true,
             min_level: level,
+            ..TicketOpts::default()
         },
     )
     .await;

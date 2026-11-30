@@ -98,18 +98,24 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     if always_ask {
         why.push("this repository asks for approval on every ticket");
     }
-    // A ticket made from a security alert: the alert's severity is a floor, and a person always decides.
-    let (alert_floor, alert_asks): (i16, bool) =
-        sqlx::query_as("SELECT min_level, require_approval FROM tickets WHERE id = $1")
-            .bind(t.id)
-            .fetch_one(&o.pool)
-            .await
-            .unwrap_or((1, false));
+    // A ticket made from a security alert (its severity is a floor) or from a report an app's user wrote: a person
+    // always decides.
+    let (alert_floor, alert_asks, from_app): (i16, bool, Option<String>) = sqlx::query_as(
+        "SELECT min_level, require_approval, reporter_platform FROM tickets WHERE id = $1",
+    )
+    .bind(t.id)
+    .fetch_one(&o.pool)
+    .await
+    .unwrap_or((1, false, None));
     let floor = Level::try_from(u8::try_from(alert_floor).unwrap_or(1))
         .map(|f| f.max(floor))
         .unwrap_or(floor);
     if alert_asks {
-        why.push("made from a security alert: a person decides");
+        why.push(if from_app.is_some() {
+            "a report from an app's user: a person decides"
+        } else {
+            "made from a security alert: a person decides"
+        });
     }
     let level = Level::with_model_suggestion(floor, suggestion);
     let to = if !out.questions.is_empty() {

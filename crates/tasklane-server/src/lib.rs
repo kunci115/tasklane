@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod leader;
 mod ops;
 mod outcomes;
+pub mod reports;
 pub mod runtime;
 pub mod siem;
 pub mod tickets;
@@ -24,7 +25,11 @@ pub struct AppState {
     pub orch: Arc<Orchestrator>,
     pub admin_token: String,
     pub jwt_secrets: HashMap<String, String>,
+    /// The repositories each platform's reports may go to; a platform that is not here may not report.
+    pub platform_repos: HashMap<String, Vec<String>>,
     pub user_daily_limit: i64,
+    /// Reports one platform may make in a day, whoever the reporters are.
+    pub platform_daily_limit: i64,
     pub secure_cookies: bool,
     /// (failed sign-ins, when the count started)
     pub login_throttle: std::sync::Mutex<console::Throttle>,

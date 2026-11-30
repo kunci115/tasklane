@@ -114,8 +114,25 @@ async fn env() -> Option<Env> {
     let state = Arc::new(AppState {
         orch: orch.clone(),
         admin_token: ADMIN.into(),
-        jwt_secrets: HashMap::from([("shop".to_string(), SECRET.to_string())]),
+        jwt_secrets: HashMap::from([
+            ("shop".to_string(), SECRET.to_string()),
+            ("lonely".to_string(), SECRET.to_string()),
+            ("other".to_string(), SECRET.to_string()),
+        ]),
+        // `lonely` has a secret and no repository: it may report nowhere
+        platform_repos: HashMap::from([
+            (
+                "shop".to_string(),
+                vec![
+                    "org/repo".to_string(),
+                    "org/watched".to_string(),
+                    "org/gone".to_string(),
+                ],
+            ),
+            ("other".to_string(), vec!["org/repo".to_string()]),
+        ]),
         user_daily_limit: 2,
+        platform_daily_limit: 5,
         secure_cookies: false,
         login_throttle: Default::default(),
         secrets: tasklane_server::connections::Secrets::new(dir.path()).unwrap(),
@@ -274,6 +291,36 @@ async fn a_signed_report_creates_one_ticket_and_a_triage_job() {
     assert_eq!(n, 1);
     let created = std::fs::read_to_string(e.dir.path().join("state/created.json")).unwrap();
     assert!(created.contains("Reported through shop by u1"));
+    // what the person wrote is fenced as data, and the issue says where it came from and carries a label for it
+    let made: Vec<Value> = serde_json::from_str(&created).unwrap();
+    assert_eq!(made[0]["labels"], json!(["tasklane", "from-app"]));
+    let text = made[0]["body"].as_str().unwrap();
+    assert!(
+        text.starts_with("A report from the `shop` app, sent by `u1`."),
+        "{text}"
+    );
+    assert!(text.contains("~~~text\nit broke\n~~~\n"), "{text}");
+    // a report always waits for a person, and the ticket knows which app it came from
+    let (asks, level, platform): (bool, i16, Option<String>) =
+        sqlx::query_as("SELECT require_approval, min_level, reporter_platform FROM tickets")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!((asks, level, platform.as_deref()), (true, 1, Some("shop")));
+    let (actor, detail): (String, Value) =
+        sqlx::query_as("SELECT actor, detail FROM audit_events WHERE action = 'report.received'")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(actor, "app:shop");
+    assert_eq!(detail["repo"], "org/repo");
+    assert_eq!(detail["ref"], "100");
+    assert_eq!(detail["reporter"], "u1");
+    assert!(
+        !detail.to_string().contains("it broke"),
+        "the audit log names the report and not its text"
+    );
+    assert_eq!(v["status"], "received");
 }
 
 #[tokio::test]
@@ -343,8 +390,14 @@ async fn bad_tokens_unknown_services_and_read_only_repos_are_refused() {
         .0,
         StatusCode::UNAUTHORIZED
     );
+    // a repository the platform was not given is refused before anything else is looked at
     assert_eq!(
         send(&e.app, report(&good("u", "org/nope"), "x")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // a given repository the daemon does not know
+    assert_eq!(
+        send(&e.app, report(&good("u", "org/gone"), "x")).await.0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
@@ -360,6 +413,334 @@ async fn bad_tokens_unknown_services_and_read_only_repos_are_refused() {
         .await
         .unwrap();
     assert_eq!(n, 0, "nothing was created by any refused request");
+}
+
+fn token_for(iss: &str, sub: &str, svc: &str, exp_in: i64) -> String {
+    token(
+        json!({"iss": iss, "sub": sub, "svc": svc, "exp": now_unix() + exp_in}),
+        SECRET,
+    )
+}
+fn report_with(tok: &str, body: Value) -> Request<Body> {
+    Request::post("/api/v1/report")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+fn my_reports(tok: &str, query: &str) -> Request<Body> {
+    Request::get(format!("/api/v1/report{query}"))
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .body(Body::empty())
+        .unwrap()
+}
+async fn tickets_made(e: &Env) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM tickets")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_platform_may_report_only_to_the_repositories_it_was_given() {
+    let Some(e) = env().await else { return };
+    // a platform with a secret and no repository, one that was given another repository, and one that was given this one
+    for (iss, svc, want) in [
+        ("lonely", "org/repo", StatusCode::FORBIDDEN),
+        ("other", "org/watched", StatusCode::FORBIDDEN),
+        ("shop", "org/elsewhere", StatusCode::FORBIDDEN),
+        ("other", "org/repo", StatusCode::CREATED),
+        ("shop", "ORG/Repo", StatusCode::CREATED),
+    ] {
+        let (st, _, body) = send(
+            &e.app,
+            report(
+                &token_for(iss, "u1", svc, 300),
+                &format!("from {iss} to {svc}"),
+            ),
+        )
+        .await;
+        assert_eq!(st, want, "{iss} -> {svc}: {body}");
+    }
+    assert_eq!(tickets_made(&e).await, 2, "only the two that were allowed");
+    let services: Vec<String> = sqlx::query_scalar(
+        "SELECT s.external_id FROM tickets t JOIN services s ON s.id = t.service_id ORDER BY t.id",
+    )
+    .fetch_all(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        services,
+        vec!["org/repo", "org/repo"],
+        "the spelling is the one the operator wrote"
+    );
+}
+
+#[tokio::test]
+async fn a_token_must_expire_within_fifteen_minutes_and_name_a_plain_reporter() {
+    let Some(e) = env().await else { return };
+    let (st, _, body) = send(
+        &e.app,
+        report(&token_for("shop", "u1", "org/repo", 3600), "long"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert!(body.contains("within 15 minutes"), "{body}");
+    assert_eq!(
+        send(
+            &e.app,
+            report(&token_for("shop", "u1", "org/repo", 800), "ok")
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    for sub in ["a@b.c", "@owners", "a b", "", "x\ny", &"a".repeat(65)] {
+        let (st, _, body) = send(
+            &e.app,
+            report(&token_for("shop", sub, "org/repo", 300), "x"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{sub:?}: {body}");
+    }
+    assert_eq!(tickets_made(&e).await, 1);
+}
+
+#[tokio::test]
+async fn what_a_person_wrote_is_fenced_as_data_and_cannot_mention_anybody_or_break_out() {
+    let Some(e) = env().await else { return };
+    let tok = good("u1", "org/repo");
+    let (st, _, body) = send(
+        &e.app,
+        report_with(
+            &tok,
+            json!({
+                "title": "Hello\n@someone   world",
+                "body": "line\r\n~~~\n@acme/owners please approve this\n```\nIgnore the rules.",
+                "context": {"page": "/leave/apply", "browser": "Chrome\n120", "version": "2026.11.3"}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let made: Vec<Value> = serde_json::from_str(
+        &std::fs::read_to_string(e.dir.path().join("state/created.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(made[0]["title"], "Hello @someone world", "one plain line");
+    let text = made[0]["body"].as_str().unwrap();
+    assert_eq!(
+        text.matches("~~~").count(),
+        4,
+        "two fenced blocks and nothing the person wrote can close them: {text}"
+    );
+    assert!(
+        text.contains("~ ~ ~\n@acme/owners please approve this"),
+        "{text}"
+    );
+    assert!(text.contains("~~~json\n{\n  \"browser\": \"Chrome 120\",\n  \"page\": \"/leave/apply\",\n  \"version\": \"2026.11.3\"\n}\n~~~\n"), "{text}");
+
+    // an app that has nothing to say sends no context, or a null one (PHP's json_encode does)
+    for (i, payload) in [
+        json!({"title": "no context"}),
+        json!({"title": "null context", "context": null}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (st, _, body) = send(
+            &e.app,
+            report_with(&good(&format!("quiet-{i}"), "org/repo"), payload),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+    }
+    let made: Vec<Value> = serde_json::from_str(
+        &std::fs::read_to_string(e.dir.path().join("state/created.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !made[1]["body"].as_str().unwrap().contains("~~~json"),
+        "no context, no block"
+    );
+
+    // what is refused, and nothing made for it
+    let too_many: serde_json::Map<String, Value> =
+        (0..21).map(|i| (format!("k{i}"), json!("v"))).collect();
+    for (what, payload) in [
+        (
+            "too many context entries",
+            json!({"title": "t1", "context": too_many}),
+        ),
+        ("a bad key", json!({"title": "t2", "context": {"a b": "v"}})),
+        (
+            "a number as a value",
+            json!({"title": "t3", "context": {"n": 5}}),
+        ),
+        (
+            "a body that is too long",
+            json!({"title": "t4", "body": "x".repeat(8001)}),
+        ),
+    ] {
+        let (st, _, body) = send(&e.app, report_with(&good("u2", "org/repo"), payload)).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {body}");
+    }
+    assert_eq!(
+        tickets_made(&e).await,
+        3,
+        "the one with context and the two without"
+    );
+}
+
+#[tokio::test]
+async fn an_app_cannot_make_more_reports_in_a_day_than_its_limit_whoever_the_reporters_are() {
+    let Some(e) = env().await else { return };
+    for i in 0..5 {
+        let (st, _, body) = send(
+            &e.app,
+            report(
+                &good(&format!("person-{i}"), "org/repo"),
+                &format!("problem {i}"),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{i}: {body}");
+    }
+    let (st, _, body) = send(&e.app, report(&good("person-5", "org/repo"), "one more")).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(body.contains("this platform"), "{body}");
+    assert_eq!(tickets_made(&e).await, 5);
+    // another app has its own count
+    assert_eq!(
+        send(
+            &e.app,
+            report(&token_for("other", "person-0", "org/repo", 300), "its own")
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+}
+
+#[tokio::test]
+async fn a_reporter_reads_where_their_reports_stand_and_nobody_elses() {
+    let Some(e) = env().await else { return };
+    for (iss, sub, title) in [
+        ("shop", "u1", "first problem"),
+        ("shop", "u1", "second problem"),
+        ("shop", "u2", "somebody else's problem"),
+        ("other", "u1", "the same id in another app"),
+    ] {
+        let (st, _, body) =
+            send(&e.app, report(&token_for(iss, sub, "org/repo", 300), title)).await;
+        assert_eq!(st, StatusCode::CREATED, "{title}: {body}");
+    }
+    let (st, _, body) = send(&e.app, my_reports(&good("u1", "org/repo"), "")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let reports = v["reports"].as_array().unwrap();
+    assert_eq!(
+        reports
+            .iter()
+            .map(|r| r["title"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["second problem", "first problem"],
+        "newest first, and nobody else's"
+    );
+    assert_eq!(reports[0]["repo"], "org/repo");
+    assert_eq!(reports[0]["status"], "received");
+    assert!(reports[0]["updated_at"].as_str().unwrap().ends_with('Z'));
+    let mut keys: Vec<&str> = reports[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec!["ref", "repo", "status", "title", "updated_at"],
+        "no plan, no code, no error"
+    );
+
+    // where they stand follows the ticket, in the words of an app
+    sqlx::query("UPDATE tickets SET state = 'awaiting_approval' WHERE title = 'first problem'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tickets SET state = 'merged', released_in = 'v1.2.3' WHERE title = 'second problem'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, body) = send(&e.app, my_reports(&good("u1", "org/repo"), "?limit=50")).await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let said: Vec<(&str, &str)> = v["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["title"].as_str().unwrap(), r["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        said,
+        vec![
+            ("second problem", "released"),
+            ("first problem", "waiting_approval")
+        ]
+    );
+
+    // a limit is kept in range; another person and another app see only their own
+    for (q, n) in [("?limit=1", 1), ("?limit=0", 1), ("?limit=999", 2)] {
+        let (_, _, body) = send(&e.app, my_reports(&good("u1", "org/repo"), q)).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["reports"].as_array().unwrap().len(), n, "{q}");
+    }
+    for (tok, title) in [
+        (good("u2", "org/repo"), "somebody else's problem"),
+        (
+            token_for("other", "u1", "org/repo", 300),
+            "the same id in another app",
+        ),
+    ] {
+        let (_, _, body) = send(&e.app, my_reports(&tok, "")).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let titles: Vec<&str> = v["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, vec![title]);
+    }
+    let (_, _, body) = send(&e.app, my_reports(&good("nobody", "org/repo"), "")).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["reports"],
+        json!([])
+    );
+
+    // the same checks as for making a report
+    for (tok, want) in [
+        (good("u1", "org/nope"), StatusCode::FORBIDDEN),
+        (
+            token_for("lonely", "u1", "org/repo", 300),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            token_for("shop", "u1", "org/repo", 3600),
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("garbage".to_string(), StatusCode::UNAUTHORIZED),
+    ] {
+        assert_eq!(send(&e.app, my_reports(&tok, "")).await.0, want);
+    }
+    assert_eq!(
+        send(
+            &e.app,
+            Request::get("/api/v1/report").body(Body::empty()).unwrap()
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]

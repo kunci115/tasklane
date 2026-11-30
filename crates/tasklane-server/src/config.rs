@@ -38,6 +38,11 @@ pub struct Settings {
     pub admin_token: Option<String>,
     /// platform name -> shared secret for report-button tokens
     pub jwt_secrets: HashMap<String, String>,
+    /// platform name -> the repositories its reports may go to (`TASKLANE_JWT_REPOS`). A platform that is not here may
+    /// not report anywhere: a secret that leaks reaches only the repositories its app was given.
+    pub jwt_repos: HashMap<String, Vec<String>>,
+    /// Reports one platform may make in a day, whoever the reporters are (`TASKLANE_PLATFORM_DAILY_LIMIT`).
+    pub platform_daily_limit: i64,
     pub workers: usize,
     pub sync_every: Duration,
     pub user_daily_limit: i64,
@@ -149,6 +154,63 @@ fn with_defaults(vars: &HashMap<String, String>) -> HashMap<String, String> {
     v
 }
 
+/// A platform name: what the signed token calls the app (`iss`). Plain characters only, because it becomes part of the
+/// reporter's id (`platform:person`) and of text written in an issue. Cost: O(|name|).
+pub fn platform_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// A repository as GitHub spells it, `owner/name`: letters, digits, `.`, `_`, `-`. Cost: O(|repo|).
+fn repo_ok(repo: &str) -> bool {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    matches!(repo.split_once('/'), Some((o, n)) if plain(o) && plain(n))
+}
+
+/// `webapp=acme/webapp,shop=acme/shop+acme/shop-api`: platform name, then the
+/// repositories its reports may go to, joined by `+`. A platform needs a secret to be named here, and a repository
+/// has to look like one. Cost: O(n) in the text.
+fn parse_platform_repos(
+    text: &str,
+    secrets: &HashMap<String, String>,
+) -> Result<HashMap<String, Vec<String>>, ConfigError> {
+    let bad = |m: String| ConfigError::Invalid("TASKLANE_JWT_REPOS", m);
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for pair in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, repos) = pair
+            .split_once('=')
+            .ok_or_else(|| bad("expected name=owner/repo+owner/repo,name=owner/repo".into()))?;
+        if !secrets.contains_key(name) {
+            return Err(bad(format!(
+                "the platform {name:?} has repositories here but no secret in TASKLANE_JWT_SECRETS"
+            )));
+        }
+        let list = out.entry(name.to_string()).or_default();
+        for repo in repos.split('+').map(str::trim).filter(|r| !r.is_empty()) {
+            if !repo_ok(repo) {
+                return Err(bad(format!("{repo:?} is not a repository like owner/name")));
+            }
+            if !list.iter().any(|r| r == repo) {
+                list.push(repo.to_string());
+            }
+        }
+        if list.is_empty() {
+            return Err(bad(format!("the platform {name:?} has no repository")));
+        }
+    }
+    Ok(out)
+}
+
 impl Settings {
     pub fn from_env() -> Result<Settings, ConfigError> {
         Settings::from_map(&std::env::vars().collect())
@@ -183,6 +245,12 @@ impl Settings {
                     "expected name:secret,name:secret".into(),
                 )
             })?;
+            if !platform_name_ok(name) {
+                return Err(ConfigError::Invalid(
+                    "TASKLANE_JWT_SECRETS",
+                    format!("the platform name {name:?} must be 1 to 32 letters, digits, dashes or underscores"),
+                ));
+            }
             if secret.len() < 16 {
                 return Err(ConfigError::Invalid(
                     "TASKLANE_JWT_SECRETS",
@@ -191,6 +259,10 @@ impl Settings {
             }
             jwt_secrets.insert(name.to_string(), secret.to_string());
         }
+        let jwt_repos = parse_platform_repos(
+            get(vars, "TASKLANE_JWT_REPOS").as_deref().unwrap_or(""),
+            &jwt_secrets,
+        )?;
         let public = get(vars, "TASKLANE_PUBLIC_URL").unwrap_or_default();
         Ok(Settings {
             database_url: get(vars, "TASKLANE_DATABASE_URL")
@@ -213,6 +285,9 @@ impl Settings {
                 .unwrap_or_else(|| PathBuf::from("./data")),
             admin_token,
             jwt_secrets,
+            jwt_repos,
+            platform_daily_limit: num(vars, "TASKLANE_PLATFORM_DAILY_LIMIT", 200i64)?
+                .clamp(1, 100_000),
             workers: num(vars, "TASKLANE_WORKERS", 2usize)?.max(1),
             sync_every: Duration::from_secs(num(vars, "TASKLANE_SYNC_SECS", 60u64)?.max(5)),
             user_daily_limit: num(vars, "TASKLANE_USER_DAILY_LIMIT", 10i64)?,
@@ -401,6 +476,69 @@ mod tests {
         v.insert("TASKLANE_ROLE".into(), "worker".into());
         v.insert("TASKLANE_BIND".into(), "0.0.0.0:9000".into());
         assert!(Settings::from_map(&v).unwrap().bind_set);
+    }
+
+    #[test]
+    fn platforms_are_given_the_repositories_their_reports_may_go_to_and_no_others() {
+        let mut v = base();
+        v.insert(
+            "TASKLANE_JWT_SECRETS".into(),
+            "webapp:0123456789abcdef, shop:fedcba9876543210, idle:abcdef0123456789".into(),
+        );
+        // nothing set: no platform may report anywhere
+        let s = Settings::from_map(&v).unwrap();
+        assert!(s.jwt_repos.is_empty());
+        assert_eq!(s.platform_daily_limit, 200);
+        v.insert(
+            "TASKLANE_JWT_REPOS".into(),
+            "webapp=acme/webapp, shop=acme/shop+acme/shop-api+acme/shop".into(),
+        );
+        let s = Settings::from_map(&v).unwrap();
+        assert_eq!(s.jwt_repos["webapp"], vec!["acme/webapp"]);
+        assert_eq!(
+            s.jwt_repos["shop"],
+            vec!["acme/shop", "acme/shop-api"],
+            "once each, in the order written"
+        );
+        assert!(
+            !s.jwt_repos.contains_key("idle"),
+            "a platform with a secret and no repositories may report nowhere"
+        );
+        for (text, why) in [
+            ("webapp", "expected name="),
+            ("ghost=o/r", "no secret"),
+            ("webapp=o/r+not a repo", "not a repository"),
+            ("webapp=o/../x", "not a repository"),
+            ("webapp=o", "not a repository"),
+            ("webapp=", "no repository"),
+            ("webapp=o/r/extra", "not a repository"),
+        ] {
+            v.insert("TASKLANE_JWT_REPOS".into(), text.into());
+            let e = Settings::from_map(&v).err().unwrap().to_string();
+            assert!(e.contains(why), "{text}: {e}");
+        }
+        v.insert("TASKLANE_JWT_REPOS".into(), "webapp=o/r".into());
+        v.insert("TASKLANE_PLATFORM_DAILY_LIMIT".into(), "50".into());
+        assert_eq!(Settings::from_map(&v).unwrap().platform_daily_limit, 50);
+        v.insert("TASKLANE_PLATFORM_DAILY_LIMIT".into(), "0".into());
+        assert_eq!(Settings::from_map(&v).unwrap().platform_daily_limit, 1);
+    }
+
+    #[test]
+    fn a_platform_name_is_plain_because_it_becomes_part_of_the_reporters_id() {
+        for ok in ["webapp", "shop-2", "shop_x", "A"] {
+            assert!(platform_name_ok(ok), "{ok}");
+        }
+        for bad in ["", "a:b", "a b", "a/b", "a@b", "x\n", &"a".repeat(33)] {
+            assert!(!platform_name_ok(bad), "{bad:?}");
+        }
+        let mut v = base();
+        v.insert(
+            "TASKLANE_JWT_SECRETS".into(),
+            "bad name:0123456789abcdef".into(),
+        );
+        let e = Settings::from_map(&v).err().unwrap().to_string();
+        assert!(e.contains("must be 1 to 32"), "{e}");
     }
 
     #[test]

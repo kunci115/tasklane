@@ -125,11 +125,20 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
 
+    for line in tasklane_server::reports::startup_lines(
+        &s.jwt_secrets,
+        &s.jwt_repos,
+        s.platform_daily_limit,
+    ) {
+        eprintln!("{line}");
+    }
     let state = Arc::new(AppState {
         orch: orch.clone(),
         admin_token,
         jwt_secrets: s.jwt_secrets.clone(),
+        platform_repos: s.jwt_repos.clone(),
         user_daily_limit: s.user_daily_limit,
+        platform_daily_limit: s.platform_daily_limit,
         secure_cookies: s.secure_cookies,
         login_throttle: Default::default(),
         secrets,

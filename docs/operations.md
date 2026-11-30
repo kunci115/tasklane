@@ -246,6 +246,8 @@ The console covers everything a normal install needs. Environment variables are 
 | `TASKLANE_HIDDEN_REPOS` | no | Full repository names, separated by commas (`acme/legacy,acme/sandbox`), kept out of the Repositories list and the live map. Their tickets, runs and approvals go on as before; the Hide button does the same one repository at a time. Read once at start. |
 | `TASKLANE_DATA_DIR` | no | Git mirrors and worktrees, default `./data` (`/data` in the image). Keep it on a volume. |
 | `TASKLANE_JWT_SECRETS` | no | `name:secret,name:secret` (secrets of 16+ characters), one per app that embeds the report button. Without it the report endpoint refuses everyone. |
+| `TASKLANE_JWT_REPOS` | no | `name=owner/repo+owner/repo,name=owner/repo`: the repositories each app's reports may go to. An app with a secret and no entry here may report nowhere (the journal says so at start). |
+| `TASKLANE_PLATFORM_DAILY_LIMIT` | no | Reports one app may make in a day, whoever the reporters are, default 200. |
 | `TASKLANE_WORKERS` | no | Parallel workers, default 2. |
 | `TASKLANE_MAX_TOKENS_PER_TICKET` | no | Model tokens (in and out, cache reads included) one ticket may use across all its runs, default 3000000. Past it the ticket goes to `failed` with that reason and a person decides. |
 | `TASKLANE_DEV_TIMEOUT_SECS` | no | Wall time one development run may take, default 1800 (limits 60 to 86400). A run that exceeds it is stopped and counts as an attempt. |
@@ -311,7 +313,14 @@ Issues that existed before you installed the App are not imported on their own (
 
 ## 5. The report button (for your own apps)
 
-Your app's server signs a short token and calls the API; the browser never sees the secret.
+Your app's server signs a short token and calls the API; the browser never sees the secret. An app needs no SDK: the whole client is an HMAC and a POST. The design, the limits and the risks are in `docs/design/14-app-reports.md`.
+
+Set the secret of the app and the repositories its reports may go to (without the second an app may report nowhere, so a secret that leaks cannot be aimed at another repository):
+
+```
+TASKLANE_JWT_SECRETS=webapp:<a random secret of 16+ characters>
+TASKLANE_JWT_REPOS=webapp=acme/webapp
+```
 
 ```python
 import hmac, hashlib, base64, json, time, urllib.request
@@ -322,14 +331,21 @@ def sign(claims, secret):
     s = b64(hmac.new(secret.encode(), f"{h}.{p}".encode(), hashlib.sha256).digest())
     return f"{h}.{p}.{s}"
 
-token = sign({"iss": "shop", "sub": "user-42", "svc": "your-org/your-repo", "exp": int(time.time()) + 300}, "the-shared-secret-for-shop")
+token = sign({"iss": "webapp", "sub": "emp-1007", "svc": "acme/webapp", "exp": int(time.time()) + 300}, "the-shared-secret-for-webapp")
 req = urllib.request.Request("https://tasklane.example.com/api/v1/report",
-    data=json.dumps({"title": "Printing fails", "body": "Steps..."}).encode(),
+    data=json.dumps({"title": "Payslip does not open", "body": "Steps to reproduce...",
+                     "context": {"page": "/payroll/slip", "version": "2026.11.3"}}).encode(),
     headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
 print(urllib.request.urlopen(req).read())
 ```
 
-`iss` is the name from `TASKLANE_JWT_SECRETS`, `sub` identifies the reporter (limits are per reporter), and **`svc` is the repository the report is for. Your server sets it, so a user cannot aim a report at another repository.** Responses: `201` created, `200` duplicate (same title from the same reporter in a day), `401`, `404`, `409` (repository in watch mode), `422`, `429`.
+Claims: `iss` is the name from `TASKLANE_JWT_SECRETS`, `sub` identifies the reporter (an opaque id of 1 to 64 letters, digits, `.`, `-`, `_`: no `@`, no space; limits are per reporter), **`svc` is the repository the report is for** (your server sets it, and it has to be one the app was given in `TASKLANE_JWT_REPOS`), and `exp` is at most 15 minutes ahead. `context` is optional short text about the situation (page, version, role, request id), never personal data. Responses: `201` created, `200` duplicate (same title from the same reporter in a day), `401` (token), `403` (the app may not report to that repository), `404` (unknown repository), `409` (repository in watch mode), `422`, `429` (the reporter's or the app's daily limit).
+
+What a person wrote is data: the issue holds it in a fenced block with a sentence saying so, carries the label `from-app`, and the ticket **always waits for a person to approve the plan**, whatever the repository's mode or the level (a team approver up to level 2, an owner at level 3). The ticket page says "a report from an app's user: a person decides".
+
+The app reads where its user's reports stand with the same kind of token: `GET /api/v1/report` (`?limit=` up to 50) answers the newest reports of that person, each with `ref`, `repo`, `title`, `status` and `updated_at`. `status` is one of `received`, `needs_info`, `waiting_approval`, `in_progress`, `fixed` (merged, not released), `released`, `duplicate`, `declined`, `expired`, `with_team`. Nobody else's reports are in it, and nothing of the plan or the code.
+
+The text of a report crosses the network as it is: on plain HTTP it is not hidden. Tell people not to write personal data in it.
 
 ## 6. Chat (Telegram)
 
