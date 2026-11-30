@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.6 (2026-11-30)
+
+A small follow-up to alpha.5. The documents, the overview picture and two cards of the console now say what the code does, and the examples, the tests and a screenshot use neutral names. There is no new migration and nothing runs differently: the database is the one alpha.5 uses.
 
 - **The mode cards on the Repositories page say what the modes do.** The `triage` card claimed that the first approval switches the repository to `full` (an approval never changes the mode) and the `full` card still described the behaviour from before alpha.5. They now say that `triage` waits for every plan and that `full` is hands-off. The install name shown on that page comes from the host name unless `TASKLANE_INSTANCE_NAME` is set.
 - **Documentation fixes found while the wiki was written.** `docker compose run --rm tasklane tasklane doctor` started a second server instead of running the check (the image's entry point is already `tasklane`); the operations guide names the People page and the buttons **Pause all work** and **Resume work**; a ticket mismatch can also block in the second review round; a plug-in that stops answering is not killed (the call times out, and a plug-in whose process has exited is started again); extra protected paths come from `.tasklane.yml`, not from the console; the security pipeline guide no longer says that every merge needs approval of the diff; the roadmap no longer lists the container image as future. The overview picture shows the reviewer before CI, as the code runs them. SECURITY.md no longer says there is no released version, and the README links the wiki.
-- **Examples and tests use neutral names.** A test login and a sample token label no longer come from a real person's setup, and the weekly report time is written in UTC only.
+- **Examples and tests use neutral names.** A test login and a sample token label no longer come from a real person's setup, and the weekly report time is written in UTC only. The Repositories screenshot in the README shows an invented install name, not the name of the machine it was taken on.
+- **Steadier tests.** Six helpers that wait for a job, a restart or a cleaner pass now wait up to 30 seconds (the restart test failed once on a busy CI runner after 5 seconds with "the job never started"), and the timing tests of the Ask script take the best of five runs, because a single run of a 50 ms test can be slowed by a neighbour on a shared runner. No change to the program.
+
 ## 0.1.0-alpha.5 (2026-11-30)
 
 The biggest release so far: about 90 changes and 22 database migrations since alpha.4. The pipeline got a reviewer that reads the repository and runs before CI, review rules per repository, priorities and tickets that wait for others, branches brought up to date by tasklane, and several agents at once. The console got a phone layout, a live agent log, Ask the AI that streams its answer, an office view on the live map, and weekly results. New: an MCP endpoint for developers' own AI tools (with a one-click installer for Claude Desktop), a report button for your own apps, prepared environments for Python, PHP, Node and Go, a disk cleaner, a watchdog, and GBrain as an optional memory that stays off unless you set it up.
