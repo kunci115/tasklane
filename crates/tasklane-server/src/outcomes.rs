@@ -39,15 +39,22 @@ impl Week {
     }
 }
 
-/// The calendar (`$1` weeks ending with this one), the events counted per week, and the tickets merged in the window
-/// with what they cost. The window starts at the Monday of the oldest week, so nothing older is touched.
+/// The calendar (`{weeks}` weeks ending with this one), the events counted per week, and the tickets merged in the
+/// window with what they cost. The window starts at the Monday of the oldest week, so nothing older is touched.
+///
+/// Two things keep it O(log N + the window) instead of O(N). The start of the window is written out where it is used,
+/// with `now()` and the number of weeks as constants, so that the planner can see how few events fall in it (taken from
+/// a CTE whose value it cannot see, it guessed a third of the log and read all of it). And the events and the row of
+/// each merged ticket are fetched by `LATERAL` lookups through `audit_ticket_idx` and the primary key, so the join
+/// cannot become a scan of `audit_events` or `tickets` (`LIMIT 1` keeps the row lookup from being flattened back into a
+/// join). Measured on a scratch database: 22 ms with 1.1 million events in the log and 21 ms with 14 thousand, the same
+/// weeks in both; the first form of this query went from 21 ms to 540-680 ms.
 const WEEKS_SQL: &str = "
 WITH wk AS (
   SELECT g AS w FROM generate_series(
-    date_trunc('week', now() AT TIME ZONE 'UTC') - ($1::int - 1) * interval '1 week',
+    date_trunc('week', now() AT TIME ZONE 'UTC') - ({weeks} - 1) * interval '1 week',
     date_trunc('week', now() AT TIME ZONE 'UTC'),
     interval '1 week') g),
-since AS (SELECT min(w) AT TIME ZONE 'UTC' AS t FROM wk),
 ev AS (
   SELECT date_trunc('week', a.at AT TIME ZONE 'UTC') AS w,
          count(*) FILTER (WHERE a.action = 'ticket.created') AS created,
@@ -55,29 +62,32 @@ ev AS (
          count(*) FILTER (WHERE a.action = 'ticket.ci_red') AS ci_red,
          count(*) FILTER (WHERE a.action = 'ticket.decided' AND a.detail->>'decision' = 'approve') AS approved,
          count(*) FILTER (WHERE a.action = 'ticket.decided' AND a.detail->>'decision' = 'reject') AS rejected
-  FROM audit_events a, since
-  WHERE a.at >= since.t
+  FROM audit_events a
+  WHERE a.at >= (date_trunc('week', now() AT TIME ZONE 'UTC') - ({weeks} - 1) * interval '1 week') AT TIME ZONE 'UTC'
     AND a.action IN ('ticket.created', 'ticket.failed', 'ticket.ci_red', 'ticket.decided')
   GROUP BY 1),
 m AS (
   SELECT a.ticket_id, min(a.at) AS merged_at
-  FROM audit_events a, since
-  WHERE a.action = 'ticket.merged' AND a.at >= since.t
+  FROM audit_events a
+  WHERE a.action = 'ticket.merged'
+    AND a.at >= (date_trunc('week', now() AT TIME ZONE 'UTC') - ({weeks} - 1) * interval '1 week') AT TIME ZONE 'UTC'
   GROUP BY a.ticket_id),
-per AS (
-  SELECT m.ticket_id,
-         count(*) FILTER (WHERE a.action = 'ticket.developing') AS attempts,
-         bool_or(a.action = 'ticket.ci_red' OR (a.action = 'ticket.reviewed' AND a.detail->>'verdict' = 'changes')) AS redone
-  FROM m JOIN audit_events a ON a.ticket_id = m.ticket_id
-   AND a.action IN ('ticket.developing', 'ticket.ci_red', 'ticket.reviewed')
-  GROUP BY m.ticket_id),
+mt AS (
+  SELECT m.merged_at, t.created_at, t.tokens_used, p.attempts, p.redone
+  FROM m
+  CROSS JOIN LATERAL (SELECT created_at, tokens_used FROM tickets WHERE id = m.ticket_id LIMIT 1) t
+  CROSS JOIN LATERAL (
+    SELECT count(*) FILTER (WHERE a.action = 'ticket.developing') AS attempts,
+           coalesce(bool_or(a.action = 'ticket.ci_red' OR (a.action = 'ticket.reviewed' AND a.detail->>'verdict' = 'changes')), false) AS redone
+    FROM audit_events a
+    WHERE a.ticket_id = m.ticket_id AND a.action IN ('ticket.developing', 'ticket.ci_red', 'ticket.reviewed')) p),
 mw AS (
-  SELECT date_trunc('week', m.merged_at AT TIME ZONE 'UTC') AS w,
+  SELECT date_trunc('week', merged_at AT TIME ZONE 'UTC') AS w,
          count(*) AS merged,
-         count(*) FILTER (WHERE coalesce(p.attempts, 0) <= 1 AND NOT coalesce(p.redone, false)) AS first_try,
-         percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM (m.merged_at - t.created_at))) AS median_secs,
-         percentile_cont(0.5) WITHIN GROUP (ORDER BY t.tokens_used) AS median_tokens
-  FROM m JOIN tickets t ON t.id = m.ticket_id LEFT JOIN per p ON p.ticket_id = m.ticket_id
+         count(*) FILTER (WHERE attempts <= 1 AND NOT redone) AS first_try,
+         percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM (merged_at - created_at))) AS median_secs,
+         percentile_cont(0.5) WITHIN GROUP (ORDER BY tokens_used) AS median_tokens
+  FROM mt
   GROUP BY 1)
 SELECT to_char(wk.w, 'FMDD Mon') AS from_day, to_char(wk.w + interval '6 days', 'FMDD Mon') AS to_day,
        coalesce(ev.created, 0) AS created, coalesce(mw.merged, 0) AS merged, coalesce(mw.first_try, 0) AS first_try,
@@ -87,16 +97,21 @@ SELECT to_char(wk.w, 'FMDD Mon') AS from_day, to_char(wk.w + interval '6 days', 
 FROM wk LEFT JOIN ev ON ev.w = wk.w LEFT JOIN mw ON mw.w = wk.w
 ORDER BY wk.w DESC";
 
-/// The last `n` weeks (1 to 26), newest first, a week with nothing in it included so that none is missing. One
-/// statement. Cost: O(log N + E) for the E audit events of the four kinds counted that fall in those weeks (index
-/// `audit_action_idx` on (action, at)), plus O(M log N) to read the few events of each of the M tickets that merged in
-/// them (`audit_ticket_idx`) and their rows in `tickets`, plus `n` rows of calendar; the percentiles sort the M rows,
-/// O(M log M). Nothing older than the window is read, however long the log is.
+/// The last `n` weeks (1 to 26), newest first, a week with nothing in it included so that none is missing. The number
+/// goes into the text of the statement, not into a parameter: a clamped integer, never text from outside, and a
+/// constant is what lets the planner see the window (a parameter in a plan that is reused is not one). Cost: O(log N +
+/// E) for the E audit events of the four kinds counted that fall in those weeks (index `audit_action_idx` on (action,
+/// at)), plus O(M log N) to read the few events of each of the M tickets that merged in them (`audit_ticket_idx`) and
+/// their rows in `tickets`, plus `n` rows of calendar; the percentiles sort the M rows, O(M log M). Nothing older than
+/// the window is read, however long the log is. Four round trips (begin, `SET LOCAL jit = off`, the query, commit): a
+/// report this short is not worth compiling, and the planner's cost for it grows with the window until it passes the
+/// threshold that turns JIT on, when compiling takes longer than the query.
 pub(crate) async fn weeks(pool: &PgPool, n: i32) -> Result<Vec<Week>, sqlx::Error> {
-    let rows = sqlx::query(WEEKS_SQL)
-        .bind(n.clamp(1, 26))
-        .fetch_all(pool)
-        .await?;
+    let sql = WEEKS_SQL.replace("{weeks}", &n.clamp(1, 26).to_string());
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
+    let rows = sqlx::query(&sql).fetch_all(&mut *tx).await?;
+    tx.commit().await?;
     Ok(rows
         .iter()
         .map(|r| Week {

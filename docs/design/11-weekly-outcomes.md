@@ -36,12 +36,14 @@ counted that fall in those weeks, M tickets merged in them, N all events in the 
 
 | What | Cost |
 |---|---|
-| The numbers, one call of `outcomes::weeks` | 1 statement: O(log N + E) through `audit_action_idx (action, at)`, plus O(M log N) to read the few events of each merged ticket through `audit_ticket_idx` and its row in `tickets`, plus n calendar rows; the medians sort M rows, O(M log M). Nothing older than the window is read, however long the log is |
+| The numbers, one call of `outcomes::weeks` | 4 round trips (begin, `SET LOCAL jit = off`, the query, commit). The query: O(log N + E) through `audit_action_idx (action, at)`, plus O(M log N) to read the few events of each merged ticket through `audit_ticket_idx` and its row in `tickets` by primary key, plus n calendar rows; the medians sort M rows, O(M log M). Nothing older than the window is read, however long the log is. **Measured** on a scratch database with the same eight weeks: 21 ms with 14 thousand events in the log, 22 ms with 1.1 million (the first form of the query, with the window start taken from a CTE and plain joins, took 540-680 ms at 1.1 million: the planner could not see how few events the window held and scanned the log and `tickets`) |
 | Health page | 1 more statement than before, at most one per page view |
 | `/report` | 1 statement + 1 send |
 | Monday message, every round of the chat bridge (about every 20 s) | 1 statement (the clock and two keys of `sync_state`), O(1) |
 | Monday message, once a week | the numbers for 3 weeks, 1 statement for the owners, 1 send each, at most 2 writes: O(O) beyond the numbers. Messages per owner per week: at most 1 |
 | Messages in a quiet week | 0 |
+
+The number of weeks is written into the text of the statement, not passed as a parameter, and the start of the window is written out where it is used: a constant is what lets the planner see the window, and a parameter in a plan that is reused is not one. The events and the row of each merged ticket are fetched by `LATERAL` lookups so that the join cannot turn into a scan, and JIT is switched off for the statement because compiling would take longer than the query.
 
 Failure modes: the first round after a deploy only remembers the week, so a deploy on a Wednesday does not send an old
 one; a restart on Monday morning repeats nothing, because the week last reported is in `sync_state`; a send that
