@@ -459,3 +459,109 @@ async fn an_ended_ticket_gets_its_pull_request_and_branch_taken_away_once_and_on
     let log = std::fs::read_to_string(w.state_dir().join("finish.log")).unwrap();
     assert_eq!(log.lines().count(), 1);
 }
+
+#[tokio::test]
+async fn a_failed_ticket_whose_pull_request_a_person_fixed_goes_back_to_work_and_the_rest_stay_failed(
+) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    write(
+        &w,
+        "services.json",
+        serde_json::json!([
+            {"external_id": "org/repo", "default_branch": "main", "archived": false, "private": true}
+        ]),
+    );
+    const CI: &str = "CI failed: tests (2 runs)";
+    let fixed = ticket(&w, "T-fixed").await;
+    let untouched = ticket(&w, "T-untouched").await;
+    let still_red = ticket(&w, "T-red").await;
+    let other_reason = ticket(&w, "T-other").await;
+    let merged = ticket(&w, "T-merged").await;
+    // (ticket, pull request, reason, head pushed by tasklane)
+    for (id, pr, reason) in [
+        (fixed, "21", CI),
+        (untouched, "22", CI),
+        (still_red, "23", CI),
+        (
+            other_reason,
+            "24",
+            "the merge was refused three times (checks_failing)",
+        ),
+        (merged, "25", CI),
+    ] {
+        sqlx::query("DELETE FROM jobs WHERE ticket_id = $1")
+            .bind(id)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tickets SET state = 'failed', branch = $4, pr_ref = $2, pushed_head = 'old', head_sha = 'old', last_error = $3 WHERE id = $1")
+            .bind(id)
+            .bind(pr)
+            .bind(reason)
+            .bind(format!("tasklane/{id}"))
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    for (pr, head, merged_flag) in [
+        ("21", "new", false),
+        ("22", "old", false),
+        ("23", "new", false),
+        ("24", "new", false),
+        ("25", "new", true),
+    ] {
+        write(
+            &w,
+            &format!("pull_{pr}.json"),
+            serde_json::json!({"base": "main", "state": if merged_flag { "closed" } else { "open" }, "head_sha": head, "merged": merged_flag}),
+        );
+    }
+    let checks = |state: &str, head: &str| {
+        serde_json::json!({"head_sha": head, "state": state,
+            "checks": [{"name": "tests", "state": if state == "success" { "success" } else { "failure" }}]})
+    };
+    write(&w, "checks_21.json", checks("success", "new"));
+    write(&w, "checks_22.json", checks("success", "old"));
+    write(&w, "checks_23.json", checks("failure", "new"));
+    write(&w, "checks_24.json", checks("success", "new"));
+
+    w.orch.sync_once().await.unwrap();
+
+    assert_eq!(state(&w.pool, fixed).await, "queued");
+    assert_eq!(state(&w.pool, untouched).await, "failed", "nobody pushed");
+    assert_eq!(state(&w.pool, still_red).await, "failed", "CI is still red");
+    assert_eq!(
+        state(&w.pool, other_reason).await,
+        "failed",
+        "a failure a fix cannot cure"
+    );
+    assert_eq!(state(&w.pool, merged).await, "closed_done");
+    assert_eq!(
+        count(
+            &w.pool,
+            &format!("SELECT count(*) FROM jobs WHERE ticket_id = {fixed} AND status = 'queued'")
+        )
+        .await,
+        1
+    );
+    let touched: bool = sqlx::query_scalar("SELECT person_pushed FROM tickets WHERE id = $1")
+        .bind(fixed)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert!(touched);
+    assert!(audit_actions(&w.pool, fixed)
+        .await
+        .contains(&"ticket.retried_by_person".to_string()));
+
+    // looked at again only after five minutes: a second pass does nothing new
+    let before = count(&w.pool, "SELECT count(*) FROM audit_events").await;
+    w.orch.sync_once().await.unwrap();
+    assert_eq!(
+        count(&w.pool, "SELECT count(*) FROM audit_events").await,
+        before
+    );
+}

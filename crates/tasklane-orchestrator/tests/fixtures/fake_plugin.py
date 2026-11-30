@@ -382,6 +382,8 @@ def handle(op, params):
         json.dump(closed, open(os.path.join(STATE, "closed_prs.json"), "w"))
         return {"closed": True, "branch_removed": True}
     if op == "get_checks":
+        if os.path.exists(os.path.join(STATE, "checks_" + str(params["pr"]) + ".json")):
+            return read_json("checks_" + str(params["pr"]) + ".json", {})
         branch = open(os.path.join(STATE, "pr_branch")).read()
         head = remote_head(params["service"], branch)
         if once("ci_pending"):

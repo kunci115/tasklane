@@ -207,6 +207,33 @@ pub async fn retry_or_close(
             "you are not registered as an approver".into(),
         ));
     }
+    retry_inner(
+        tx,
+        ticket_id,
+        &format!("{}:{}", who.channel, who.reference),
+        close,
+    )
+    .await
+}
+
+/// Put a failed ticket back to work on the word of the ticket source itself (a person fixed its pull
+/// request and CI is green), with the same effect as a person pressing "Try again".
+pub(crate) async fn resume_failed(
+    pool: &PgPool,
+    ticket_id: i64,
+    actor: &str,
+) -> Result<State, ApprovalError> {
+    let tx = pool.begin().await?;
+    retry_inner(tx, ticket_id, actor, false).await
+}
+
+/// The work of `retry_or_close` once the caller is known to be allowed: `actor` is what the audit trail names.
+async fn retry_inner(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    ticket_id: i64,
+    actor: &str,
+    close: bool,
+) -> Result<State, ApprovalError> {
     let row: Option<TicketRow> = sqlx::query_as("SELECT state, level, plan_hash, branch, pr_ref, head_sha, pushed_head FROM tickets WHERE id = $1 FOR UPDATE")
         .bind(ticket_id)
         .fetch_optional(&mut *tx)
@@ -278,7 +305,7 @@ pub async fn retry_or_close(
     sqlx::query(
         "INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ($1, $2, $3, $4)",
     )
-    .bind(format!("{}:{}", who.channel, who.reference))
+    .bind(actor)
     .bind(if close {
         "ticket.closed_by_person"
     } else {

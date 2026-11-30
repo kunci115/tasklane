@@ -74,6 +74,7 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     cfg.allow_no_checks = s.allow_no_checks;
     cfg.attribution = s.attribution;
     cfg.cleanup_ended = s.cleanup_ended;
+    cfg.watch_failed = s.watch_failed;
     // what the console connected (an App, the agent's key and isolation) is added to what the environment says
     let gh: Option<connections::GithubConn> = connections::get(&pool, "github").await;
     let agent: connections::AgentSettings =

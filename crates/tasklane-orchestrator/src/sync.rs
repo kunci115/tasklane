@@ -136,6 +136,7 @@ impl Orchestrator {
         self.fill_missing_titles().await;
         self.settle_closed_issues().await;
         self.settle_leftovers().await;
+        self.settle_failed().await;
         self.settle_merged().await;
         self.settle_release().await;
         // Advance the cursor only after every item was handled (not while some were held back).
@@ -286,6 +287,120 @@ impl Orchestrator {
             )
             .await
             .map_err(Error::from)
+    }
+
+    /// A failed ticket waits for a person, but the person may already have acted on its pull request. Looked
+    /// at a few at a time, each at most every five minutes:
+    /// * the pull request was merged by hand: the ticket is done;
+    /// * a person pushed a fix (the head is no longer the one tasklane pushed), the checks of that head are
+    ///   all green, and the ticket failed on CI or on the developer's attempt to fix it: the ticket goes back
+    ///   to work as if "Try again" had been pressed. The reviewer still looks at the new commit and CI still
+    ///   has to pass before anything is merged. Failures of any other kind (a refused merge, a reviewer who
+    ///   will not budge, a spent budget) wait for a person as before.
+    async fn settle_failed(&self) {
+        if !self.cfg.watch_failed {
+            return;
+        }
+        let rows: Vec<FailedTicket> = sqlx::query_as(
+            "SELECT t.id, s.external_id AS service, t.pr_ref, t.pushed_head, t.last_error
+             FROM tickets t JOIN services s ON s.id = t.service_id
+             WHERE s.source = $1 AND NOT s.archived AND t.state = 'failed' AND t.pr_ref IS NOT NULL
+               AND (t.watch_checked_at IS NULL OR t.watch_checked_at < now() - interval '5 minutes')
+             ORDER BY t.watch_checked_at NULLS FIRST, t.id LIMIT 10",
+        )
+        .bind(&self.cfg.source_name)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        for FailedTicket {
+            id,
+            service,
+            pr_ref: pr,
+            pushed_head: pushed,
+            last_error,
+        } in rows
+        {
+            let _ = sqlx::query("UPDATE tickets SET watch_checked_at = now() WHERE id = $1")
+                .bind(id)
+                .execute(&self.pool)
+                .await;
+            let call = self.cfg.call_timeout;
+            let Ok(pull) = self
+                .source
+                .call("get_pull", json!({"service": service, "pr": pr}), call)
+                .await
+            else {
+                continue;
+            };
+            if pull.get("merged").and_then(Value::as_bool) == Some(true) {
+                self.close_merged_by_hand(id).await;
+                continue;
+            }
+            let head = pull.get("head_sha").and_then(Value::as_str).unwrap_or("");
+            if pull.get("state").and_then(Value::as_str) != Some("open")
+                || head.is_empty()
+                || pushed.as_deref() == Some(head)
+                || !is_ci_failure(last_error.as_deref().unwrap_or(""))
+            {
+                continue;
+            }
+            let Ok(checks) = self
+                .source
+                .call("get_checks", json!({"service": service, "pr": pr}), call)
+                .await
+            else {
+                continue;
+            };
+            let no_checks = checks
+                .get("checks")
+                .and_then(Value::as_array)
+                .is_none_or(|a| a.is_empty());
+            if checks.get("state").and_then(Value::as_str) != Some("success")
+                || checks.get("head_sha").and_then(Value::as_str) != Some(head)
+                || (no_checks && !self.cfg.allow_no_checks)
+            {
+                continue;
+            }
+            let _ = sqlx::query("UPDATE tickets SET person_pushed = true WHERE id = $1")
+                .bind(id)
+                .execute(&self.pool)
+                .await;
+            match crate::approval::resume_failed(&self.pool, id, "sync:fix-pushed").await {
+                Ok(_) => {
+                    eprintln!("watch: ticket {id}: a person's fix on {pr} is green; back to work");
+                    if let Ok(t) = self.load_ticket(id).await {
+                        self.say(&t, "A person fixed the pull request and its checks are green. Back to work: the reviewer looks at the new commit first, then CI is checked again.").await;
+                    }
+                }
+                Err(e) => eprintln!("watch: ticket {id}: {e}"),
+            }
+        }
+    }
+
+    /// A failed ticket whose pull request a person merged: the work is done.
+    async fn close_merged_by_hand(&self, id: i64) {
+        let Ok(mut tx) = self.pool.begin().await else {
+            return;
+        };
+        let moved = sqlx::query(
+            "UPDATE tickets SET state = 'closed_done', updated_at = now() WHERE id = $1 AND state = 'failed'",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await;
+        if !matches!(moved, Ok(r) if r.rows_affected() == 1) {
+            return;
+        }
+        let _ = sqlx::query("UPDATE jobs SET status = 'done', lease_owner = NULL, lease_until = NULL WHERE ticket_id = $1 AND status = 'queued'")
+            .bind(id)
+            .execute(&mut *tx)
+            .await;
+        let _ = sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('sync', 'ticket.closed_done', $1, $2)")
+            .bind(id)
+            .bind(json!({"why": "its pull request was merged by a person"}))
+            .execute(&mut *tx)
+            .await;
+        let _ = tx.commit().await;
     }
 
     /// End one live ticket because its issue was closed on the ticket source.
@@ -742,6 +857,16 @@ impl Orchestrator {
     }
 }
 
+/// A failed ticket whose pull request may have been acted on by a person.
+#[derive(sqlx::FromRow)]
+struct FailedTicket {
+    id: i64,
+    service: String,
+    pr_ref: String,
+    pushed_head: Option<String>,
+    last_error: Option<String>,
+}
+
 /// An ended ticket that may still have something left on the ticket source.
 #[derive(sqlx::FromRow)]
 struct Leftover {
@@ -759,6 +884,11 @@ pub enum Noted {
     Created,
     Resumed,
     Nothing,
+}
+
+/// A failure a person's fix to the pull request can cure: CI was red, or the developer could not mend it.
+fn is_ci_failure(reason: &str) -> bool {
+    reason.starts_with("CI failed") || reason.contains("sent back to fix the pull request")
 }
 
 fn chrono_now() -> i64 {

@@ -37,6 +37,7 @@ pub struct Settings {
     pub allow_no_checks: bool,
     pub attribution: bool,
     pub cleanup_ended: bool,
+    pub watch_failed: bool,
     pub retention_days: i64,
     pub public_url: Option<String>,
 }
@@ -206,6 +207,7 @@ impl Settings {
             allow_no_checks: get(vars, "TASKLANE_ALLOW_NO_CHECKS").as_deref() == Some("1"),
             attribution: get(vars, "TASKLANE_ATTRIBUTION").as_deref() != Some("off"),
             cleanup_ended: get(vars, "TASKLANE_CLEANUP").as_deref() != Some("off"),
+            watch_failed: get(vars, "TASKLANE_AUTO_RESUME").as_deref() != Some("off"),
             retention_days: num(vars, "TASKLANE_RETENTION_DAYS", 365i64)?.max(7),
             public_url: get(vars, "TASKLANE_PUBLIC_URL")
                 .map(|u| u.trim_end_matches('/').to_string()),

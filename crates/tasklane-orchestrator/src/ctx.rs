@@ -34,6 +34,8 @@ pub struct Config {
     pub min_free_disk_gb: u64,
     /// Take away the pull request and branch an ended ticket left behind (off: `TASKLANE_CLEANUP=off`).
     pub cleanup_ended: bool,
+    /// Watch failed tickets for a fix a person pushed, and put them back to work (off: `TASKLANE_AUTO_RESUME=off`).
+    pub watch_failed: bool,
     /// Also ask the model whether a new ticket duplicates a recent one (a person still decides).
     pub duplicate_model: bool,
     /// Seconds between CI checks.
@@ -84,6 +86,7 @@ impl Config {
             min_free_mem_mb: 0,
             min_free_disk_gb: 0,
             cleanup_ended: true,
+            watch_failed: true,
             duplicate_model: false,
             ci_poll_secs: 30.0,
             ci_timeout_secs: 3600,

@@ -504,6 +504,10 @@ class Reading(Base):
             "base": {"ref": "dev"}, "head": {"sha": "abc"}, "state": "open", "title": "T", "body": None})
         r = self.ok("get_pull", {"service": "acme/one", "pr": "5"})
         self.assertEqual((r["base"], r["head_sha"], r["state"], r["body"]), ("dev", "abc", "open", ""))
+        self.assertIs(r["merged"], False)
+        self.fake.routes[("GET", "/repos/acme/one/pulls/5")] = (200, {}, {
+            "base": {"ref": "dev"}, "head": {"sha": "abc"}, "state": "closed", "merged": True})
+        self.assertIs(self.ok("get_pull", {"service": "acme/one", "pr": "5"})["merged"], True)
 
     def test_get_pull_flags_strangers_and_forks(self):
         self.fake.routes[("GET", "/repos/acme/one/pulls/5")] = (200, {}, {

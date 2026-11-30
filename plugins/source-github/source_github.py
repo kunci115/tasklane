@@ -1129,7 +1129,7 @@ def op_get_pull(params):
     d = app_api("GET", f"/repos/{svc}/pulls/{pr}").data or {}
     return {"base": str((d.get("base") or {}).get("ref") or ""),
             "head_sha": str((d.get("head") or {}).get("sha") or ""),
-            "state": str(d.get("state") or ""), "draft": bool(d.get("draft")),
+            "state": str(d.get("state") or ""), "draft": bool(d.get("draft")), "merged": bool(d.get("merged")),
             "title": str(d.get("title") or ""), "body": str(d.get("body") or ""),
             "merge_sha": str(d.get("merge_commit_sha") or ""),
             "author_trusted": author_trusted(d),
