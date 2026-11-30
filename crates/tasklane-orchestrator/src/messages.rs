@@ -81,8 +81,13 @@ impl Orchestrator {
     /// Stop the run going on for this ticket, if any. The plug-in is asked by a one-shot helper of the
     /// same program (the engine itself is busy with the run). Returns whether a run was found.
     pub async fn stop_running(&self, ticket_id: i64) -> bool {
+        self.stop_run_key(format!("t{ticket_id}")).await
+    }
+
+    /// Stop the run registered under `key` (`t<ticket>` for a ticket, `c<conversation>` for an answer in the
+    /// console). Cost: one short-lived helper process, O(1) in the work of the run.
+    pub(crate) async fn stop_run_key(&self, key: String) -> bool {
         let spec = self.engine.spec();
-        let key = format!("t{ticket_id}");
         let out = tokio::task::spawn_blocking(move || {
             std::process::Command::new(&spec.program)
                 .args(&spec.args)

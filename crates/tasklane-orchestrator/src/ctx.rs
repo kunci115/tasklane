@@ -178,6 +178,8 @@ pub struct Orchestrator {
     pub(crate) cfg: Config,
     pub(crate) ws: Workspaces,
     pub(crate) instance: tokio::sync::OnceCell<crate::ownership::Instance>,
+    /// The answers of console conversations that are being written (see `converse`).
+    pub(crate) asks: crate::converse::Asks,
     /// Shutdown state of this process only (not the owner's `paused` switch, which is in the database).
     drain: Drain,
 }
@@ -296,6 +298,7 @@ impl Orchestrator {
             cfg,
             ws,
             instance: tokio::sync::OnceCell::new(),
+            asks: crate::converse::Asks::default(),
             drain: Drain {
                 draining: std::sync::atomic::AtomicBool::new(false),
                 interrupt: tokio::sync::watch::channel(false).0,

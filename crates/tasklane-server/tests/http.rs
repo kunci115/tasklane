@@ -5270,6 +5270,531 @@ async fn a_conversation_about_a_repository_carries_its_history_and_becomes_an_is
     assert_eq!(after, 4, "nothing is added to somebody else's conversation");
 }
 
+/// The repository the fake source points at, for an answer that reads code: a bare repository with one commit.
+fn remote_for_asks(e: &Env) {
+    let work = e.dir.path().join("work");
+    let bare = e.dir.path().join("org/repo.git");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    std::fs::write(work.join("README.md"), "export\n").unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&work, &["init", "-q"]);
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-q", "-m", "first"]);
+    git(
+        e.dir.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            work.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+}
+
+/// A form post the way the page's script makes it: it wants JSON back, not a page.
+fn script_post(path: &str, body: String, cookie: &str) -> Request<Body> {
+    let mut r = form(path, body, Some(cookie.to_string()));
+    r.headers_mut()
+        .insert("x-requested-with", "fetch".parse().unwrap());
+    r
+}
+
+async fn new_conversation(e: &Env) -> i64 {
+    let id: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    send(
+        &e.app,
+        form(
+            "/ask/new",
+            format!("csrf={}&repo={id}", e.csrf),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    sqlx::query_scalar("SELECT max(id) FROM conversations")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap()
+}
+
+/// The events of a stream body: (name, id, data) of each, in order.
+fn sse_events(body: &str) -> Vec<(String, String, String)> {
+    body.split("\n\n")
+        .filter(|chunk| chunk.contains("event:"))
+        .map(|chunk| {
+            let field = |name: &str| {
+                chunk
+                    .lines()
+                    .find_map(|l| l.strip_prefix(&format!("{name}:")))
+                    .map(|v| v.trim().to_string())
+                    .unwrap_or_default()
+            };
+            (field("event"), field("id"), field("data"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_script_asks_at_once_and_watches_the_answer_arrive_piece_by_piece() {
+    let Some(e) = env().await else { return };
+    remote_for_asks(&e);
+    let conv = new_conversation(&e).await;
+    std::fs::write(
+        e.dir.path().join("state/ask_script.json"),
+        r#"{"pieces":[{"tool":"Read","text":"src/a.py"},{"text":"Hello "},{"text":"world."}]}"#,
+    )
+    .unwrap();
+    let (st, h, body) = send(
+        &e.app,
+        script_post(
+            &format!("/ask/{conv}/say"),
+            format!("csrf={}&text=Hi", e.csrf),
+            &e.cookie,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert!(h[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("application/json"));
+    // the stream ends by itself with the answer
+    let (st, h, sse) = send(
+        &e.app,
+        get(&format!("/ask/{conv}/stream"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
+    assert_eq!(
+        h["x-accel-buffering"], "no",
+        "a proxy must not hold the pieces back"
+    );
+    let events = sse_events(&sse);
+    let pieces: Vec<serde_json::Value> = events
+        .iter()
+        .filter(|(name, _, _)| name == "f")
+        .flat_map(|(_, _, data)| serde_json::from_str::<Vec<serde_json::Value>>(data).unwrap())
+        .collect();
+    assert_eq!(pieces[0]["k"], "start");
+    assert_eq!(
+        (
+            pieces[1]["k"].as_str(),
+            pieces[1]["n"].as_str(),
+            pieces[1]["t"].as_str()
+        ),
+        (Some("tool"), Some("Read"), Some("src/a.py"))
+    );
+    let words: String = pieces
+        .iter()
+        .filter(|p| p["k"] == "text")
+        .map(|p| p["t"].as_str().unwrap())
+        .collect();
+    assert_eq!(words, "Hello world.");
+    let (name, id, data) = events.last().unwrap();
+    assert_eq!(name, "end");
+    assert_eq!(id, "4", "the id of an event is the index of the next piece");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(data).unwrap(),
+        serde_json::json!({"k": "done", "answer": "Hello world."})
+    );
+    // what was saved is what was shown
+    let saved: Vec<(String, String)> = sqlx::query_as(
+        "SELECT role, body FROM conversation_messages WHERE conversation_id = $1 ORDER BY id",
+    )
+    .bind(conv)
+    .fetch_all(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        saved,
+        vec![
+            ("person".into(), "Hi".into()),
+            ("ai".into(), "Hello world.".into())
+        ]
+    );
+    // a browser that reconnects names the last id it saw, and gets only what came after it
+    let mut again = get(&format!("/ask/{conv}/stream"), Some(e.cookie.clone()));
+    again
+        .headers_mut()
+        .insert("last-event-id", "2".parse().unwrap());
+    let (_, _, sse) = send(&e.app, again).await;
+    let events = sse_events(&sse);
+    let later: String = events
+        .iter()
+        .filter(|(name, _, _)| name == "f")
+        .flat_map(|(_, _, data)| serde_json::from_str::<Vec<serde_json::Value>>(data).unwrap())
+        .filter(|p| p["k"] == "text")
+        .map(|p| p["t"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        later, "Hello world.",
+        "pieces 0 and 1 (start, the tool) were already seen"
+    );
+    // the script is served, and the page loads it
+    let (st, h, js) = send(&e.app, get("/static/ask.js", None)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        h[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("application/javascript")
+            && js.contains("Cost model")
+    );
+    let (_, _, page) = send(
+        &e.app,
+        get(&format!("/ask?c={conv}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(
+        page.contains("/static/ask.js?v=")
+            && page.contains("data-streaming=\"0\"")
+            && page.contains("Hello world.")
+    );
+    assert!(
+        !page.contains("data-confirm=\"\""),
+        "no blank confirmation box before asking"
+    );
+    // nothing is being written for a conversation that never asked: the page is told to reload
+    let other = new_conversation(&e).await;
+    let (_, _, sse) = send(
+        &e.app,
+        get(&format!("/ask/{other}/stream"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(
+        sse.contains("event: end") && sse.contains("\"gone\""),
+        "{sse}"
+    );
+}
+
+#[tokio::test]
+async fn one_answer_is_written_at_a_time_it_can_be_stopped_and_asked_again() {
+    let Some(e) = env().await else { return };
+    remote_for_asks(&e);
+    let conv = new_conversation(&e).await;
+    let state = e.dir.path().join("state");
+    std::fs::write(state.join("ask_hang"), "").unwrap(); // the fake engine holds the run until it is stopped
+    let say = |text: &str| {
+        script_post(
+            &format!("/ask/{conv}/say"),
+            format!("csrf={}&text={text}", e.csrf),
+            &e.cookie,
+        )
+    };
+    assert_eq!(send(&e.app, say("First")).await.0, StatusCode::ACCEPTED);
+    let (st, _, body) = send(&e.app, say("Second")).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body.contains("still being written"), "{body}");
+    let (st, _, body) = send(
+        &e.app,
+        script_post(
+            &format!("/ask/{conv}/stop"),
+            format!("csrf={}", e.csrf),
+            &e.cookie,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("\"stopped\":true"), "{body}");
+    std::fs::write(state.join("cancel_ask"), "").unwrap(); // what the real engine does when it is told to stop
+    let (_, _, sse) = send(
+        &e.app,
+        get(&format!("/ask/{conv}/stream"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(sse.contains("\"k\":\"stopped\""), "{sse}");
+    let roles: Vec<String> = sqlx::query_scalar(
+        "SELECT role FROM conversation_messages WHERE conversation_id = $1 ORDER BY id",
+    )
+    .bind(conv)
+    .fetch_all(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        roles,
+        vec!["person"],
+        "a stopped answer is not kept, the question is"
+    );
+    let (_, _, page) = send(
+        &e.app,
+        get(&format!("/ask?c={conv}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(
+        page.contains("You stopped it.") && page.contains("Ask again"),
+        "{page}"
+    );
+    // nothing is running, so stopping again has nothing to stop
+    let (_, _, body) = send(
+        &e.app,
+        script_post(
+            &format!("/ask/{conv}/stop"),
+            format!("csrf={}", e.csrf),
+            &e.cookie,
+        ),
+    )
+    .await;
+    assert!(body.contains("\"stopped\":false"), "{body}");
+    // asking again re-asks the question that had no answer, without adding it twice
+    std::fs::remove_file(state.join("ask_hang")).unwrap();
+    std::fs::remove_file(state.join("cancel_ask")).unwrap();
+    let (st, _, _) = send(
+        &e.app,
+        script_post(
+            &format!("/ask/{conv}/retry"),
+            format!("csrf={}", e.csrf),
+            &e.cookie,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let (_, _, sse) = send(
+        &e.app,
+        get(&format!("/ask/{conv}/stream"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(sse.contains("\"k\":\"done\""), "{sse}");
+    let saved: Vec<(String, String)> = sqlx::query_as(
+        "SELECT role, body FROM conversation_messages WHERE conversation_id = $1 ORDER BY id",
+    )
+    .bind(conv)
+    .fetch_all(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        saved,
+        vec![
+            ("person".into(), "First".into()),
+            ("ai".into(), "The answer is 42.".into())
+        ]
+    );
+    // there is nothing left to ask again
+    let (st, _, body) = send(
+        &e.app,
+        script_post(
+            &format!("/ask/{conv}/retry"),
+            format!("csrf={}", e.csrf),
+            &e.cookie,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+#[tokio::test]
+async fn a_question_that_lost_its_answer_to_a_restart_is_offered_again_and_a_foreign_conversation_is_closed(
+) {
+    let Some(e) = env().await else { return };
+    remote_for_asks(&e);
+    let conv = new_conversation(&e).await;
+    // the server went down while the answer was written: the question is kept, nothing is being written
+    sqlx::query("INSERT INTO conversation_messages (conversation_id, role, body) VALUES ($1, 'person', 'Where is the config?')")
+        .bind(conv)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, page) = send(
+        &e.app,
+        get(&format!("/ask?c={conv}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(
+        page.contains("cut off")
+            && page.contains("Ask again")
+            && page.contains("Where is the config?"),
+        "{page}"
+    );
+    // a page without scripts asks again and waits for the whole answer
+    let (st, h, _) = send(
+        &e.app,
+        form(
+            &format!("/ask/{conv}/retry"),
+            format!("csrf={}", e.csrf),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(h[header::LOCATION], format!("/ask?c={conv}").as_str());
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM conversation_messages WHERE conversation_id = $1")
+            .bind(conv)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 2);
+    // somebody else's conversation can be neither watched, nor stopped, nor asked in
+    sqlx::query("UPDATE conversations SET owner = 'github:someone'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(
+            &e.app,
+            get(&format!("/ask/{conv}/stream"), Some(e.cookie.clone()))
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, _, body) = send(
+        &e.app,
+        script_post(
+            &format!("/ask/{conv}/stop"),
+            format!("csrf={}", e.csrf),
+            &e.cookie,
+        ),
+    )
+    .await;
+    assert!(body.contains("\"stopped\":false"));
+    let (st, _, _) = send(
+        &e.app,
+        script_post(
+            &format!("/ask/{conv}/say"),
+            format!("csrf={}&text=hi", e.csrf),
+            &e.cookie,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        send(
+            &e.app,
+            form(
+                &format!("/ask/{conv}/stop"),
+                "csrf=wrong".into(),
+                Some(e.cookie.clone())
+            )
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn the_tools_of_a_repository_reach_a_question_asked_in_the_console_and_never_one_from_a_chat()
+{
+    let Some(e) = env().await else { return };
+    remote_for_asks(&e);
+    let repo: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    // a tool that names the ask role in the console form is granted to it; one that does not is not
+    for (name, role) in [("context", "role_ask=on"), ("schema", "role_triage=on")] {
+        let (st, _, _) = send(
+            &e.app,
+            form(
+                "/knowledge/tools",
+                format!("csrf={}&name={name}&url=https%3A%2F%2Fapi.example.com%2Fv1&service_id={repo}&{role}", e.csrf),
+                Some(e.cookie.clone()),
+            ),
+        )
+        .await;
+        assert!(st.is_redirection(), "{name}");
+    }
+    let roles: Vec<String> =
+        sqlx::query_scalar("SELECT unnest(roles) FROM agent_tools WHERE name = 'context'")
+            .fetch_all(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(roles, vec!["ask"]);
+    let conv = new_conversation(&e).await;
+    send(
+        &e.app,
+        script_post(
+            &format!("/ask/{conv}/say"),
+            format!("csrf={}&text=What+do+you+know", e.csrf),
+            &e.cookie,
+        ),
+    )
+    .await;
+    send(
+        &e.app,
+        get(&format!("/ask/{conv}/stream"), Some(e.cookie.clone())),
+    )
+    .await;
+    // the same question from a chat group: no tools, and nothing to stop it by
+    e.orch
+        .ask("org/repo", "From a chat", "telegram:1")
+        .await
+        .unwrap();
+    let log = std::fs::read_to_string(e.dir.path().join("state/profile.log")).unwrap();
+    let asks: Vec<serde_json::Value> = log
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["role"] == "ask")
+        .collect();
+    assert_eq!(asks.len(), 2);
+    let names = |v: &serde_json::Value| {
+        v["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&asks[0]),
+        vec!["context"],
+        "the console question gets the tool made for it, and only that one"
+    );
+    assert_eq!(
+        asks[0]["run_key"],
+        format!("c{conv}").as_str(),
+        "so that it can be stopped"
+    );
+    assert!(
+        names(&asks[1]).is_empty(),
+        "a question from a chat group gets no tools"
+    );
+    assert!(asks[1]["run_key"].is_null());
+    let calls: i64 =
+        sqlx::query_scalar("SELECT calls_total FROM agent_tools WHERE name = 'context'")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(calls, 2, "what the run used is counted");
+    // the page says which tools it looks things up in
+    let (_, _, page) = send(
+        &e.app,
+        get(&format!("/ask?c={conv}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(
+        page.contains("Looks things up in")
+            && page.contains(">context<")
+            && !page.contains(">schema<"),
+        "{page}"
+    );
+}
+
 fn alert_req(body: &str, secret: &str) -> Request<Body> {
     let sig = tasklane_server::auth::hmac_hex(secret.as_bytes(), body);
     Request::post("/api/v1/alerts")

@@ -404,6 +404,47 @@ async fn a_plugin_that_died_is_started_again_on_the_next_call() {
 }
 
 #[tokio::test]
+async fn a_plugin_may_send_events_while_a_call_runs_and_only_a_caller_that_asked_sees_them() {
+    let script = r#"
+import sys, json
+for l in sys.stdin:
+    r = json.loads(l)
+    for t in ("a", "b", "c"):
+        print(json.dumps({"id": r["id"], "event": {"t": t}}), flush=True)
+    print(json.dumps({"id": 999999, "event": {"t": "stray"}}), flush=True)
+    print(json.dumps({"id": r["id"], "ok": True, "result": {"done": True}}), flush=True)
+"#;
+    let p = PluginClient::spawn(&PluginSpec {
+        program: "python3".into(),
+        args: vec!["-I".into(), "-c".into(), script.into()],
+        env: vec![("PATH".into(), std::env::var("PATH").unwrap())],
+    })
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let out = p
+        .call_events("x", serde_json::Value::Null, Duration::from_secs(5), tx)
+        .await
+        .unwrap();
+    assert_eq!(out["done"], true);
+    let mut seen = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        seen.push(ev["t"].as_str().unwrap().to_string());
+    }
+    assert_eq!(
+        seen,
+        ["a", "b", "c"],
+        "in order, and none that were for another call"
+    );
+    // an ordinary call still gets its answer; its events go nowhere
+    assert_eq!(
+        p.call("x", serde_json::Value::Null, Duration::from_secs(5))
+            .await
+            .unwrap()["done"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn git_does_not_run_code_planted_in_the_agents_worktree() {
     let Some(pool) = test_pool().await else {
         return;

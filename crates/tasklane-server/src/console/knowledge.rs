@@ -532,7 +532,7 @@ async fn tools_html(st: &AppState, csrf: &str) -> String {
 <div class=\"row\"><fieldset style=\"border:0;padding:0\"><legend class=\"small muted\">Agents that may use it</legend>\
 <label class=\"small\"><input type=\"checkbox\" name=\"role_triage\" value=\"on\" checked> triage</label> \
 <label class=\"small\"><input type=\"checkbox\" name=\"role_reviewer\" value=\"on\" checked> reviewer</label> \
-<label class=\"small\"><input type=\"checkbox\" name=\"role_dev\" value=\"on\"> developer</label></fieldset>\
+<label class=\"small\"><input type=\"checkbox\" name=\"role_dev\" value=\"on\"> developer</label> <label class=\"small\" title=\"Only for a signed-in person asking in the console. Never for a question from a chat group.\"><input type=\"checkbox\" name=\"role_ask\" value=\"on\"> ask (console chat)</label></fieldset>\
 <div><label for=\"tm\">Calls per run</label><input id=\"tm\" type=\"number\" name=\"max_calls\" min=\"1\" max=\"100\" value=\"20\" style=\"width:5rem\"></div>\
 <div class=\"row tight\"><button class=\"btn primary\">{} Add</button></div></div></form></details>\
 <details style=\"margin-top:.8rem\"><summary class=\"btn small\">Add a tool that needs a user and a password</summary><form method=\"post\" action=\"/knowledge/tools\" autocomplete=\"off\" style=\"margin-top:.8rem\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"auth_kind\" value=\"basic\"><p class=\"hint\">For an internal service that asks for HTTP basic authentication. It belongs to one repository, because the credential belongs to it. The user and password are kept on the server, shown to nobody, and never reach the agent.</p><div class=\"row\">\
@@ -546,7 +546,7 @@ async fn tools_html(st: &AppState, csrf: &str) -> String {
 <div class=\"row\"><fieldset style=\"border:0;padding:0\"><legend class=\"small muted\">Agents that may use it</legend>\
 <label class=\"small\"><input type=\"checkbox\" name=\"role_triage\" value=\"on\" checked> triage</label> \
 <label class=\"small\"><input type=\"checkbox\" name=\"role_reviewer\" value=\"on\" checked> reviewer</label> \
-<label class=\"small\"><input type=\"checkbox\" name=\"role_dev\" value=\"on\"> developer</label></fieldset>\
+<label class=\"small\"><input type=\"checkbox\" name=\"role_dev\" value=\"on\"> developer</label> <label class=\"small\" title=\"Only for a signed-in person asking in the console. Never for a question from a chat group.\"><input type=\"checkbox\" name=\"role_ask\" value=\"on\"> ask (console chat)</label></fieldset>\
 <div><label for=\"bm\">Calls per run</label><input id=\"bm\" type=\"number\" name=\"max_calls\" min=\"1\" max=\"100\" value=\"20\" style=\"width:5rem\"></div>\
 <div class=\"row tight\"><button class=\"btn primary\">{} Add</button></div></div></form></details>\
 <details style=\"margin-top:.8rem\"><summary class=\"btn small\">Add Accurate Online, read only</summary><form method=\"post\" action=\"/knowledge/tools\" autocomplete=\"off\" style=\"margin-top:.8rem\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"auth_kind\" value=\"accurate\"><p class=\"hint\">Lets the agents of one repository look at documents in one Accurate database, for example to see how a document that was imported really looks. tasklane signs every request with the API token and the signature secret; both are kept on the server, shown to nobody, and never reach the agent. Only <code>list.do</code> and <code>detail.do</code> of the modules below can be read: nothing can be saved, changed or deleted, whatever the token is allowed to do. <strong>Use a token made for a user who may only view, and a clone of the database before the real one.</strong> The documents that are read become part of what the model sees. One tool is one database: add another for another database or another repository.</p><div class=\"row\">\
@@ -561,7 +561,7 @@ async fn tools_html(st: &AppState, csrf: &str) -> String {
 <div class=\"row\"><fieldset style=\"border:0;padding:0\"><legend class=\"small muted\">Agents that may use it</legend>\
 <label class=\"small\"><input type=\"checkbox\" name=\"role_triage\" value=\"on\" checked> triage</label> \
 <label class=\"small\"><input type=\"checkbox\" name=\"role_reviewer\" value=\"on\" checked> reviewer</label> \
-<label class=\"small\"><input type=\"checkbox\" name=\"role_dev\" value=\"on\" checked> developer</label></fieldset>\
+<label class=\"small\"><input type=\"checkbox\" name=\"role_dev\" value=\"on\" checked> developer</label> <label class=\"small\" title=\"Only for a signed-in person asking in the console. Never for a question from a chat group.\"><input type=\"checkbox\" name=\"role_ask\" value=\"on\"> ask (console chat)</label></fieldset>\
 <div class=\"row tight\"><button class=\"btn primary\">{} Add and check the token</button></div></div></form></details></div>",
         esc(csrf),
         icon("plus"),
@@ -587,6 +587,7 @@ pub struct ToolIn {
     role_triage: Option<String>,
     role_reviewer: Option<String>,
     role_dev: Option<String>,
+    role_ask: Option<String>,
     max_calls: Option<i32>,
     /// `header` (the default), `basic` or `accurate`.
     auth_kind: Option<String>,
@@ -840,6 +841,9 @@ pub async fn add_tool(
     }
     if f.role_dev.is_some() {
         roles.push("dev");
+    }
+    if f.role_ask.is_some() {
+        roles.push("ask");
     }
     if roles.is_empty() {
         return no("Choose at least one agent that may use it.");

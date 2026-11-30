@@ -1252,6 +1252,71 @@ class LiveLogTests(Fixture):
         self.assertEqual(kinds.count("note"), 1)
 
 
+def delta(text):
+    return {"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                              "delta": {"type": "text_delta", "text": text}}}
+
+
+class Streaming(Fixture):
+    """An ask that wants a stream gets the words of its answer, and what the agent reads, as events."""
+
+    def stream(self, env=None, **extra):
+        params = {"role": "ask", "budget": {"max_secs": 20}, "workspace": str(self.ws), "question": "why?",
+                  "ticket": {"service": "o/n", "ref": "", "title": "", "body": "", "comments": []},
+                  "stream": True, "run_key": "c5"}
+        params.update(extra)
+        e = {"TASKLANE_CLAUDE_BIN": str(self.bin)}
+        e.update(env or {})
+        return talk({"id": 7, "op": "run", "params": params}, env=e)
+
+    def test_the_words_and_the_reading_arrive_in_order_before_the_answer(self):
+        self.behave(result="Hello world", events=[
+            delta("Hel"), delta("lo "),
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "src/a.py"}}]}},
+            delta("world"),
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Hello world"}]}}])
+        lines = self.stream()
+        events = [l["event"] for l in lines if "event" in l]
+        (final,) = [l for l in lines if "ok" in l]
+        self.assertTrue(final["ok"], final)
+        self.assertEqual(final["result"]["answer"], "Hello world")
+        self.assertEqual(events[0], {"kind": "start"})
+        kinds = [e["kind"] for e in events]
+        at = kinds.index("tool")
+        self.assertEqual("".join(e["t"] for e in events[:at] if e["kind"] == "text"), "Hello ")
+        self.assertEqual((events[at]["name"], events[at]["text"]), ("Read", "src/a.py"))
+        self.assertEqual("".join(e["t"] for e in events[at + 1:] if e["kind"] == "text"), "world")
+        self.assertTrue(all(l["id"] == 7 for l in lines), "every event names its request")
+        self.assertIs(lines[-1], final, "the answer comes last")
+        self.assertIn("--include-partial-messages", self.record()["argv"])
+
+    def test_without_the_request_for_a_stream_nothing_is_sent_and_the_flag_is_not_passed(self):
+        self.behave(result="x", events=[delta("x")])
+        lines = self.stream(stream=False)
+        self.assertEqual([l for l in lines if "event" in l], [])
+        self.assertNotIn("--include-partial-messages", self.record()["argv"])
+        lines = self.stream(role="triage", stream=True, ticket={"service": "o/n", "ref": "1", "title": "T", "body": "B", "comments": []})
+        self.assertEqual([l for l in lines if "event" in l], [], "only an ask streams")
+
+    def test_a_burst_of_words_leaves_in_a_few_events_not_one_per_word(self):
+        self.behave(result="x" * 400, events=[delta("x") for _ in range(400)])
+        events = [l["event"] for l in self.stream() if "event" in l]
+        texts = [e["t"] for e in events if e["kind"] == "text"]
+        self.assertEqual("".join(texts), "x" * 400)
+        self.assertLess(len(texts), 100, "words are gathered before they are sent")
+
+    def test_a_secret_in_a_streamed_word_is_redacted_like_everything_else(self):
+        self.behave(result="ok", events=[delta("the key is sk-test-123 ok")])
+        lines = self.stream(env={"ANTHROPIC_API_KEY": "sk-test-123"})
+        self.assertNotIn("sk-test-123", json.dumps(lines))
+
+    def test_a_tool_call_is_summarised_not_copied_whole(self):
+        self.behave(result="ok", events=[
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Grep", "input": {"pattern": "p" * 900}}]}}])
+        (tool,) = [l["event"] for l in self.stream() if l.get("event", {}).get("kind") == "tool"]
+        self.assertEqual(len(tool["text"]), ev.STREAM_SUMMARY)
+
+
 class SplitRemaining(unittest.TestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location("engine_claude_remaining", str(SCRIPT))

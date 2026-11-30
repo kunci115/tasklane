@@ -100,6 +100,9 @@ pub fn routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/ask", get(talk::page))
         .route("/ask/new", post(talk::new))
         .route("/ask/{id}/say", post(talk::say))
+        .route("/ask/{id}/stream", get(talk::stream))
+        .route("/ask/{id}/stop", post(talk::stop))
+        .route("/ask/{id}/retry", post(talk::retry))
         .route("/ask/{id}/draft", post(talk::draft))
         .route("/ask/{id}/issue", post(talk::issue))
         .route("/ask/{id}/tell", post(talk::tell))
@@ -137,6 +140,7 @@ pub fn routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route("/static/app.js", get(|| async { ui::asset_js() }))
         .route("/static/map.js", get(|| async { ui::asset_map_js() }))
+        .route("/static/ask.js", get(|| async { ui::asset_ask_js() }))
         .route("/static/icon.svg", get(|| async { ui::asset_icon() }))
         .route(
             "/manifest.webmanifest",

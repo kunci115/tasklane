@@ -1,6 +1,8 @@
 //! Runs a plug-in as a child process and talks to it in JSON lines
 //! (docs/design/05-plugin-protocol.md). Calls may overlap; responses are matched
-//! by id, so they may come back in any order.
+//! by id, so they may come back in any order. While a call is in flight the plug-in
+//! may also send `event` lines for it (progress, pieces of an answer); a caller that
+//! asked for them (`call_events`) gets them in order, any other caller never sees them.
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -8,11 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tasklane_plugin::{ErrorKind, PluginError, Request, Response};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
 /// How to start a plug-in. The child gets exactly `env` and nothing else.
 #[derive(Clone)]
@@ -45,14 +48,48 @@ impl CallError {
 }
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Response>>>>;
+/// Where the events of a call go. A plain mutex: it is held for one map operation, never across an await.
+type Events = Arc<std::sync::Mutex<HashMap<u64, mpsc::UnboundedSender<Value>>>>;
 
 struct Live {
     /// Did this process declare a protocol version the core knows? Checked once, on the first call.
     verdict: tokio::sync::OnceCell<Result<(), String>>,
     stdin: Mutex<ChildStdin>,
     pending: Pending,
+    events: Events,
     alive: Arc<AtomicBool>,
     _child: Child,
+}
+
+/// One line from a plug-in: a response (`ok`) or an event of a call in flight (`event`). Read once, so a
+/// line costs O(its size) whichever it is.
+#[derive(Deserialize)]
+struct Incoming {
+    id: u64,
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<PluginError>,
+    #[serde(default)]
+    event: Option<Value>,
+}
+
+/// Takes a call's event channel out of the map when the call ends, however it ends.
+struct EventSlot {
+    events: Events,
+    id: u64,
+}
+
+impl Drop for EventSlot {
+    /// Cost: O(1), one map removal.
+    fn drop(&mut self) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
 }
 
 /// A plug-in process and the pipe to it. If the process dies, the call that
@@ -76,26 +113,51 @@ fn start(spec: &PluginSpec) -> Result<Arc<Live>, CallError> {
     let stdin = child.stdin.take().ok_or(CallError::Closed)?;
     let stdout = child.stdout.take().ok_or(CallError::Closed)?;
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+    let events: Events = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let alive = Arc::new(AtomicBool::new(true));
-    let (reader_pending, reader_alive) = (pending.clone(), alive.clone());
+    let (reader_pending, reader_events, reader_alive) =
+        (pending.clone(), events.clone(), alive.clone());
     tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            // Lines that are not a valid response are ignored; the caller times out.
-            if let Ok(resp) = serde_json::from_str::<Response>(&line) {
-                if let Some(tx) = reader_pending.lock().await.remove(&resp.id) {
-                    let _ = tx.send(resp);
+            // Lines that are not valid are ignored; the caller times out.
+            let Ok(inc) = serde_json::from_str::<Incoming>(&line) else {
+                continue;
+            };
+            if let Some(ev) = inc.event {
+                // An event of a call that did not ask for them, or that already ended, is dropped.
+                // A closed receiver (the caller went away) just stops the delivery.
+                if let Some(tx) = reader_events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&inc.id)
+                {
+                    let _ = tx.send(ev);
+                }
+            } else if let Some(ok) = inc.ok {
+                if let Some(tx) = reader_pending.lock().await.remove(&inc.id) {
+                    let _ = tx.send(Response {
+                        id: inc.id,
+                        ok,
+                        result: inc.result,
+                        error: inc.error,
+                    });
                 }
             }
         }
         // Output closed: dropping the senders wakes every waiting call.
         reader_alive.store(false, Ordering::SeqCst);
         reader_pending.lock().await.clear();
+        reader_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     });
     Ok(Arc::new(Live {
         verdict: tokio::sync::OnceCell::new(),
         stdin: Mutex::new(stdin),
         pending,
+        events,
         alive,
         _child: child,
     }))
@@ -141,6 +203,29 @@ impl PluginClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, CallError> {
+        self.call_with(op, params, timeout, None).await
+    }
+
+    /// Like `call`, and the events the plug-in sends for this call while it works arrive on `events`, in
+    /// order. Cost: O(1) per event. The channel is unbounded, so a slow reader holds at most what the
+    /// plug-in sent during the call.
+    pub async fn call_events(
+        &self,
+        op: &str,
+        params: Value,
+        timeout: Duration,
+        events: mpsc::UnboundedSender<Value>,
+    ) -> Result<Value, CallError> {
+        self.call_with(op, params, timeout, Some(events)).await
+    }
+
+    async fn call_with(
+        &self,
+        op: &str,
+        params: Value,
+        timeout: Duration,
+        events: Option<mpsc::UnboundedSender<Value>>,
+    ) -> Result<Value, CallError> {
         let live = self.current().await?;
         if op != "describe" {
             // The core refuses a plug-in that declares a protocol major it does not know
@@ -154,6 +239,7 @@ impl PluginClient {
                         "describe",
                         json!({}),
                         Duration::from_secs(5),
+                        None,
                     )
                     .await
                     {
@@ -178,7 +264,7 @@ impl PluginClient {
                 }));
             }
         }
-        Self::raw_call(&self.next_id, &live, op, params, timeout).await
+        Self::raw_call(&self.next_id, &live, op, params, timeout, events).await
     }
 
     async fn raw_call(
@@ -187,10 +273,22 @@ impl PluginClient {
         op: &str,
         params: Value,
         timeout: Duration,
+        events: Option<mpsc::UnboundedSender<Value>>,
     ) -> Result<Value, CallError> {
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         live.pending.lock().await.insert(id, tx);
+        // registered before the request is written, so no event can arrive ahead of its channel
+        let _slot = events.map(|tx| {
+            live.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, tx);
+            EventSlot {
+                events: live.events.clone(),
+                id,
+            }
+        });
 
         let mut line = serde_json::to_string(&Request {
             id,

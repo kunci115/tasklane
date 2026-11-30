@@ -9,13 +9,14 @@ use crate::{esc, AppState};
 const CSS: &str = include_str!("../../assets/app.css");
 const JS: &str = include_str!("../../assets/app.js");
 const MAP_JS: &str = include_str!("../../assets/map.js");
+const ASK_JS: &str = include_str!("../../assets/ask.js");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Changes whenever the script or the style does, so a browser never keeps a stale copy under the same address.
-fn asset_key() -> String {
+pub(super) fn asset_key() -> String {
     format!(
         "{VERSION}-{:x}",
-        JS.len() * 31 + CSS.len() + MAP_JS.len() * 7
+        JS.len() * 31 + CSS.len() + MAP_JS.len() * 7 + ASK_JS.len() * 13
     )
 }
 
@@ -65,6 +66,16 @@ pub fn asset_map_js() -> Response {
             (CACHE_CONTROL, "public, max-age=3600"),
         ],
         MAP_JS,
+    )
+        .into_response()
+}
+pub fn asset_ask_js() -> Response {
+    (
+        [
+            (CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        ASK_JS,
     )
         .into_response()
 }

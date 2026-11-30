@@ -2,13 +2,20 @@
 //! notes, with the earlier messages carried along. A conversation can be turned into an issue that a
 //! person edits and creates; the issue carries what the conversation established.
 
+use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Form, Path, Query, State};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use futures_util::stream;
 use serde::Deserialize;
+use serde_json::{json, Value};
 use sqlx::Row;
+use tasklane_orchestrator::{End, Frame};
 
 use super::ui::{empty, head, icon, render};
 use super::{csrf_ok, forbidden, guard, redirect, AppState, Session};
@@ -105,6 +112,94 @@ async fn start(st: &AppState, sess: &Session) -> Response {
         .into_response()
 }
 
+/// How many messages of a conversation the page shows; the rest stay in the database and in the AI's view.
+const SHOWN: i64 = 200;
+
+/// Where a person can start in an empty conversation. Shown only where scripts run, because they need them.
+const STARTERS: [&str; 4] = [
+    "How is this repository organised, and where should I start reading?",
+    "Walk me through what happens from a request coming in to the answer going out.",
+    "Where would I change something to add a new field, end to end?",
+    "What do the team's notes say about this repository that the code does not?",
+];
+
+/// One message. The AI's text is plain here; the script turns it into formatted text, and a page without the
+/// script still reads it. Cost: O(length), one escape.
+fn message_html(role: &str, body: &str) -> String {
+    if role == "person" {
+        format!(
+            "<article class=\"m me\"><div class=\"bubble\">{}</div></article>",
+            esc(body)
+        )
+    } else {
+        format!(
+            "<article class=\"m ai\"><div class=\"who\" aria-hidden=\"true\">AI</div><div class=\"body\"><div class=\"md\" data-md>{}</div></div></article>",
+            esc(body)
+        )
+    }
+}
+
+/// The chat: the messages, the place an answer appears while it is written, and the box to ask in. Cost: O(shown
+/// messages), one escape each.
+#[allow(clippy::too_many_arguments)]
+fn chat_html(
+    conv: i64,
+    csrf: &str,
+    repo: &str,
+    msgs: &[(String, String)],
+    older: bool,
+    live: bool,
+    cut_off: Option<&str>,
+    tools: &[String],
+) -> String {
+    let mut h = format!(
+        "<section class=\"chat\" id=\"chat\" data-conv=\"{conv}\" data-csrf=\"{csrf}\" data-streaming=\"{}\">",
+        if live { "1" } else { "0" }
+    );
+    if !tools.is_empty() {
+        h.push_str(&format!(
+            "<div class=\"chat-tools small muted\">Looks things up in {}</div>",
+            tools
+                .iter()
+                .map(|t| format!("<span class=\"pill info\">{}</span>", esc(t)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
+    h.push_str("<div class=\"chat-log\" id=\"log\"><div class=\"chat-col\">");
+    if older {
+        h.push_str(&format!("<p class=\"muted small\" style=\"text-align:center\">Only the last {SHOWN} messages are shown. The AI still sees the earlier ones.</p>"));
+    }
+    if msgs.is_empty() {
+        h.push_str(&format!(
+            "<div class=\"chat-empty\" id=\"empty\"><h2>Ask about {}</h2><p class=\"muted\">How a part works, where something lives, what would have to change for a feature.</p><div class=\"chips\" id=\"starters\" hidden>{}</div></div>",
+            esc(repo),
+            STARTERS
+                .iter()
+                .map(|q| format!("<button type=\"button\" class=\"chip\" data-ask=\"{}\">{}</button>", esc(q), esc(q)))
+                .collect::<String>()
+        ));
+    }
+    for (role, body) in msgs {
+        h.push_str(&message_html(role, body));
+    }
+    if live {
+        h.push_str("<article class=\"m ai live\" id=\"live\"><div class=\"who\" aria-hidden=\"true\">AI</div><div class=\"body\"><div class=\"acts\" id=\"acts\"></div><div class=\"md\" id=\"answer\"></div><div class=\"wait\" id=\"wait\"><span class=\"dots\"><i></i><i></i><i></i></span><span id=\"waitmsg\">Waiting for an agent</span></div></div></article>");
+    }
+    if let Some(why) = cut_off {
+        h.push_str(&format!(
+            "<div class=\"notice warn\" id=\"cut\">{} <form method=\"post\" action=\"/ask/{conv}/retry\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><button class=\"btn small\" id=\"retry\">Ask again</button></form></div>",
+            esc(why)
+        ));
+    }
+    h.push_str("</div></div>");
+    h.push_str(&format!(
+        "<form class=\"composer\" id=\"composer\" method=\"post\" action=\"/ask/{conv}/say\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><textarea id=\"q\" name=\"text\" rows=\"1\" maxlength=\"20000\" required placeholder=\"Ask about this repository\" aria-label=\"Your question\"></textarea><button class=\"send\" type=\"submit\" aria-label=\"Send\"><svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 19V5M5 12l7-7 7 7\"/></svg></button><button class=\"stop\" type=\"button\" id=\"stop\" hidden aria-label=\"Stop\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"currentColor\"><rect x=\"6\" y=\"6\" width=\"12\" height=\"12\" rx=\"2\"/></svg></button></form><p class=\"composer-hint muted small\">Enter sends, Shift+Enter adds a line. The answer appears as it is written.</p><div class=\"sr\" id=\"status\" role=\"status\" aria-live=\"polite\"></div></section><script src=\"/static/ask.js?v={}\" defer></script>",
+        super::ui::asset_key()
+    ));
+    h
+}
+
 /// The conversation page; `notice` is shown above it, `draft` (title, body) opens the issue form.
 async fn conversation(
     st: &AppState,
@@ -142,38 +237,65 @@ async fn conversation(
     } else {
         Vec::new()
     };
-    let msgs = sqlx::query(
-        "SELECT role, body FROM conversation_messages WHERE conversation_id = $1 ORDER BY id",
+    // The last SHOWN messages, oldest first; a longer conversation says so. Cost: O(SHOWN) rows by the
+    // (conversation, id) index, however long the conversation is.
+    let mut msgs = sqlx::query(
+        "SELECT role, body FROM conversation_messages WHERE conversation_id = $1 ORDER BY id DESC LIMIT $2",
     )
     .bind(conv)
+    .bind(SHOWN + 1)
     .fetch_all(st.orch.pool())
     .await
     .unwrap_or_default();
+    let older = msgs.len() as i64 > SHOWN;
+    msgs.truncate(SHOWN as usize);
+    msgs.reverse();
+    // The tools this repository's AI may look things up in when asked from here.
+    let tools: Vec<String> = sqlx::query_scalar(
+        "SELECT t.name FROM agent_tools t LEFT JOIN services s ON s.id = t.service_id
+         WHERE t.enabled AND 'ask' = ANY(t.roles) AND (t.service_id IS NULL OR (s.source = $2 AND s.external_id = $1))
+         ORDER BY t.name LIMIT 12",
+    )
+    .bind(&repo)
+    .bind(&st.orch.config().source_name)
+    .fetch_all(st.orch.pool())
+    .await
+    .unwrap_or_default();
+    // An answer being written has the person's question as the last message; a question with no answer
+    // and nothing being written was cut off (a restart) or failed.
+    let asked_last = msgs
+        .last()
+        .is_some_and(|m| m.get::<String, _>("role") == "person");
+    let inflight = st.orch.conv_inflight(conv);
+    let live = asked_last && inflight.as_ref().is_some_and(|i| !i.is_ended());
+    let cut_off: Option<String> =
+        (asked_last && !live).then(|| match inflight.as_ref().and_then(|i| i.end()) {
+            Some(End::Failed(why)) => why,
+            Some(End::Stopped) => "You stopped it.".to_string(),
+            _ => "The answer was cut off, for example by a restart while it was being written."
+                .to_string(),
+        });
     let mut b = head(
         &format!("Ask the AI about {repo}"),
-        "It reads the repository's code, the team's notes and documents. Earlier messages stay in view of the next answer.",
+        "It reads the code and the team's notes, and looks things up in the tools shown below. It changes nothing.",
         "<a class=\"btn small\" href=\"/ask\">All conversations</a>",
     );
     if !notice.is_empty() {
         b.push_str(&format!("<div class=\"card\"><p>{}</p></div>", esc(notice)));
     }
-    b.push_str("<div class=\"card\">");
-    if msgs.is_empty() {
-        b.push_str("<p class=\"muted\">Ask anything: how a part works, where something lives, what would have to change for a feature.</p>");
-    }
-    for m in &msgs {
-        let role: String = m.get("role");
-        let body: String = m.get("body");
-        b.push_str(&format!(
-            "<div style=\"margin:.7rem 0\"><div class=\"muted small\">{}</div><div style=\"white-space:pre-wrap\">{}</div></div>",
-            if role == "person" { "You" } else { "AI" },
-            esc(&body)
-        ));
-    }
-    b.push_str(&format!(
-        "<form method=\"post\" action=\"/ask/{conv}/say\" style=\"margin-top:1rem\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><div class=\"field\"><label for=\"q\">Your question</label><textarea id=\"q\" name=\"text\" rows=\"3\" maxlength=\"2000\" required></textarea></div><button class=\"btn primary\" data-confirm=\"\">{} Ask</button> <span class=\"hint\">The answer can take up to a minute.</span></form></div>",
-        sess.csrf,
-        icon("chat")
+    let pairs: Vec<(String, String)> = msgs
+        .iter()
+        .map(|m| (m.get("role"), m.get("body")))
+        .collect();
+    b.push_str(&chat_html(
+        conv,
+        &sess.csrf,
+        &repo,
+        &pairs,
+        older,
+        live,
+        cut_off.as_deref(),
+        &tools,
     ));
     if !open.is_empty() {
         let last_ai = msgs
@@ -268,8 +390,203 @@ pub async fn say(
     if !csrf_ok(&st, &headers, &f.csrf).await {
         return forbidden();
     }
+    if wants_json(&headers) {
+        return match st.orch.conv_begin(conv, &who(&sess), Some(&f.text)).await {
+            Ok(_) => json_reply(StatusCode::ACCEPTED, json!({"ok": true})),
+            Err(e) => json_failure(&e),
+        };
+    }
     match st.orch.conv_say(conv, &who(&sess), &f.text).await {
         Ok(_) => redirect(&format!("/ask?c={conv}")),
+        Err(e) => {
+            eprintln!("ask: {e}");
+            let msg = match e {
+                tasklane_orchestrator::Error::Fatal(m) => m,
+                _ => "The AI could not answer right now. Try again in a moment.".to_string(),
+            };
+            conversation(&st, &sess, conv, &msg, None).await
+        }
+    }
+}
+
+/// Whether the request comes from the page's script, which wants JSON back and not a page. Cost: O(1).
+fn wants_json(h: &HeaderMap) -> bool {
+    h.get("x-requested-with").and_then(|v| v.to_str().ok()) == Some("fetch")
+}
+
+/// Cost: O(size of the value).
+fn json_reply(status: StatusCode, v: Value) -> Response {
+    (status, [(CONTENT_TYPE, "application/json")], v.to_string()).into_response()
+}
+
+/// What a script is told when an answer could not be started. Only the core's own sentences are passed on.
+/// Cost: O(size of the message).
+fn json_failure(e: &tasklane_orchestrator::Error) -> Response {
+    match e {
+        tasklane_orchestrator::Error::Fatal(m) => {
+            json_reply(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": m}))
+        }
+        other => {
+            eprintln!("ask: {other}");
+            json_reply(
+                StatusCode::BAD_GATEWAY,
+                json!({"error": "The AI could not answer right now. Try again in a moment."}),
+            )
+        }
+    }
+}
+
+/// Cost: O(size of the piece).
+fn frame_json(f: &Frame) -> Value {
+    match f {
+        Frame::Start => json!({"k": "start"}),
+        Frame::Text(t) => json!({"k": "text", "t": t}),
+        Frame::Tool { name, text } => json!({"k": "tool", "n": name, "t": text}),
+    }
+}
+
+/// Cost: O(size of the answer).
+fn end_json(e: &End) -> Value {
+    match e {
+        End::Done(answer) => json!({"k": "done", "answer": answer}),
+        End::Failed(message) => json!({"k": "failed", "message": message}),
+        End::Stopped => json!({"k": "stopped"}),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct StreamQ {
+    from: Option<usize>,
+}
+
+/// The answer being written, as server-sent events: an `f` event holds the pieces since the last one (a JSON
+/// array) and an `end` event closes the stream. Each event's id is the index of the next piece, so a browser that
+/// reconnects (it does, by itself, with `Last-Event-ID`) resumes where it stopped. Nothing is written while the
+/// answer is idle, except a comment every 15 seconds that keeps proxies from closing the line.
+/// Cost: O(new pieces) per wake; the connection keeps an index and a receiver, O(1) memory, and a late joiner
+/// replays the pieces once.
+pub async fn stream(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(conv): Path<i64>,
+    Query(q): Query<StreamQ>,
+) -> Response {
+    let sess = match guard(&st, &headers).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Ok(watched) = st.orch.conv_watch(conv, &who(&sess)).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let from = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .or(q.from)
+        .unwrap_or(0);
+    let keep = KeepAlive::new()
+        .interval(Duration::from_secs(15))
+        .text("ping");
+    let mut res = match watched {
+        None => {
+            // nothing is being written (it finished a while ago, or the server restarted): the page reloads
+            let gone = Event::default()
+                .event("end")
+                .data(json!({"k": "gone"}).to_string());
+            Sse::new(stream::once(async move { Ok::<Event, Infallible>(gone) }))
+                .keep_alive(keep)
+                .into_response()
+        }
+        Some(inflight) => {
+            let rx = inflight.subscribe(); // before the first look, so no change is missed
+            let state = (inflight, rx, from, None::<End>, false);
+            let events = stream::unfold(
+                state,
+                |(inflight, mut rx, mut at, pending, over)| async move {
+                    if over {
+                        return None;
+                    }
+                    if let Some(end) = pending {
+                        let ev = Event::default()
+                            .id(at.to_string())
+                            .event("end")
+                            .data(end_json(&end).to_string());
+                        return Some((Ok::<Event, Infallible>(ev), (inflight, rx, at, None, true)));
+                    }
+                    loop {
+                        let (frames, end) = inflight.read_from(at);
+                        if !frames.is_empty() {
+                            at += frames.len();
+                            let data =
+                                Value::Array(frames.iter().map(frame_json).collect()).to_string();
+                            let ev = Event::default().id(at.to_string()).event("f").data(data);
+                            return Some((Ok(ev), (inflight, rx, at, end, false)));
+                        }
+                        if let Some(end) = end {
+                            let ev = Event::default()
+                                .id(at.to_string())
+                                .event("end")
+                                .data(end_json(&end).to_string());
+                            return Some((Ok(ev), (inflight, rx, at, None, true)));
+                        }
+                        if rx.changed().await.is_err() {
+                            return None;
+                        }
+                    }
+                },
+            );
+            Sse::new(events).keep_alive(keep).into_response()
+        }
+    };
+    res.headers_mut()
+        .insert("x-accel-buffering", "no".parse().expect("a header value"));
+    res
+}
+
+/// Stop the answer being written. Cost: O(1).
+pub async fn stop(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(conv): Path<i64>,
+    Form(f): Form<Csrf>,
+) -> Response {
+    let sess = match guard(&st, &headers).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if !csrf_ok(&st, &headers, &f.csrf).await {
+        return forbidden();
+    }
+    let stopped = st.orch.conv_stop(conv, &who(&sess)).await.unwrap_or(false);
+    if wants_json(&headers) {
+        return json_reply(StatusCode::OK, json!({"stopped": stopped}));
+    }
+    redirect(&format!("/ask?c={conv}"))
+}
+
+/// Ask again the last question, when its answer never came. Cost: as `conv_begin`; a page without scripts also
+/// waits for the end of the answer.
+pub async fn retry(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(conv): Path<i64>,
+    Form(f): Form<Csrf>,
+) -> Response {
+    let sess = match guard(&st, &headers).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if !csrf_ok(&st, &headers, &f.csrf).await {
+        return forbidden();
+    }
+    match st.orch.conv_begin(conv, &who(&sess), None).await {
+        Ok(_) if wants_json(&headers) => json_reply(StatusCode::ACCEPTED, json!({"ok": true})),
+        Ok(inflight) => {
+            // a page without scripts waits for the answer, as it does when asking
+            inflight.wait_end().await;
+            redirect(&format!("/ask?c={conv}"))
+        }
+        Err(e) if wants_json(&headers) => json_failure(&e),
         Err(e) => {
             eprintln!("ask: {e}");
             let msg = match e {

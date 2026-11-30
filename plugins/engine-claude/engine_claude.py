@@ -121,6 +121,18 @@ Role: question answering (read-only). Answer the question using the repository i
 Reply with ONLY one JSON object: {"answer": "<answer text>"}""",
 }
 
+# An ask that streams its answer writes it as Markdown for a person to read as it appears; a JSON envelope
+# would stream as raw braces and escapes.
+ASK_PLAIN_RULES = """\
+Role: question answering (read-only). Answer the question using the repository if useful.
+Write the answer in Markdown for a person who reads it in a chat while you write it: short paragraphs, lists where they help, code in fenced blocks, file and function names in `code`. Say what you looked at and what you could not find; never present a guess as something you read. Do not wrap the answer in JSON."""
+
+
+def plain_answer(role, params):
+    """Whether this run answers in Markdown (an ask that streams) instead of one JSON object. Cost: O(1)."""
+    return role == "ask" and params.get("stream") is True
+
+
 SCHEMAS = {
     "triage": {"type": "object", "required": ["level", "plan"], "properties": {
         "level": {"type": "integer", "minimum": 1, "maximum": 3},
@@ -196,7 +208,7 @@ def escape_untrusted(text):
 
 def build_prompt(role, params):
     t = params.get("ticket") or {}
-    parts = [ROLE_RULES[role], ""]
+    parts = [ASK_PLAIN_RULES if plain_answer(role, params) else ROLE_RULES[role], ""]
     parts.append("<ticket>")
     parts.append("service: %s" % escape_untrusted(t.get("service", "")))
     parts.append("ref: %s" % escape_untrusted(t.get("ref", "")))
@@ -364,6 +376,8 @@ def claude_args(role, params, system, mcp=None, attach_dir=None):
         args += ["--mcp-config", mcp["config_path"]]
     if attach_dir:
         args += ["--add-dir", attach_dir]
+    if plain_answer(role, params):
+        args.append("--include-partial-messages")  # the words arrive as they are written, for the page to show
     if role == "dev" and not params.get("read_only") and preview_of(profile):
         args += ["--add-dir", "/tmp/shots"]  # where tl-shot writes the pictures the agent may look at
     model = profile.get("model")
@@ -371,7 +385,7 @@ def claude_args(role, params, system, mcp=None, attach_dir=None):
         if not re.fullmatch(r"[A-Za-z0-9._:\[\]/-]{1,100}", model.strip()):
             raise EngineError("permanent", "profile.model has unacceptable characters")
         args += ["--model", model.strip()]
-    if role in SCHEMAS:
+    if role in SCHEMAS and not plain_answer(role, params):
         args += ["--json-schema", json.dumps(SCHEMAS[role], separators=(",", ":"))]
     return args
 
@@ -637,6 +651,116 @@ def execute(argv, cwd, env, prompt, timeout, container=None, docker_bin="docker"
                 os.remove(marker)
             except OSError:
                 pass
+
+
+# ---------------------------------------------------------------- events for the caller
+
+_ctx = threading.local()  # the request this thread is serving: its id and how to write to the caller
+
+
+def emitter():
+    """A function that tells the caller something about the request this thread is serving, ahead of its
+    answer (docs/design/05-plugin-protocol.md, "Events"). It is bound to the request now, so threads the run
+    starts (the CLI's reader, a flusher) can use it too. No reply is expected, and a failure never stops the run.
+    Cost: O(1) to bind, O(size of the event) for each event sent."""
+    send, rid = getattr(_ctx, "send", None), getattr(_ctx, "rid", None)
+
+    def go(event):
+        if send is None or isinstance(rid, bool) or not isinstance(rid, int):
+            return
+        try:
+            send({"id": rid, "event": event})
+        except (OSError, ValueError):
+            pass
+    return go
+
+
+def emit(event):
+    """Send one event for the request this thread is serving. Cost: O(size of the event)."""
+    emitter()(event)
+
+
+STREAM_EVERY = 0.04      # seconds: pieces of an answer go out at most this often, so a fast model cannot flood the pipe
+STREAM_MAX_CHARS = 4000  # and never more than this much in one event
+STREAM_SUMMARY = 200     # characters of a tool call's file, command or pattern that are shown
+
+
+class Streamer:
+    """Turns the CLI's partial-message lines into the events a page needs to show an answer as it grows:
+    {"kind": "text", "t": ...} for new words and {"kind": "tool", "name": ..., "text": ...} when the agent reads
+    something. Text is held for up to STREAM_EVERY seconds and sent in one piece. Cost: one parse of each
+    line, O(its size); a text event is built from what was gathered, O(its size); the flusher wakes at most
+    1 / STREAM_EVERY times a second, and only while text is waiting. Memory: O(STREAM_MAX_CHARS)."""
+
+    def __init__(self, emit_fn=None):
+        self.emit = emit_fn or emitter()
+        self.buf, self.size = [], 0
+        self.lock = threading.Lock()  # everything is sent under it, so events leave in the order they were seen
+        self.wake = threading.Event()
+        self.closed = False
+        self.thread = threading.Thread(target=self._flusher, daemon=True)
+        self.thread.start()
+
+    def _send_text_locked(self):
+        """Send what was gathered, as one event. Cost: O(its size)."""
+        if self.buf:
+            text = "".join(self.buf)
+            self.buf, self.size = [], 0
+            self.emit({"kind": "text", "t": text})
+
+    def _flusher(self):
+        """Send gathered text STREAM_EVERY after the first of it. Cost: idle, one wake a second; busy, one wake per STREAM_EVERY."""
+        while not self.closed:
+            if not self.wake.wait(1):
+                continue
+            time.sleep(STREAM_EVERY)  # let a burst gather
+            self.wake.clear()
+            with self.lock:
+                self._send_text_locked()
+
+    def text(self, t):
+        """New words. Cost: O(len(t)) amortised."""
+        with self.lock:
+            self.buf.append(t)
+            self.size += len(t)
+            if self.size >= STREAM_MAX_CHARS:
+                self._send_text_locked()
+                return
+        self.wake.set()
+
+    def tool(self, name, inp):
+        """The agent used a tool. Cost: O(STREAM_SUMMARY) plus the text sent before it."""
+        with self.lock:
+            self._send_text_locked()  # what was said before the tool call comes first
+            self.emit({"kind": "tool", "name": str(name or "")[:80], "text": tool_summary(inp)[:STREAM_SUMMARY]})
+
+    def line(self, raw):
+        """One line of the CLI's stream-json output."""
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            return
+        if not isinstance(ev, dict):
+            return
+        kind = ev.get("type")
+        if kind == "stream_event":
+            e = ev.get("event")
+            d = e.get("delta") if isinstance(e, dict) and e.get("type") == "content_block_delta" else None
+            if isinstance(d, dict) and d.get("type") == "text_delta" and isinstance(d.get("text"), str):
+                self.text(d["text"])
+        elif kind == "assistant":
+            blocks = (ev.get("message") or {}).get("content")
+            for b in blocks if isinstance(blocks, list) else ():
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    self.tool(b.get("name"), b.get("input"))
+
+    def close(self):
+        """The run ended: send what is left. Cost: O(its size)."""
+        with self.lock:
+            self._send_text_locked()
+        self.closed = True
+        self.wake.set()
+        self.thread.join(1)
 
 
 # ---------------------------------------------------------------- live log
@@ -933,13 +1057,18 @@ def split_remaining(text):
     return (head or rest)[:2000], rest[:1500]
 
 
-def finish(role, parsed, secs, exit_reason="ok"):
+def finish(role, parsed, secs, exit_reason="ok", plain=False):
     usage = {"tokens_in": parsed["tokens_in"], "tokens_out": parsed["tokens_out"],
              "tokens_weighted": parsed.get("tokens_weighted", 0),
              "secs": round(parsed["duration"] if parsed["duration"] else secs, 2)}
     if parsed.get("model"):
         usage["model"] = parsed["model"]  # the model the CLI reports it ran (not the one asked for)
-    if role == "dev":
+    if plain:
+        text = parsed["text"].strip()
+        if not text:
+            raise EngineError("permanent", "unusable model output")
+        result = {"answer": text}
+    elif role == "dev":
         summary, remaining = split_remaining(parsed["text"].strip())
         if not summary:
             raise EngineError("permanent", "unusable model output")
@@ -1193,6 +1322,7 @@ def _run_once(params, role, workspace, max_secs, cred, broker, live=None):
     home = tempfile.mkdtemp(prefix="tasklane-claude-home-")
     scratch = None
     container = None
+    streamer = None
     try:
         if mode == "docker":
             container = "tasklane-%s" % uuid.uuid4().hex[:12]
@@ -1215,9 +1345,24 @@ def _run_once(params, role, workspace, max_secs, cred, broker, live=None):
                 cwd = scratch
         t0 = time.monotonic()
         run_key = params.get("run_key") if RUN_KEY.match(str(params.get("run_key") or "")) else None
-        rc, out, err, timed_out = execute(argv, cwd, env, prompt, max_secs, container,
-                                          os.environ.get("TASKLANE_DOCKER_BIN", "docker"), run_key,
-                                          live.line if live else None)
+        on_line = live.line if live else None
+        if plain_answer(role, params):
+            streamer = Streamer()
+            emit({"kind": "start"})  # the run began: whatever was shown before (a failed attempt) starts over
+
+            def on_line(raw, _live=live, _stream=streamer):
+                try:
+                    if _live:
+                        _live.line(raw)
+                finally:
+                    _stream.line(raw)
+        try:
+            rc, out, err, timed_out = execute(argv, cwd, env, prompt, max_secs, container,
+                                              os.environ.get("TASKLANE_DOCKER_BIN", "docker"), run_key,
+                                              on_line)
+        finally:
+            if streamer:
+                streamer.close()
         secs = time.monotonic() - t0
         if run_key:
             cancelled = os.path.join(runs_dir(), run_key + ".cancelled")
@@ -1239,7 +1384,7 @@ def _run_once(params, role, workspace, max_secs, cred, broker, live=None):
             live.outcome = "timeout"
         if parsed and not parsed["is_error"]:
             try:
-                return finish(role, parsed, secs, "budget")
+                return finish(role, parsed, secs, "budget", plain_answer(role, params))
             except EngineError:
                 pass
         raise EngineError("transient", "budget exhausted: killed after %ss with no usable result" % max_secs,
@@ -1254,7 +1399,7 @@ def _run_once(params, role, workspace, max_secs, cred, broker, live=None):
         raise EngineError(classify_failure(detail), "claude exited with code %s: %s" % (rc, detail))
     if parsed is None:
         raise EngineError("permanent", "unusable model output")
-    return finish(role, parsed, secs)
+    return finish(role, parsed, secs, plain=plain_answer(role, params))
 
 
 def check():
@@ -1564,11 +1709,14 @@ def main():
             key = str(params.get("run_key") or "")
             with key_guard:
                 lock = key_locks.setdefault(key, threading.Lock())
+            _ctx.rid, _ctx.send = req.get("id"), send  # so the run can send events to this caller
             try:
                 with lock:  # a ticket is never run twice at the same time
                     send(handle(req))
             except (OSError, ValueError):
                 return  # stdout is gone
+            finally:
+                _ctx.rid = _ctx.send = None
 
     worker = threading.Thread(target=work)
     worker.start()

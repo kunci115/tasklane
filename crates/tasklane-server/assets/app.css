@@ -307,3 +307,90 @@ h3:before{content:"// ";color:var(--accent);opacity:.8}
 .livelog .ev.start,.livelog .ev.end{color:var(--ok);border-left-color:var(--ok);font-weight:600}
 .livelog .ev.end.bad{color:var(--bad);border-left-color:var(--bad)}
 .livelog .ev.note{color:var(--warn);border-left-color:var(--warn)}
+
+/* ask: a conversation with the repository's AI. The page scrolls as a whole and the box to ask in sticks to the
+   bottom of the screen, so there is no inner scroll area whose height has to be guessed (it works under a phone's
+   changing toolbars). Every colour comes from the tokens above, so the light theme follows. */
+.chat{max-width:800px;margin:0 auto;display:flex;flex-direction:column;min-height:calc(100dvh - 11rem)}
+.chat-tools{display:flex;gap:.4rem;flex-wrap:wrap;align-items:center;margin:0 0 .6rem}
+.chat-log{flex:1}
+.chat-col{display:flex;flex-direction:column;gap:1.35rem;padding:.4rem 0 1.4rem}
+.chat-empty{text-align:center;padding:2.4rem 0 .4rem}
+.chat-empty h2{font-size:1.3rem;margin-bottom:.35rem}
+.chips{display:flex;flex-wrap:wrap;gap:.55rem;justify-content:center;margin-top:1.3rem}
+.chips[hidden]{display:none}
+.chip{font:inherit;font-size:.86rem;line-height:1.35;color:var(--ink);background:var(--panel);border:1px solid var(--line2);border-radius:14px;padding:.55rem .9rem;cursor:pointer;text-align:left;max-width:22rem;transition:border-color .15s,background .15s,transform .15s}
+.chip:hover{border-color:var(--accent);background:var(--accent-soft)}
+.chip:active{transform:scale(.985)}
+.m{display:flex;gap:.8rem;align-items:flex-start;min-width:0}
+.m.me{justify-content:flex-end}
+.bubble{max-width:88%;background:var(--accent-soft);border:1px solid var(--line2);border-radius:18px 18px 5px 18px;padding:.6rem .95rem;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
+.m.ai .who{flex:none;width:30px;height:30px;border-radius:10px;display:grid;place-items:center;font:700 .7rem/1 var(--mono);color:var(--accent-ink);background:var(--accent);box-shadow:0 0 18px -5px var(--accent-glow);margin-top:.1rem}
+.m.ai .body{flex:1;min-width:0}
+.md{font-size:.97rem;line-height:1.7;overflow-wrap:anywhere}
+.md:not(.rendered){white-space:pre-wrap}
+.md>:first-child,.md .liveblock>:first-child{margin-top:0}
+.md>:last-child,.md .liveblock>:last-child{margin-bottom:0}
+.md p{margin:.55rem 0}
+.md ul,.md ol{margin:.5rem 0;padding-left:1.4rem}
+.md li{margin:.22rem 0} .md li>ul,.md li>ol{margin:.2rem 0}
+.md li::marker{color:var(--faint)}
+.md .mh{font:600 1.02rem/1.35 var(--display);margin:1.15rem 0 .4rem;text-transform:none;letter-spacing:.005em;color:var(--ink)}
+.md h4.mh,.md h5.mh,.md h6.mh{font-size:.96rem}
+.md hr{border:0;border-top:1px solid var(--line);margin:1.1rem 0}
+.md blockquote{margin:.7rem 0;padding:.15rem 0 .15rem .95rem;border-left:3px solid var(--line2);color:var(--muted)}
+.md a{text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--line2)}
+.md code.ic{font:500 .86em var(--mono);background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:.08em .38em;font-feature-settings:normal}
+.codeblock{margin:.8rem 0;border:1px solid var(--line2);border-radius:12px;background:var(--inset);overflow:hidden}
+.codehead{display:flex;align-items:center;justify-content:space-between;gap:.6rem;padding:.3rem .5rem .3rem .8rem;background:var(--panel2);border-bottom:1px solid var(--line);font:500 .68rem/1 var(--mono);color:var(--faint);text-transform:uppercase;letter-spacing:.1em}
+.codeblock pre{margin:0;padding:.75rem .9rem;overflow-x:auto;font:400 .83rem/1.6 var(--mono);font-feature-settings:normal;tab-size:2}
+.codeblock code{font:inherit;white-space:pre}
+.copy,.msg-copy{font:500 .7rem/1 var(--mono);letter-spacing:.04em;color:var(--muted);background:transparent;border:1px solid var(--line);border-radius:7px;padding:.32rem .55rem;cursor:pointer;transition:color .15s,border-color .15s}
+.copy{text-transform:none}
+.copy:hover,.msg-copy:hover{color:var(--ink);border-color:var(--line2)}
+.msg-copy{margin-top:.55rem;opacity:0;transition:opacity .15s,color .15s,border-color .15s}
+.m.ai:hover .msg-copy,.msg-copy:focus-visible{opacity:1}
+@media (hover:none){.msg-copy{opacity:.7}}
+.tablewrap{overflow-x:auto;margin:.8rem 0;border:1px solid var(--line);border-radius:10px}
+.md table{border-collapse:collapse;width:100%;font-size:.88rem}
+.md th,.md td{padding:.45rem .7rem;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+.md th{background:var(--panel2);font:600 .72rem/1.2 var(--mono);text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.md tr:last-child td{border-bottom:0}
+.acts{display:flex;flex-direction:column;gap:.28rem;margin:.1rem 0 .55rem}
+.act{display:flex;align-items:baseline;gap:.5rem;font-size:.8rem;color:var(--muted);min-width:0}
+.act .tn{flex:none;font:500 .68rem/1 var(--mono);text-transform:uppercase;letter-spacing:.08em;color:var(--accent);background:var(--accent-soft);border-radius:6px;padding:.22rem .4rem}
+.act code{font:400 .78rem var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.act.note{font-style:italic;color:var(--faint)}
+.live .acts .act:not(:nth-last-child(-n+3)){display:none}
+.acts-done{margin:.1rem 0 .6rem;font-size:.82rem;color:var(--muted)}
+.acts-done summary{cursor:pointer;width:fit-content;color:var(--muted);list-style:none;display:flex;align-items:center;gap:.4rem}
+.acts-done summary::-webkit-details-marker{display:none}
+.acts-done summary:before{content:"";width:.45rem;height:.45rem;border-right:2px solid var(--faint);border-bottom:2px solid var(--faint);transform:rotate(-45deg);transition:transform .15s}
+.acts-done[open] summary:before{transform:rotate(45deg)}
+.acts-done .act{margin:.3rem 0 0 .9rem}
+.wait{display:flex;align-items:center;gap:.6rem;color:var(--muted);font-size:.84rem;padding:.2rem 0}
+.wait[hidden]{display:none}
+.dots{display:inline-flex;gap:.22rem}
+.dots i{width:.38rem;height:.38rem;border-radius:50%;background:var(--accent);opacity:.35;animation:dot 1.1s ease-in-out infinite}
+.dots i:nth-child(2){animation-delay:.16s} .dots i:nth-child(3){animation-delay:.32s}
+@keyframes dot{0%,80%,100%{opacity:.25;transform:translateY(0)}40%{opacity:1;transform:translateY(-3px)}}
+.composer{position:sticky;bottom:calc(.7rem + env(safe-area-inset-bottom,0px));display:flex;align-items:flex-end;gap:.5rem;margin-top:.4rem;padding:.5rem .5rem .5rem 1.05rem;background:var(--panel);border:1px solid var(--line2);border-radius:24px;box-shadow:0 0 0 .6rem var(--bg),var(--shadow);z-index:5;transition:border-color .15s,box-shadow .15s}
+.composer:focus-within{border-color:var(--accent);box-shadow:0 0 0 .6rem var(--bg),0 0 0 3px var(--accent-soft),var(--shadow)}
+.composer textarea{flex:1;min-width:0;min-height:0;height:2.4rem;border:0;border-radius:0;background:transparent;color:var(--ink);font:inherit;font-size:.97rem;line-height:1.5;resize:none;max-height:220px;padding:.42rem 0;outline:none;box-shadow:none}
+.composer textarea:focus{border:0;box-shadow:none}
+.composer textarea::placeholder{color:var(--faint)}
+.send,.stop{flex:none;width:38px;height:38px;border-radius:50%;border:0;display:grid;place-items:center;cursor:pointer;transition:transform .12s,opacity .15s,background .15s}
+.send{background:var(--accent);color:var(--accent-ink)}
+.send:hover{transform:translateY(-1px)} .send:active,.stop:active{transform:scale(.94)}
+.stop{background:var(--raised);color:var(--ink);border:1px solid var(--line2)}
+.send[hidden],.stop[hidden]{display:none}
+.composer-hint{text-align:center;margin:.9rem 0 0}
+.jump{position:fixed;left:50%;bottom:6.2rem;transform:translateX(-50%);z-index:6;font:500 .78rem/1 var(--sans);color:var(--ink);background:var(--raised);border:1px solid var(--line2);border-radius:999px;padding:.5rem .9rem;cursor:pointer;box-shadow:var(--shadow)}
+.jump:before{content:"\2193  "}
+.jump[hidden]{display:none}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+@media (max-width:560px){
+  .m.ai{gap:.6rem} .m.ai .who{width:26px;height:26px;border-radius:8px}
+  .bubble{max-width:94%} .chat{min-height:calc(100dvh - 14rem)}
+}
+@media (prefers-reduced-motion:reduce){.dots i{animation:none;opacity:.8}.send:hover{transform:none}}

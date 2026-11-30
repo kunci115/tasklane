@@ -23,6 +23,15 @@ def once(name):
     return False
 
 
+CURRENT = {"id": None}
+
+
+def emit(event):
+    """Like the real engine: tell the caller something about the request being served, before its answer."""
+    sys.stdout.write(json.dumps({"id": CURRENT["id"], "event": event}) + "\n")
+    sys.stdout.flush()
+
+
 class Cancelled(Exception):
     """A person stopped the run (what engine-claude reports after a cancel)."""
 
@@ -174,6 +183,21 @@ def _run(params):
             f.write(json.dumps({"q": params.get("question"), "ws": params.get("workspace")}) + "\n")
         if "Write an issue for the development team" in (params.get("question") or ""):
             return {"answer": "Add CSV export\n\nWanted: a CSV export of the report.\n\n- [ ] export button"}
+        if params.get("stream"):
+            # an answer written in pieces: ask_script.json may say which (pieces, delay) and what the whole answer is
+            script = read_json("ask_script.json", {"pieces": [{"text": "The answer "}, {"text": "is 42."}]})
+            emit({"kind": "start"})
+            if flag("ask_hang"):
+                while not flag("cancel_ask"):
+                    time.sleep(0.05)
+                raise Cancelled()
+            for piece in script["pieces"]:
+                time.sleep(script.get("delay", 0))
+                if "tool" in piece:
+                    emit({"kind": "tool", "name": piece["tool"], "text": piece.get("text", "")})
+                else:
+                    emit({"kind": "text", "t": piece["text"]})
+            return {"answer": script.get("answer") or "".join(p.get("text", "") for p in script["pieces"] if "tool" not in p)}
         return {"answer": "The answer is 42."}
     if role == "reviewer":
         with open(os.path.join(STATE, "review_diffs.log"), "a") as f:
@@ -464,6 +488,7 @@ def handle(op, params):
 
 for line in sys.stdin:
     req = json.loads(line)
+    CURRENT["id"] = req["id"]
     try:
         resp = {"id": req["id"], "ok": True, "result": handle(req["op"], req.get("params") or {})}
     except KeyError as e:

@@ -1520,6 +1520,7 @@ version = "0.1.0-alpha.4"
 dependencies = [
  "axum",
  "base64",
+ "futures-util",
  "getrandom 0.3.4",
  "hmac",
  "http-body-util",

@@ -335,6 +335,24 @@ Set `TASKLANE_CHAT_CMD="python3 -I /opt/tasklane/plugins/chat-telegram/chat_tele
 
 Anyone in a registered group can read what `/ask` can read from that repository. Keep groups private and watch who joins.
 
+## Ask the AI in the console
+
+**Ask the AI** is a conversation, per person, about one repository. The AI reads the code and the team's notes and, where a tool allows it, looks things up (see below). It changes nothing, and earlier messages stay in view of the next answer. A conversation can be turned into an issue.
+
+How it behaves:
+
+- **The answer appears as it is written**, formatted (headings, lists, code with a copy button, tables, links), and what the AI looked at is shown while it works and folded into one line ("Looked at 3 things") when it is done. The question shows at once.
+- **A closed page does not stop it.** The answer is written by a task of the server, so a phone that goes to sleep or a page that is reloaded reattaches and carries on from where it was. The browser reconnects by itself and names the last piece it saw, so nothing is shown twice. After a restart of the server the question is kept and the page says the answer was cut off, with **Ask again**.
+- **One answer at a time per conversation**, and **Stop** ends it (a stopped answer is not saved, the question is).
+- **Without scripts** the page still works: it posts the question and waits for the whole answer, as before.
+- The page shows the last 200 messages of a conversation; the AI still sees the earlier ones (within the same limits as before).
+
+**Tools.** A tool (Knowledge, **Tools for the agents**) names the roles that may use it; tick **ask (console chat)** to let this conversation use it, for example a read-only context lookup of a repository. The tools in use are listed above the conversation. They are given **only to a question asked in the console by a signed-in person, never to a question from a chat group**: anyone in a group can ask, so what a tool reads (money, internal notes) must not be reachable from there. A credentialed tool is still read-only and limited to its paths, as for the other roles.
+
+Cost, for an operator: an answer holds at most 20,000 pieces in memory (the engine sends about 25 a second at most) and is dropped 60 seconds after it ends; a watching page costs one index and one receiver; the engine's work is the same as before. If a reverse proxy sits in front of the console, switch off response buffering for `/ask/*/stream` (the server already sends `X-Accel-Buffering: no`), or the pieces arrive in lumps.
+
+**Verified here:** in Chromium against a stand-in engine: pieces arriving while the page is open, reload in the middle of an answer, stop, a failed answer and asking again, a phone-sized screen, and the page without scripts; the reading of Markdown under Node, including its cost on hostile text. **Not verified here:** until a first question is asked on a real installation, the real model's partial-message events (`--include-partial-messages` of the CLI).
+
 ## 7. Security model and honest limits
 
 - Agents hold no tokens, never push, never merge. The daemon pushes and merges with per-run tokens, passed to git through its environment, not on a command line. Git never runs inside the agent's directory in the ordinary way: it is pointed at a trusted git directory with every program-running config key switched off.
