@@ -457,14 +457,15 @@ impl Orchestrator {
     }
 
     /// Refuse another model run on a ticket that used up its token budget.
-    pub(crate) async fn check_budget(&self, ticket_id: i64) -> Result<(), Error> {
-        let used: i64 = sqlx::query_scalar("SELECT tokens_used FROM tickets WHERE id = $1")
-            .bind(ticket_id)
-            .fetch_one(&self.pool)
-            .await?;
+    pub async fn check_budget(&self, ticket_id: i64) -> Result<(), Error> {
+        let used: i64 =
+            sqlx::query_scalar("SELECT tokens_used - tokens_base FROM tickets WHERE id = $1")
+                .bind(ticket_id)
+                .fetch_one(&self.pool)
+                .await?;
         if used >= self.cfg.max_tokens_per_ticket {
             return Err(Error::Fatal(format!(
-                "the ticket used {used} model tokens, over its budget of {}",
+                "the ticket used {used} model tokens (cached input counted at its price), over its budget of {}. Trying it again gives it a fresh budget",
                 self.cfg.max_tokens_per_ticket
             )));
         }
@@ -499,13 +500,17 @@ impl Orchestrator {
     }
 
     /// Add the tokens an engine run reported to the ticket's total.
-    pub(crate) async fn charge(&self, ticket_id: i64, out: &Value) -> Result<(), Error> {
+    pub async fn charge(&self, ticket_id: i64, out: &Value) -> Result<(), Error> {
         let n = |k: &str| {
             out.pointer(&format!("/usage/{k}"))
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
         };
-        let used = n("tokens_in").saturating_add(n("tokens_out"));
+        // the cost-weighted count when the engine gives one (cached input is cheap), else the raw tokens
+        let used = match n("tokens_weighted") {
+            w if w > 0 => w,
+            _ => n("tokens_in").saturating_add(n("tokens_out")),
+        };
         if used > 0 {
             sqlx::query("UPDATE tickets SET tokens_used = tokens_used + $2 WHERE id = $1")
                 .bind(ticket_id)

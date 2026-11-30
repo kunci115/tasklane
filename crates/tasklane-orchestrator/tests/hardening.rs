@@ -1187,3 +1187,44 @@ async fn the_agents_are_given_the_global_notes_and_the_documents_to_read_first()
         "{sys}"
     );
 }
+
+#[tokio::test]
+async fn the_token_budget_counts_cost_weighted_tokens_and_a_retry_starts_a_fresh_one() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |cfg| cfg.max_tokens_per_ticket = 1_000).await;
+    let t = ticket(&w, "T-budget").await;
+    // a run that read three million cached tokens but weighs 400: well inside the budget
+    w.orch
+        .charge(
+            t,
+            &serde_json::json!({"usage": {"tokens_in": 3_000_000, "tokens_out": 100, "tokens_weighted": 400}}),
+        )
+        .await
+        .unwrap();
+    assert!(w.orch.check_budget(t).await.is_ok());
+    // a run without the weighted count still counts its raw tokens
+    w.orch
+        .charge(
+            t,
+            &serde_json::json!({"usage": {"tokens_in": 500, "tokens_out": 200}}),
+        )
+        .await
+        .unwrap();
+    assert!(w.orch.check_budget(t).await.is_err(), "1100 is over 1000");
+
+    // a person tries the failed ticket again: the budget starts over
+    sqlx::query("UPDATE tickets SET state = 'failed', branch = 'b', pr_ref = '1' WHERE id = $1")
+        .bind(t)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    add_principal(&w.pool, "boss", "owner").await;
+    let who = Principal {
+        channel: "console".into(),
+        reference: "boss".into(),
+    };
+    retry_or_close(&w.pool, t, &who, false).await.unwrap();
+    assert!(w.orch.check_budget(t).await.is_ok());
+}

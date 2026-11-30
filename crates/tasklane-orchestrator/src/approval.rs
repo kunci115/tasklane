@@ -251,7 +251,7 @@ async fn retry_inner(
         State::Queued
     };
     transition(State::Failed, to, Actor::Approver)?;
-    sqlx::query("UPDATE tickets SET state = $2, ci_runs = 0, dev_attempts = 0, updated_at = now() WHERE id = $1")
+    sqlx::query("UPDATE tickets SET state = $2, ci_runs = 0, dev_attempts = 0, tokens_base = tokens_used, updated_at = now() WHERE id = $1")
         .bind(ticket_id)
         .bind(to.as_str())
         .execute(&mut *tx)

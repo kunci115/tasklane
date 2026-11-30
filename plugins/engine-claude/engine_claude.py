@@ -758,6 +758,11 @@ def parse_cli_output(stdout):
     usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else {}
     tin = sum(num(usage.get(k)) for k in
               ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+    # What a run costs, in input-token equivalents: cached input is read at a tenth of the price and written at a
+    # quarter more, output costs five times. A run of many turns re-reads its context each turn, so its raw count
+    # runs into the millions while it costs little; the ticket budget counts this instead.
+    weighted = (num(usage.get("input_tokens")) + 1.25 * num(usage.get("cache_creation_input_tokens"))
+                + 0.1 * num(usage.get("cache_read_input_tokens")) + 5 * num(usage.get("output_tokens")))
     text = doc.get("result")
     so = doc.get("structured_output")
     mu = doc.get("modelUsage")
@@ -767,6 +772,7 @@ def parse_cli_output(stdout):
             "text": text if isinstance(text, str) else "",
             "structured": so if isinstance(so, dict) else None,
             "tokens_in": int(tin), "tokens_out": int(num(usage.get("output_tokens"))),
+            "tokens_weighted": int(weighted),
             "duration": num(doc.get("duration_ms")) / 1000.0 if doc.get("duration_ms") else None,
             "is_error": bool(doc.get("is_error")), "subtype": str(doc.get("subtype", ""))}
 
@@ -798,6 +804,7 @@ def split_remaining(text):
 
 def finish(role, parsed, secs, exit_reason="ok"):
     usage = {"tokens_in": parsed["tokens_in"], "tokens_out": parsed["tokens_out"],
+             "tokens_weighted": parsed.get("tokens_weighted", 0),
              "secs": round(parsed["duration"] if parsed["duration"] else secs, 2)}
     if parsed.get("model"):
         usage["model"] = parsed["model"]  # the model the CLI reports it ran (not the one asked for)

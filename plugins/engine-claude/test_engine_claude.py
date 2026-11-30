@@ -1187,5 +1187,23 @@ class SplitRemaining(unittest.TestCase):
         self.assertNotIn("remaining", self.mod.finish("dev", parsed, 1))
 
 
+class WeightedTokens(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("engine_claude_weighted", str(SCRIPT))
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+
+    def test_cached_input_is_counted_at_its_price_and_output_at_its_own(self):
+        out = json.dumps({"type": "result", "result": "ok", "usage": {
+            "input_tokens": 4, "cache_creation_input_tokens": 23216,
+            "cache_read_input_tokens": 3_000_000, "output_tokens": 788}})
+        parsed = self.mod.parse_cli_output(out)
+        # raw input is over three million, which is what the old budget counted
+        self.assertGreater(parsed["tokens_in"], 3_000_000)
+        # at cost: 4 + 1.25 * 23216 + 0.1 * 3,000,000 + 5 * 788
+        self.assertEqual(parsed["tokens_weighted"], int(4 + 1.25 * 23216 + 300_000 + 5 * 788))
+        self.assertEqual(self.mod.finish("dev", parsed, 1)["usage"]["tokens_weighted"], parsed["tokens_weighted"])
+
+
 if __name__ == "__main__":
     unittest.main()
