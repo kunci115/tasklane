@@ -4,8 +4,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::time::Instant;
+
 use tasklane_orchestrator::{Orchestrator, RunResult};
 use tokio::sync::watch;
+
+use crate::leader::Leadership;
 
 /// The console's own approver identity (one admin token = one owner).
 pub async fn ensure_admin(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
@@ -128,14 +132,13 @@ pub fn spawn_workers(
         .collect()
 }
 
+/// Returns jobs whose lease ran out to the queue. Safe in every process at once.
 pub fn spawn_reaper(
     orch: &Arc<Orchestrator>,
-    retention_days: i64,
     stop: &watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let (orch, mut stop) = (orch.clone(), stop.clone());
     tokio::spawn(async move {
-        let mut tick: u64 = 0;
         loop {
             match orch.queue().reap_detailed().await {
                 Ok((r, dead)) => {
@@ -153,15 +156,40 @@ pub fn spawn_reaper(
                 }
                 Err(e) => eprintln!("reaper: {e}"),
             }
-            tick += 1;
-            if tick % 4 == 1 {
-                // every two minutes: changes people asked for on pull requests
+            if sleep_or_stop(Duration::from_secs(30), &mut stop).await {
+                return;
+            }
+        }
+    })
+}
+
+/// Pull-request feedback every two minutes and housekeeping every hour (leftover checkouts, stale
+/// tickets, old bookkeeping rows). Only the leader does either; a process that becomes the leader
+/// starts with both at once.
+pub fn spawn_housekeeping(
+    orch: &Arc<Orchestrator>,
+    retention_days: i64,
+    leader: &Leadership,
+    stop: &watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let (orch, mut leader, mut stop) = (orch.clone(), leader.clone(), stop.clone());
+    tokio::spawn(async move {
+        let mut last_feedback: Option<Instant> = None;
+        let mut last_house: Option<Instant> = None;
+        loop {
+            if !leader.wait_leader(&mut stop).await {
+                return;
+            }
+            let due =
+                |last: Option<Instant>, every: Duration| last.is_none_or(|t| t.elapsed() >= every);
+            if due(last_feedback, Duration::from_secs(120)) {
+                last_feedback = Some(Instant::now());
                 if let Err(e) = orch.sync_pr_feedback().await {
                     eprintln!("pr feedback: {e}");
                 }
             }
-            if tick % 120 == 1 {
-                // hourly housekeeping: leftover checkouts and old bookkeeping rows
+            if due(last_house, Duration::from_secs(3600)) && leader.is_leader() {
+                last_house = Some(Instant::now());
                 orch.sweep_workspaces().await;
                 if let Err(e) = orch.close_stale().await {
                     eprintln!("stale tickets: {e}");
@@ -177,34 +205,54 @@ pub fn spawn_reaper(
     })
 }
 
+/// Pulls changes from the ticket source. Only the leader does it.
 pub fn spawn_sync(
     orch: &Arc<Orchestrator>,
     every: Duration,
+    leader: &Leadership,
     stop: &watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    let (orch, mut stop) = (orch.clone(), stop.clone());
+    let (orch, mut leader, mut stop) = (orch.clone(), leader.clone(), stop.clone());
     tokio::spawn(async move {
         loop {
-            // nothing to sync until a ticket source is connected; stay quiet instead of logging an error every minute
-            if !orch.source_configured().await {
-                if sleep_or_stop(every, &mut stop).await {
-                    return;
-                }
-                continue;
+            if !leader.wait_leader(&mut stop).await {
+                return;
             }
-            match orch.sync_once().await {
-                Ok(r) if r.tickets_created + r.tickets_resumed > 0 => {
-                    eprintln!(
-                        "sync: {} services, {} new tickets, {} resumed",
-                        r.services_seen, r.tickets_created, r.tickets_resumed
-                    )
+            // nothing to sync until a ticket source is connected; stay quiet instead of logging an error every minute
+            if orch.source_configured().await {
+                match orch.sync_once().await {
+                    Ok(r) if r.tickets_created + r.tickets_resumed > 0 => {
+                        eprintln!(
+                            "sync: {} services, {} new tickets, {} resumed",
+                            r.services_seen, r.tickets_created, r.tickets_resumed
+                        )
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("sync: {e}"),
                 }
-                Ok(_) => {}
-                Err(e) => eprintln!("sync: {e}"),
             }
             if sleep_or_stop(every, &mut stop).await {
                 return;
             }
+        }
+    })
+}
+
+/// The chat bridge (it polls the chat service and announces approvals and outcomes) runs only in the
+/// leader. It is stopped when leadership is lost and started again when it comes back.
+pub fn spawn_chat(
+    bridge: Arc<crate::chat::ChatBridge>,
+    leader: &Leadership,
+    stop: &watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let (mut leader, mut stop) = (leader.clone(), stop.clone());
+    tokio::spawn(async move {
+        while leader.wait_leader(&mut stop).await {
+            let (run_stop_tx, run_stop_rx) = watch::channel(false);
+            let run = tokio::spawn(bridge.clone().run(run_stop_rx));
+            leader.wait_lost(&mut stop).await;
+            let _ = run_stop_tx.send(true);
+            let _ = run.await;
         }
     })
 }

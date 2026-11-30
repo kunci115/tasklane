@@ -225,6 +225,9 @@ def accounts_op(op, params):
 
 
 def handle(op, params):
+    if os.environ.get("FAKE_LOG_OPS") == "1" and STATE:
+        with open(os.path.join(STATE, "ops.log"), "a") as f:
+            f.write(op + "\n")
     if op in ("accounts", "account"):
         return accounts_op(op, params)
     if op in ("claim_repo", "takeover_repo", "release_repo"):

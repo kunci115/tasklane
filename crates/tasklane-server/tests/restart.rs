@@ -11,6 +11,7 @@ use sqlx::{ConnectOptions, PgPool};
 use tasklane_orchestrator::host::{PluginClient, PluginSpec};
 use tasklane_orchestrator::{Config, Orchestrator, RunResult};
 use tasklane_queue::Queue;
+use tasklane_server::leader::{Leadership, Timing, LEADER_KEY};
 use tasklane_server::runtime;
 use tokio::sync::watch;
 
@@ -22,6 +23,8 @@ const FAKE: &str = concat!(
 
 struct Db {
     pool: PgPool,
+    /// Connection URL of this test's own database.
+    url: String,
     dir: tempfile::TempDir,
 }
 
@@ -62,7 +65,14 @@ async fn db() -> Option<Db> {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("state")).unwrap();
     std::fs::create_dir_all(dir.path().join("data")).unwrap();
-    Some(Db { pool, dir })
+    Some(Db {
+        pool,
+        url: format!(
+            "{}/{name}",
+            url.rsplit_once('/').map(|(a, _)| a).unwrap_or(&url)
+        ),
+        dir,
+    })
 }
 
 async fn drop_dead_test_databases(admin: &mut sqlx::PgConnection) {
@@ -85,21 +95,51 @@ async fn drop_dead_test_databases(admin: &mut sqlx::PgConnection) {
 
 impl Db {
     fn spec(&self) -> PluginSpec {
+        self.spec_in("state", &[])
+    }
+
+    /// The fake plug-in with its own state directory (so two daemons' calls can be told apart).
+    fn spec_in(&self, state: &str, extra: &[(&str, &str)]) -> PluginSpec {
+        let state_dir = self.dir.path().join(state);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut env = vec![
+            ("PATH".to_string(), std::env::var("PATH").unwrap()),
+            ("FAKE_STATE_DIR".into(), state_dir.display().to_string()),
+            (
+                "FAKE_REMOTE_ROOT".into(),
+                self.dir.path().display().to_string(),
+            ),
+        ];
+        env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         PluginSpec {
             program: "python3".into(),
             args: vec!["-I".into(), FAKE.into()],
-            env: vec![
-                ("PATH".into(), std::env::var("PATH").unwrap()),
-                (
-                    "FAKE_STATE_DIR".into(),
-                    self.dir.path().join("state").display().to_string(),
-                ),
-                (
-                    "FAKE_REMOTE_ROOT".into(),
-                    self.dir.path().display().to_string(),
-                ),
-            ],
+            env,
         }
+    }
+
+    /// A daemon whose source plug-in logs every call it gets into `<state>/ops.log`.
+    fn orch_logging(&self, owner: &str, state: &str) -> Arc<Orchestrator> {
+        let spec = self.spec_in(state, &[("FAKE_LOG_OPS", "1"), ("GITHUB_APP_ID", "1")]);
+        let mut cfg = Config::new(owner, self.dir.path().join("data"));
+        cfg.source_name = "test".into();
+        cfg.call_timeout = Duration::from_secs(10);
+        Arc::new(Orchestrator::new(
+            self.pool.clone(),
+            Queue::new(self.pool.clone(), 3),
+            PluginClient::spawn(&spec).unwrap(),
+            PluginClient::spawn(&self.spec()).unwrap(),
+            cfg,
+        ))
+    }
+
+    /// How many times the source plug-in of the daemon with this state directory was asked for `op`.
+    fn calls(&self, state: &str, op: &str) -> usize {
+        std::fs::read_to_string(self.dir.path().join(state).join("ops.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| *l == op)
+            .count()
     }
 
     /// One daemon's orchestrator on this database, under the lease owner `owner`.
@@ -215,4 +255,147 @@ fn the_lease_owner_names_host_pid_and_a_random_part() {
     assert_eq!(parts[0].len(), 8, "{a}");
     assert_eq!(parts[1], std::process::id().to_string(), "{a}");
     assert!(!parts[2].is_empty(), "{a}");
+}
+
+const FAST: Timing = Timing {
+    retry: Duration::from_millis(100),
+    ping: Duration::from_millis(200),
+};
+
+/// A key of its own per test database is not needed (advisory locks are per database), but a fixed
+/// one keeps the tests readable.
+const KEY: i64 = LEADER_KEY;
+
+async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..150 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("gave up waiting for: {what}");
+}
+
+struct Contender {
+    leader: Leadership,
+    stop: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn contender(d: &Db) -> Contender {
+    let (stop, rx) = watch::channel(false);
+    let (leader, task) = Leadership::spawn(d.url.clone(), KEY, FAST, rx);
+    Contender { leader, stop, task }
+}
+
+#[tokio::test]
+async fn one_process_leads_and_the_standby_takes_over_when_it_stops() {
+    let Some(d) = db().await else { return };
+    let (a, b) = (contender(&d), contender(&d));
+    until("one leader", || {
+        a.leader.is_leader() || b.leader.is_leader()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_ne!(
+        a.leader.is_leader(),
+        b.leader.is_leader(),
+        "exactly one of the two leads"
+    );
+    let (first, second) = if a.leader.is_leader() { (a, b) } else { (b, a) };
+    first.stop.send(true).unwrap();
+    first.task.await.unwrap();
+    assert!(!first.leader.is_leader());
+    until("the standby leads", || second.leader.is_leader()).await;
+    second.stop.send(true).unwrap();
+    second.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_standby_takes_over_when_the_leaders_connection_dies() {
+    let Some(d) = db().await else { return };
+    let (a, b) = (contender(&d), contender(&d));
+    until("one leader", || {
+        a.leader.is_leader() || b.leader.is_leader()
+    })
+    .await;
+    let (first, second) = if a.leader.is_leader() { (a, b) } else { (b, a) };
+    // kill the backend that holds the lock, as a crash or a network drop would
+    let killed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())) t",
+    )
+    .fetch_one(&d.pool)
+    .await
+    .unwrap();
+    assert_eq!(killed, 1, "one session holds the lock");
+    until("the old leader notices", || !first.leader.is_leader()).await;
+    until("the standby leads", || second.leader.is_leader()).await;
+    // the old leader comes back as a standby, not as a second leader
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(second.leader.is_leader() && !first.leader.is_leader());
+    for c in [first, second] {
+        c.stop.send(true).unwrap();
+        c.task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_source_sync_runs_only_in_the_leader_and_moves_when_it_stops() {
+    let Some(d) = db().await else { return };
+    let (oa, ob) = (
+        d.orch_logging("host-1-aaaaaaaa", "state-a"),
+        d.orch_logging("host-2-bbbbbbbb", "state-b"),
+    );
+    let (a, b) = (contender(&d), contender(&d));
+    let (sa, sb) = (
+        runtime::spawn_sync(
+            &oa,
+            Duration::from_millis(150),
+            &a.leader,
+            &a.stop.subscribe(),
+        ),
+        runtime::spawn_sync(
+            &ob,
+            Duration::from_millis(150),
+            &b.leader,
+            &b.stop.subscribe(),
+        ),
+    );
+    until("one leader", || {
+        a.leader.is_leader() || b.leader.is_leader()
+    })
+    .await;
+    let a_leads = a.leader.is_leader();
+    let (lead, stand) = if a_leads {
+        ("state-a", "state-b")
+    } else {
+        ("state-b", "state-a")
+    };
+    until("the leader syncs", || d.calls(lead, "list_services") >= 2).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        d.calls(stand, "list_services"),
+        0,
+        "the standby never syncs"
+    );
+    assert!(
+        d.calls(stand, "describe") == 0,
+        "the standby does not even ask the source"
+    );
+
+    // the leader stops: the other process takes over the sync
+    let (old, new) = if a_leads { (a, b) } else { (b, a) };
+    old.stop.send(true).unwrap();
+    old.task.await.unwrap();
+    let before = d.calls(lead, "list_services");
+    until("the standby syncs", || d.calls(stand, "list_services") >= 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        d.calls(lead, "list_services"),
+        before,
+        "the old leader's sync stopped"
+    );
+    new.stop.send(true).unwrap();
+    new.task.await.unwrap();
+    let _ = tokio::join!(sa, sb);
 }

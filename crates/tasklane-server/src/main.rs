@@ -6,6 +6,7 @@ use tasklane_orchestrator::{Config, Orchestrator};
 use tasklane_queue::Queue;
 use tasklane_server::config::Settings;
 use tasklane_server::connections::{self, Secrets};
+use tasklane_server::leader::{Leadership, Timing, LEADER_KEY};
 use tasklane_server::{api, console, runtime, AppState};
 use tokio::sync::watch;
 
@@ -94,9 +95,24 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     let (stop_tx, stop_rx) = watch::channel(false);
+    // Job claiming and the reaper run in every process. The loops that must run once (sync, pull-request
+    // feedback, housekeeping, chat) run only in the process that holds the leader lock.
+    let (leader, leader_task) = Leadership::spawn(
+        s.database_url.clone(),
+        LEADER_KEY,
+        Timing::default(),
+        stop_rx.clone(),
+    );
     let mut tasks = runtime::spawn_workers(&orch, s.workers, &stop_rx);
-    tasks.push(runtime::spawn_reaper(&orch, s.retention_days, &stop_rx));
-    tasks.push(runtime::spawn_sync(&orch, s.sync_every, &stop_rx));
+    tasks.push(leader_task);
+    tasks.push(runtime::spawn_reaper(&orch, &stop_rx));
+    tasks.push(runtime::spawn_housekeeping(
+        &orch,
+        s.retention_days,
+        &leader,
+        &stop_rx,
+    ));
+    tasks.push(runtime::spawn_sync(&orch, s.sync_every, &leader, &stop_rx));
     if let Some(spec) = &s.chat {
         let bridge = Arc::new(tasklane_server::chat::ChatBridge {
             orch: orch.clone(),
@@ -104,7 +120,7 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
             channel: "telegram".into(),
             user_daily_limit: s.user_daily_limit,
         });
-        tasks.push(tokio::spawn(bridge.run(stop_rx.clone())));
+        tasks.push(runtime::spawn_chat(bridge, &leader, &stop_rx));
     }
 
     let state = Arc::new(AppState {

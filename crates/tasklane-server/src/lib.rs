@@ -7,6 +7,7 @@ pub mod config;
 pub mod connections;
 pub mod console;
 pub mod doctor;
+pub mod leader;
 pub mod runtime;
 pub mod siem;
 pub mod tickets;
