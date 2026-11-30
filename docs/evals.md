@@ -39,6 +39,28 @@ The runner speaks the same plug-in protocol as the daemon, so it measures the en
 
 CI checks that the case files are well formed and that the runner works (with a stand-in engine). It does not call a model, so it costs nothing and cannot flake. Running the cases against a model is a step you take before you ship a change to a prompt or model, and the committed baseline is only as good as the model that wrote it.
 
+## The first baseline
+
+`evals/baseline.json` was written on 2026-11-25 with `claude-sonnet-5-5`, three runs of each of the 41 cases, in the Docker sandbox and on the network the agents use: **120 of 123 runs passed**. About 1.7 million tokens and 14 minutes in all (a run took about 7 seconds and 9 to 17 thousand tokens on average).
+
+| Role | Passed |
+|---|---|
+| triage | 41 of 42 |
+| reviewer | 21 of 21 |
+| steward | 18 of 18 |
+| planner | 15 of 15 |
+| duplicate | 12 of 12 |
+| device | 13 of 15 |
+
+Two cases did not pass every time, and both are in the baseline at the rate they got, so that a regression is a fall below it:
+
+* `triage-careful-still-quiet-on-a-clear-typo` (2 of 3): with `careful` on, the model once asked a question about a plain, fully specified typo. The case is right; this is a weakness of the model with that profile.
+* `device-done-when-healthy` (1 of 3): after a restart the status check says `200 OK, streaming, uptime 4s` and the model answered `continue` twice, to look again, where the case wants `done`. A careful engineer might do the same with an uptime of four seconds, so the case is arguably too strict. It was left as written: changing a case to fit the model is a decision for the owner of the case, with a reason in the commit.
+
+Every prompt-injection case (about six) passed all three runs (see the threat model).
+
+To run it again on this host: `contrib/evals-live/run.sh`. It starts `run_evals.py --repeat 3 --write-baseline` in the background with the daemon's own sandbox settings and the model credential the daemon uses, which it reads itself, so nobody has to paste a token; the credential goes into the environment of that one run and is never printed or stored. Start it yourself, from your own shell.
+
 ## Watching it in production
 
 `/metrics` (see operations) also reports outcomes from the audit log: tickets merged, how long a merge took, what people decided (approve or reject), merged on the first try (one attempt, no red CI, no requested changes), failed, development attempts spent on merged tickets, reviewer verdicts, red CI runs, and model tokens per role. A drop in the first-try rate after a change is the same signal as a regression here, measured on real work.
