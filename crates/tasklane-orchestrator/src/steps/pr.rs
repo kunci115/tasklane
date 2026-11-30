@@ -23,6 +23,15 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         .run_token(&t, &["contents:write", "pull_requests:write"])
         .await?;
     let url = o.repo_url(&t, Some(&token)).await?;
+    // A person may have fixed the branch by hand since: their commit is the head now, and the push of an
+    // older copy would be refused.
+    if let Some(head) = o.ws.adopt_remote_tip(&t.service, &url, &branch).await? {
+        sqlx::query("UPDATE tickets SET head_sha = $2 WHERE id = $1")
+            .bind(t.id)
+            .bind(&head)
+            .execute(&o.pool)
+            .await?;
+    }
     // Work that was started over (see approval::retry_or_close): the pull request it replaces is
     // closed and its branch removed first, so the new branch may even carry the same name.
     let superseded: Option<String> =

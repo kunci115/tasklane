@@ -51,6 +51,9 @@ pub struct Prepared {
     /// The worktree's administrative directory inside the mirror (trusted; the agent cannot change it).
     pub gitdir: PathBuf,
     pub branch: String,
+    /// The branch on the ticket source was ahead of tasklane's own copy: a person pushed to it, and this
+    /// checkout starts from their commit.
+    pub adopted: bool,
 }
 
 /// Split `https://user:token@host/path` into the clean URL and the `user:token` pair.
@@ -264,7 +267,10 @@ impl Workspaces {
             .await;
             let _ = tokio::fs::remove_dir_all(&worktree).await;
         }
-        let start = if git(
+        // Where work on this branch goes on from. Our own copy, unless a person pushed to the branch on the
+        // source since: then their commit is the truth (starting from the older copy would send the work
+        // back to what they already fixed, and a push of it would be refused). Never the other way round.
+        let local = git(
             &mirror,
             &[
                 "rev-parse",
@@ -274,11 +280,33 @@ impl Workspaces {
             ],
         )
         .await
-        .is_ok()
-        {
-            format!("refs/heads/{branch}")
-        } else {
-            format!("refs/remotes/origin/{base}")
+        .ok()
+        .map(|o| o.trim().to_string());
+        let remote = git(
+            &mirror,
+            &[
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("refs/remotes/origin/{branch}"),
+            ],
+        )
+        .await
+        .ok()
+        .map(|o| o.trim().to_string());
+        let (start, adopted) = match (&local, &remote) {
+            (Some(l), Some(r)) if l != r => {
+                let ahead_of_source = git(&mirror, &["merge-base", "--is-ancestor", r, l])
+                    .await
+                    .is_ok();
+                if ahead_of_source {
+                    (format!("refs/heads/{branch}"), false)
+                } else {
+                    (format!("refs/remotes/origin/{branch}"), true)
+                }
+            }
+            (Some(_), _) => (format!("refs/heads/{branch}"), false),
+            (None, _) => (format!("refs/remotes/origin/{base}"), false),
         };
         tokio::fs::create_dir_all(worktree.parent().unwrap())
             .await
@@ -302,6 +330,7 @@ impl Workspaces {
             worktree,
             gitdir,
             branch: branch.to_string(),
+            adopted,
         })
     }
 
@@ -367,6 +396,7 @@ impl Workspaces {
             worktree,
             gitdir,
             branch: String::new(),
+            adopted: false,
         })
     }
 
@@ -536,6 +566,66 @@ impl Workspaces {
         )
         .await?;
         self.diff(service, base, &format!("pull-{pr}")).await
+    }
+
+    /// A person may have pushed to `branch` on the source since tasklane's own copy was made. When the
+    /// source is ahead (or the two have parted), our copy moves to the source's commit, which is returned;
+    /// otherwise nothing changes. Used before a push, which would be refused for an older copy.
+    pub async fn adopt_remote_tip(
+        &self,
+        service: &str,
+        url: &str,
+        branch: &str,
+    ) -> Result<Option<String>, Error> {
+        let mirror = self.ensure_mirror(service).await?;
+        let (clean, creds) = split_credentials(url);
+        git_net(
+            &mirror,
+            &[
+                "fetch",
+                "--prune",
+                "-q",
+                &clean,
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+            creds,
+        )
+        .await?;
+        let rev = |r: String| {
+            let mirror = mirror.clone();
+            async move {
+                git(&mirror, &["rev-parse", "--verify", "-q", &r])
+                    .await
+                    .ok()
+                    .map(|o| o.trim().to_string())
+            }
+        };
+        let (Some(local), Some(remote)) = (
+            rev(format!("refs/heads/{branch}")).await,
+            rev(format!("refs/remotes/origin/{branch}")).await,
+        ) else {
+            return Ok(None);
+        };
+        if local == remote
+            || git(&mirror, &["merge-base", "--is-ancestor", &remote, &local])
+                .await
+                .is_ok()
+        {
+            return Ok(None);
+        }
+        self.clear_branch(&mirror, branch).await;
+        git(
+            &mirror,
+            &[
+                "branch",
+                "-q",
+                "-f",
+                branch,
+                &format!("refs/remotes/origin/{branch}"),
+            ],
+        )
+        .await?;
+        Ok(Some(remote))
     }
 
     pub async fn push(&self, service: &str, url: &str, branch: &str) -> Result<(), Error> {

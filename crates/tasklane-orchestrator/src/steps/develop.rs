@@ -290,60 +290,75 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         .checkpoint(job, &json!({"stage": "workspace"}))
         .await?;
 
-    let pending = o.pending_messages(t.id).await;
-    let attached = o.attachments_for(&t, "dev").await;
-    let out = o
-        .engine
-        .call(
-            "run",
-            json!({
-                "role": "dev",
-                "ticket": {"service": t.service, "ref": t.external_ref, "title": title, "body": body, "comments": comments},
-                "profile": o.profile_for(&t).await,
-                "account_owner": o.account_owner(t.id, &super::text_of(&item, "author")).await,
-                "references": o.references_for(&t.service).await,
-                "messages": pending.0,
-                "attachments": attached.json(),
-                "run_key": format!("t{}", t.id),
-                "live_dir": o.cfg.live_dir(),
-                "tools": o.tools_for(&t.service, "dev").await,
-                "workspace": prepared.worktree,
-                "branch": branch,
-                "base": base,
-                "feedback": t.last_error,
-                "budget": {"max_secs": o.cfg.dev_timeout.as_secs(), "max_tokens": 500000},
-                "read_only": false
-            }),
-            o.cfg.dev_timeout,
+    // A person pushed to this branch since we did (they fixed what CI complained about, say): their commit is
+    // the work now. The agent is not sent back to fix it again; review and CI look at their commit.
+    let (summary, committed) = if prepared.adopted {
+        eprintln!(
+            "ticket {}: the branch `{branch}` has a person's commits; the work goes on from them",
+            t.id
+        );
+        o.ws.remove_worktree(&prepared).await;
+        (
+            "A person pushed to this branch; the work goes on from their commit.".to_string(),
+            false,
         )
-        .await;
-    o.drop_attachments(&attached);
-    let out = match out {
-        Ok(v) => v,
-        Err(e) => {
-            o.ws.remove_worktree(&prepared).await;
-            return Err(e.into());
-        }
-    };
-    o.record_run(job, "dev", &out).await?;
-    o.mark_messages_delivered(&pending.1).await;
-    let summary = out
-        .get("summary")
-        .and_then(Value::as_str)
-        .unwrap_or("(no summary)")
-        .to_string();
+    } else {
+        let pending = o.pending_messages(t.id).await;
+        let attached = o.attachments_for(&t, "dev").await;
+        let out = o
+            .engine
+            .call(
+                "run",
+                json!({
+                    "role": "dev",
+                    "ticket": {"service": t.service, "ref": t.external_ref, "title": title, "body": body, "comments": comments},
+                    "profile": o.profile_for(&t).await,
+                    "account_owner": o.account_owner(t.id, &super::text_of(&item, "author")).await,
+                    "references": o.references_for(&t.service).await,
+                    "messages": pending.0,
+                    "attachments": attached.json(),
+                    "run_key": format!("t{}", t.id),
+                    "live_dir": o.cfg.live_dir(),
+                    "tools": o.tools_for(&t.service, "dev").await,
+                    "workspace": prepared.worktree,
+                    "branch": branch,
+                    "base": base,
+                    "feedback": t.last_error,
+                    "budget": {"max_secs": o.cfg.dev_timeout.as_secs(), "max_tokens": 500000},
+                    "read_only": false
+                }),
+                o.cfg.dev_timeout,
+            )
+            .await;
+        o.drop_attachments(&attached);
+        let out = match out {
+            Ok(v) => v,
+            Err(e) => {
+                o.ws.remove_worktree(&prepared).await;
+                return Err(e.into());
+            }
+        };
+        o.record_run(job, "dev", &out).await?;
+        o.mark_messages_delivered(&pending.1).await;
+        let summary = out
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("(no summary)")
+            .to_string();
 
-    // the person this work is done for gets the credit in the history (see attribution.rs)
-    let credit = o.credit_for(t.id, &text_of(&item, "author")).await;
-    let committed =
-        o.ws.commit_all(
-            &prepared,
-            &crate::attribution::commit_message(&title, &t.external_ref, &credit),
-            credit.author_arg().as_deref(),
-        )
-        .await;
-    o.ws.remove_worktree(&prepared).await;
-    let committed = committed?;
+        // the person this work is done for gets the credit in the history (see attribution.rs)
+        let credit = o.credit_for(t.id, &text_of(&item, "author")).await;
+        let committed =
+            o.ws.commit_all(
+                &prepared,
+                &crate::attribution::commit_message(&title, &t.external_ref, &credit),
+                credit.author_arg().as_deref(),
+            )
+            .await;
+        o.ws.remove_worktree(&prepared).await;
+        let committed = committed?;
+        (summary, committed)
+    };
     if !committed && o.ws.diff(&t.service, &base, &branch).await?.0.is_empty() {
         let mut said: String = summary.chars().take(900).collect();
         if summary.chars().count() > 900 {
