@@ -46,7 +46,12 @@
         if (r.redirected || r.status === 401 || r.status === 303) { location.reload(); return null; }
         return r.ok ? r.text() : null;
       }).then(function (html) {
-        if (html !== null && html !== el.__last) { el.innerHTML = html; el.__last = html; }
+        if (html !== null && html !== el.__last) {
+          // a live log follows its tail, unless the person scrolled up to read
+          var pin = el.classList.contains("livelog") && (el.__last === undefined || el.scrollTop + el.clientHeight >= el.scrollHeight - 4);
+          el.innerHTML = html; el.__last = html;
+          if (pin) el.scrollTop = el.scrollHeight;
+        }
       }).catch(function () {}).then(function () { busy = false; });
     }
     setInterval(tick, every);

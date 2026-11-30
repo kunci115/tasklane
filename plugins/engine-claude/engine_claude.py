@@ -7,14 +7,17 @@ Operations: describe, capabilities, run (roles triage, dev, reviewer, ask).
 
 Python 3.10+, standard library only. See README.md for env vars and limits.
 """
+import collections
 import json
 import os
+import queue
 import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -32,6 +35,7 @@ CRED_VARS = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
 REVIEW_CATEGORIES = ("ticket_mismatch", "bug", "security", "missing_tests", "breaks_existing", "repo_rules", "performance")
 ROLES = ("triage", "dev", "reviewer", "ask", "duplicate", "device", "planner")
 DEFAULT_MAX_SECS = 900
+OUT_KEEP_BYTES = 8 * 1024 * 1024  # what execute() keeps of the CLI's output: the end of it, where the result is
 MAX_TEXT = 200_000  # characters of untrusted text accepted per field
 
 SYSTEM_RULES = """\
@@ -297,7 +301,7 @@ def claude_args(role, params, system, mcp=None, attach_dir=None):
     tools, allowed, denied = tool_flags(role, profile, bool(params.get("read_only")))
     if mcp:
         allowed = list(allowed) + list(mcp["allowed"])
-    args = ["-p", "--output-format", "json",
+    args = ["-p", "--output-format", "stream-json", "--verbose",
             "--permission-mode", "dontAsk",
             "--tools", ",".join(tools),
             "--allowedTools", ",".join(allowed),
@@ -371,6 +375,7 @@ def docker_command(role, claude_argv, workspace, name, env=None, preview=None, m
             "--tmpfs", "/home/agent:rw,nosuid,size=256m,uid=%d,gid=%d" % (uid, gid),
             "--pids-limit", env.get("TASKLANE_SANDBOX_PIDS", "256"),
             "--memory", env.get("TASKLANE_SANDBOX_MEMORY", "2g"),
+            "--cpus", env.get("TASKLANE_SANDBOX_CPUS", "2"),
             "--user", "%d:%d" % (uid, gid),
             "-e", "HOME=/home/agent"]
     for v in CRED_VARS:
@@ -451,20 +456,66 @@ def cancel_run(key, docker_bin="docker"):
     return True
 
 
-def execute(argv, cwd, env, prompt, timeout, container=None, docker_bin="docker", run_key=None):
-    """Run argv; return (returncode, stdout, stderr, timed_out)."""
+def execute(argv, cwd, env, prompt, timeout, container=None, docker_bin="docker", run_key=None, on_line=None):
+    """Run argv; return (returncode, stdout, stderr, timed_out). Stdout is read line by line as it
+    arrives (`on_line(line)` sees each one, a failure in it never stops the run); the full text is
+    still returned for parse_cli_output."""
     try:
         proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, start_new_session=True)
+                                text=True, encoding="utf-8", errors="replace", start_new_session=True)
     except FileNotFoundError:
         raise EngineError("permanent", "executable not found: %s" % argv[0])
     except OSError as e:
         raise EngineError("transient", "cannot start process: %s" % e.strerror)
     marker = register_run(run_key, proc, container)
+    out_lines, err_parts = collections.deque(), []
+    kept = [0]  # bytes held in out_lines: a long run with many tool results must not fill the engine's memory
+
+    def feed():
+        try:
+            proc.stdin.write(prompt)
+        except (OSError, ValueError):
+            pass  # the process ended without reading it all
+        finally:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    def drain():
+        try:
+            err_parts.append(proc.stderr.read())
+        except (OSError, ValueError):
+            pass
+
+    def read():
+        try:
+            for line in proc.stdout:
+                out_lines.append(line)
+                kept[0] += len(line)
+                while kept[0] > OUT_KEEP_BYTES and len(out_lines) > 1:
+                    kept[0] -= len(out_lines.popleft())
+                if on_line:
+                    try:
+                        on_line(line)
+                    except Exception:
+                        pass
+        except (OSError, ValueError):
+            pass
+
+    threads = [threading.Thread(target=f, daemon=True) for f in (feed, drain, read)]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + timeout
     try:
-        out, err = proc.communicate(prompt, timeout=timeout)
-        return proc.returncode, out, err, False
+        for t in threads[1:]:  # end of both pipes, as communicate() waited for
+            t.join(max(0.0, deadline - time.monotonic()))
+            if t.is_alive():
+                raise subprocess.TimeoutExpired(argv, timeout)
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        threads[0].join(1)
+        return proc.returncode, "".join(out_lines), "".join(err_parts), False
     except subprocess.TimeoutExpired:
         kill_group(proc)
         if container:
@@ -473,16 +524,118 @@ def execute(argv, cwd, env, prompt, timeout, container=None, docker_bin="docker"
             except Exception:
                 pass
         try:
-            out, err = proc.communicate(timeout=10)
+            proc.wait(timeout=10)
         except Exception:
-            out, err = "", ""
-        return None, out or "", err or "", True
+            pass
+        for t in threads:
+            t.join(10)
+        return None, "".join(out_lines), "".join(err_parts), True
     finally:
         if marker:
             try:
                 os.remove(marker)
             except OSError:
                 pass
+
+
+# ---------------------------------------------------------------- live log
+
+LIVE_TEXT = 1500       # characters kept of one line of text
+LIVE_OUT = 400         # characters kept of a tool result
+LIVE_MAX_BYTES = 1 << 20
+LIVE_RESERVE = 2048    # always left for the "log cut" note and the "end" line
+LIVE_INPUT_KEYS = ("file_path", "command", "pattern", "url", "path")
+
+
+def tool_summary(inp):
+    """A short line about what a tool call does: the file, command, pattern or address, never all of the input."""
+    if not isinstance(inp, dict):
+        return ""
+    for k in LIVE_INPUT_KEYS:
+        if isinstance(inp.get(k), str) and inp[k].strip():
+            return inp[k]
+    return ""
+
+
+class LiveLog:
+    """What the agent is doing, one JSON line per event, for the page of the ticket. It never gets in the
+    way of the run: when the file cannot be written it just stops writing."""
+
+    def __init__(self, path, role):
+        self.f = open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8")
+        self.size = 0
+        self.cut = False
+        self.ended = False
+        self.outcome = None  # ok | error | timeout | cancelled, set by the run
+        self.lock = threading.Lock()
+        self.write("start", "", role=role)
+
+    @classmethod
+    def for_run(cls, live_dir, run_key, role):
+        """None unless both the directory (absolute) and the run key are valid."""
+        if not (isinstance(live_dir, str) and os.path.isabs(live_dir) and RUN_KEY.match(str(run_key or ""))):
+            return None
+        try:
+            os.makedirs(live_dir, mode=0o700, exist_ok=True)
+            return cls(os.path.join(live_dir, run_key + ".jsonl"), role)
+        except OSError:
+            return None
+
+    def write(self, kind, text, final=False, **extra):
+        with self.lock:
+            if not self.f or (self.ended and not final):
+                return
+            rec = {"at": round(time.time(), 3), "kind": kind, "text": scrub(text)[:LIVE_TEXT]}
+            rec.update(extra)
+            line = json.dumps(rec) + "\n"
+            if self.cut and not final:
+                return
+            if not final and self.size + len(line.encode()) > LIVE_MAX_BYTES - LIVE_RESERVE:
+                self.cut = True
+                rec = {"at": rec["at"], "kind": "note", "text": "log cut"}
+                line = json.dumps(rec) + "\n"
+            try:
+                self.f.write(line)
+                self.f.flush()
+                self.size += len(line.encode())
+            except (OSError, ValueError):
+                self.f = None
+
+    def line(self, raw):
+        """Take one line of the CLI's stream-json output and keep what is worth showing."""
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            return
+        blocks = (ev.get("message") or {}).get("content") if isinstance(ev, dict) else None
+        if not isinstance(blocks, list) or ev.get("type") not in ("assistant", "user"):
+            return
+        for b in blocks:
+            if not isinstance(b, dict):
+                continue
+            if ev["type"] == "assistant" and b.get("type") == "text" and isinstance(b.get("text"), str):
+                self.write("say", b["text"].strip())
+            elif ev["type"] == "assistant" and b.get("type") == "tool_use":
+                self.write("tool", tool_summary(b.get("input")), tool=str(b.get("name", ""))[:80])
+            elif ev["type"] == "user" and b.get("type") == "tool_result":
+                c = b.get("content")
+                if isinstance(c, list):
+                    c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict) and isinstance(x.get("text"), str))
+                if isinstance(c, str):
+                    self.write("out", scrub(c[:MAX_TEXT])[:LIVE_OUT])
+
+    def end(self, outcome):
+        if self.ended:
+            return
+        self.write("end", outcome, final=True)
+        with self.lock:
+            self.ended = True
+            if self.f:
+                try:
+                    self.f.close()
+                except OSError:
+                    pass
+                self.f = None
 
 
 def find_json_objects(text):
@@ -695,10 +848,19 @@ def run(params):
     if isinstance(max_secs, bool) or not isinstance(max_secs, (int, float)) or max_secs <= 0:
         max_secs = DEFAULT_MAX_SECS
 
-    path = pool.path_from()
-    if not path:
-        return run_once(params, role, workspace, max_secs, None)
-    return run_with_pool(params, role, workspace, max_secs, path)
+    live = LiveLog.for_run(params.get("live_dir"), params.get("run_key"), role)
+    try:
+        path = pool.path_from()
+        if not path:
+            res = run_once(params, role, workspace, max_secs, None, live)
+        else:
+            res = run_with_pool(params, role, workspace, max_secs, path, live)
+        if live and not live.outcome:
+            live.outcome = "ok"
+        return res
+    finally:
+        if live:
+            live.end(live.outcome or "error")
 
 
 def cooldown_secs(env=None):
@@ -709,7 +871,7 @@ def cooldown_secs(env=None):
         return 1800
 
 
-def run_with_pool(params, role, workspace, max_secs, path):
+def run_with_pool(params, role, workspace, max_secs, path, live=None):
     """Try the credentials in order. One that hit its usage limit sleeps for a while, one the provider
     refused sleeps for a day, and the same run goes on with the next. The ticket, its feedback and the
     working directory are what carry over (a conversation cannot move between accounts), and the developer
@@ -731,7 +893,7 @@ def run_with_pool(params, role, workspace, max_secs, path):
         tried.append(c["label"])
         p = dict(params, interrupted=True) if len(tried) > 1 else params
         try:
-            res = run_once(p, role, workspace, max_secs, c)
+            res = run_once(p, role, workspace, max_secs, c, live)
         except EngineError as e:
             if e.kind == "rate_limited":
                 pool.sleep_for(path, c["label"], "usage limit reached", cooldown_secs())
@@ -748,17 +910,17 @@ def run_with_pool(params, role, workspace, max_secs, path):
 SHIM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tl_mcp_shim.js")
 
 
-def run_once(params, role, workspace, max_secs, cred):
+def run_once(params, role, workspace, max_secs, cred, live=None):
     """One model run with one credential. If the daemon granted tools for this run, a broker serves them
     for exactly this run and is closed when it ends."""
     grants = params.get("tools")
     if not isinstance(grants, list) or not any(broker_mod.valid_grant(g) for g in grants):
-        return _run_once(params, role, workspace, max_secs, cred, None)
+        return _run_once(params, role, workspace, max_secs, cred, None, live)
     # the sandbox user is the checkout's owner (the daemon's user, normally); only if it is somebody else
     # does the socket have to be reachable by other users
     uid = agent_ids(workspace)[0] if sandbox_mode() == "docker" else os.getuid()
     with broker_mod.Broker([g for g in grants if broker_mod.valid_grant(g)], private=(uid == os.getuid())) as b:
-        res = _run_once(params, role, workspace, max_secs, cred, b)
+        res = _run_once(params, role, workspace, max_secs, cred, b, live)
         if b.calls:
             res.setdefault("usage", {})["tool_calls"] = b.usage()
         return res
@@ -844,7 +1006,7 @@ def browser_port_of(params, role, mode):
     return pv[1]
 
 
-def _run_once(params, role, workspace, max_secs, cred, broker):
+def _run_once(params, role, workspace, max_secs, cred, broker, live=None):
     """One model run with one credential (None: whatever the environment holds)."""
     base_env = dict(os.environ)
     if cred:
@@ -892,12 +1054,15 @@ def _run_once(params, role, workspace, max_secs, cred, broker):
         t0 = time.monotonic()
         run_key = params.get("run_key") if RUN_KEY.match(str(params.get("run_key") or "")) else None
         rc, out, err, timed_out = execute(argv, cwd, env, prompt, max_secs, container,
-                                          os.environ.get("TASKLANE_DOCKER_BIN", "docker"), run_key)
+                                          os.environ.get("TASKLANE_DOCKER_BIN", "docker"), run_key,
+                                          live.line if live else None)
         secs = time.monotonic() - t0
         if run_key:
             cancelled = os.path.join(runs_dir(), run_key + ".cancelled")
             if os.path.exists(cancelled):
                 os.remove(cancelled)
+                if live:
+                    live.outcome = "cancelled"
                 raise EngineError("transient", "cancelled by a person", exit_reason="cancelled")
     finally:
         shutil.rmtree(home, ignore_errors=True)
@@ -908,6 +1073,8 @@ def _run_once(params, role, workspace, max_secs, cred, broker):
 
     parsed = parse_cli_output(out)
     if timed_out:
+        if live:
+            live.outcome = "timeout"
         if parsed and not parsed["is_error"]:
             try:
                 return finish(role, parsed, secs, "budget")
@@ -1159,6 +1326,17 @@ def handle(req):
             "kind": "permanent", "message": "internal error: %s" % type(e).__name__}}
 
 
+# Only these wait their turn: one at a time, in arrival order, on one worker. Everything else is quick
+# and is answered at once, so the console's "describe" gets its answer while an agent is working.
+HEAVY_OPS = ("run", "check", "accounts", "account", "tool_test", "reference", "sweep")
+
+
+def concurrency(env=None):
+    """How many agent runs may be going at once (TASKLANE_ENGINE_CONCURRENCY, 1 to 8, default 1)."""
+    raw = (os.environ if env is None else env).get("TASKLANE_ENGINE_CONCURRENCY", "1").strip()
+    return min(8, max(1, int(raw))) if raw.isdigit() else 1
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--cancel":
         # one-shot, started by the daemon while a run is in progress: end the run registered under this key
@@ -1167,16 +1345,68 @@ def main():
     if os.environ.get("TASKLANE_SANDBOX", "").strip().lower() not in ("docker",):
         sys.stderr.write("engine-claude: dev role is NOT sandboxed (set TASKLANE_SANDBOX=docker)\n")
         sys.stderr.flush()
+    out_lock = threading.Lock()
+    jobs = queue.Queue()
+    runs = queue.Queue()
+    key_locks, key_guard = {}, threading.Lock()
+
+    def send(resp):
+        data = scrub(json.dumps(resp)) + "\n"
+        with out_lock:
+            sys.stdout.write(data)
+            sys.stdout.flush()
+
+    def work():
+        while True:
+            req = jobs.get()
+            if req is None:
+                return
+            try:
+                send(handle(req))
+            except (OSError, ValueError):
+                return  # stdout is gone
+
+    def run_work():
+        while True:
+            req = runs.get()
+            if req is None:
+                return
+            params = req.get("params") if isinstance(req.get("params"), dict) else {}
+            key = str(params.get("run_key") or "")
+            with key_guard:
+                lock = key_locks.setdefault(key, threading.Lock())
+            try:
+                with lock:  # a ticket is never run twice at the same time
+                    send(handle(req))
+            except (OSError, ValueError):
+                return  # stdout is gone
+
+    worker = threading.Thread(target=work)
+    worker.start()
+    run_threads = [threading.Thread(target=run_work) for _ in range(concurrency())]
+    for t in run_threads:
+        t.start()
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
         try:
-            resp = handle(json.loads(line))
+            req = json.loads(line)
         except ValueError as e:
-            resp = {"id": None, "ok": False, "error": {"kind": "permanent", "message": "bad json: %s" % e}}
-        sys.stdout.write(scrub(json.dumps(resp)) + "\n")
-        sys.stdout.flush()
+            send({"id": None, "ok": False, "error": {"kind": "permanent", "message": "bad json: %s" % e}})
+            continue
+        if isinstance(req, dict) and req.get("op") == "run":
+            runs.put(req)
+        elif isinstance(req, dict) and req.get("op") in HEAVY_OPS:
+            jobs.put(req)
+        else:
+            send(handle(req))
+    jobs.put(None)  # what was asked before the input ended is still answered
+    for _ in run_threads:
+        runs.put(None)
+    worker.join()
+    for t in run_threads:
+        t.join()
 
 
 if __name__ == "__main__":

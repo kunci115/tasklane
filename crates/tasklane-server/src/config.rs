@@ -29,6 +29,8 @@ pub struct Settings {
     pub alert_secret: Option<String>,
     pub siem_token: Option<String>,
     pub max_in_ci: i64,
+    pub min_free_mem_mb: u64,
+    pub min_free_disk_gb: u64,
     pub duplicate_model: bool,
     pub dev_timeout_secs: u64,
     pub ci_timeout_secs: i64,
@@ -189,6 +191,8 @@ impl Settings {
             source_name: get(vars, "TASKLANE_SOURCE_NAME").unwrap_or_else(|| "github".into()),
             secure_cookies: public.starts_with("https://"),
             max_dev_parallel: num(vars, "TASKLANE_MAX_DEV", 1i64)?.max(1),
+            min_free_mem_mb: num(vars, "TASKLANE_MIN_FREE_MEM_MB", 8192u64)?,
+            min_free_disk_gb: num(vars, "TASKLANE_MIN_FREE_DISK_GB", 20u64)?,
             max_tokens_per_ticket: num(vars, "TASKLANE_MAX_TOKENS_PER_TICKET", 3_000_000i64)?
                 .max(10_000),
             metrics_token: get(vars, "TASKLANE_METRICS_TOKEN").filter(|t| t.len() >= 16),

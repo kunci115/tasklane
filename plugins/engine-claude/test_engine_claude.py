@@ -5,6 +5,7 @@ import subprocess
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -45,13 +46,20 @@ if cfg.get("mcp_call") and "--mcp-config" in sys.argv:
                               "params": {{"name": "schema", "arguments": {{"path": cfg["mcp_call"]}}}}}})["result"]
     pr.stdin.close(); pr.wait(timeout=10)
 json.dump(rec, open(os.path.join(d, "record.json"), "w"))
+if cfg.get("trace"):
+    open(cfg["trace"], "a").write("start %f\\n" % time.time())
 if cfg.get("sleep"):
     time.sleep(cfg["sleep"])
+if cfg.get("trace"):
+    open(cfg["trace"], "a").write("end %f\\n" % time.time())
 if cfg.get("stderr"):
     sys.stderr.write(cfg["stderr"])
 if cfg.get("raw") is not None:
     sys.stdout.write(cfg["raw"])
 else:
+    print(json.dumps({{"type": "system", "subtype": "init", "session_id": "x"}}))
+    for ev in cfg.get("events", []):
+        print(json.dumps(ev), flush=True)
     print(json.dumps({{"type": "result", "subtype": cfg.get("subtype", "success"),
         "is_error": cfg.get("is_error", False), "result": cfg.get("result", ""),
         "duration_ms": 1500, "usage": {{"input_tokens": 100, "cache_read_input_tokens": 20,
@@ -131,7 +139,8 @@ class Roles(Fixture):
         for t in ("Bash", "Edit", "Write", "WebFetch", "WebSearch"):
             self.assertIn(t, flag(a, "--disallowedTools").split(","))
         self.assertEqual(flag(a, "--permission-mode"), "dontAsk")
-        self.assertEqual(flag(a, "--output-format"), "json")
+        self.assertEqual(flag(a, "--output-format"), "stream-json")
+        self.assertIn("--verbose", a)
         self.assertIn("-p", a)
 
     def test_dev_cwd_is_workspace_and_flags(self):
@@ -927,6 +936,219 @@ class DeveloperBrowser(unittest.TestCase):
             self.build({"browser": True})  # there is no app to look at
         with self.assertRaises(ev.EngineError):
             self.build(self.PROFILE, mode="none")  # not outside the sandbox
+
+
+class Concurrency(Fixture):
+    def start(self, **extra):
+        env = dict(os.environ, TASKLANE_ALLOW_UNSANDBOXED="1", TASKLANE_CLAUDE_BIN=str(self.bin), **extra)
+        env.pop("TASKLANE_SANDBOX", None)
+        p = subprocess.Popen([sys.executable, "-I", str(SCRIPT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=env, text=True)
+        self.addCleanup(p.kill)
+        self.answers = []
+        import threading
+        def read():
+            for line in p.stdout:
+                self.answers.append((time.time(), json.loads(line)))
+        self.reader = threading.Thread(target=read, daemon=True)
+        self.reader.start()
+        return p
+
+    def send(self, p, rid, op, params=None):
+        p.stdin.write(json.dumps({"id": rid, "op": op, "params": params or {}}) + "\n")
+        p.stdin.flush()
+
+    def wait_for(self, n, secs):
+        end = time.time() + secs
+        while len(self.answers) < n and time.time() < end:
+            time.sleep(0.05)
+        return len(self.answers) >= n
+
+    def run_params(self):
+        return {"role": "ask", "question": "q", "workspace": str(self.ws), "budget": {"max_secs": 30},
+                "ticket": {"service": "o/n", "ref": "1", "title": "T", "body": "B", "comments": []}}
+
+    def test_describe_is_answered_while_a_run_is_blocked_and_runs_never_overlap(self):
+        trace = self.dir / "trace.log"
+        self.behave(sleep=2, trace=str(trace), result='{"answer": "a"}')
+        p = self.start()
+        self.send(p, 1, "run", self.run_params())
+        self.send(p, 2, "run", self.run_params())
+        for _ in range(100):  # until the first run is really going
+            if trace.exists():
+                break
+            time.sleep(0.05)
+        self.assertTrue(trace.exists())
+        t0 = time.time()
+        self.send(p, 3, "describe")
+        self.send(p, 4, "capabilities")
+        self.assertTrue(self.wait_for(2, 1.0), "describe and capabilities were not answered within a second")
+        self.assertEqual(sorted(a["id"] for _, a in self.answers), [3, 4])
+        self.assertTrue(all(a["ok"] for _, a in self.answers))
+        self.assertLess(max(t for t, _ in self.answers) - t0, 1.0)
+        p.stdin.close()  # the queue is still worked off after the input ends
+        self.assertTrue(self.wait_for(4, 30))
+        p.wait(timeout=10)
+        self.assertEqual([a["id"] for _, a in self.answers if a["id"] in (1, 2)], [1, 2])
+        self.assertTrue(all(a["ok"] for _, a in self.answers), self.answers)
+        marks = [l.split() for l in trace.read_text().splitlines()]
+        self.assertEqual([m[0] for m in marks], ["start", "end", "start", "end"], "one run ended before the next began")
+
+    def test_with_more_than_one_run_allowed_two_tickets_overlap_but_one_ticket_never_does(self):
+        trace = self.dir / "trace.log"
+        self.behave(sleep=1.5, trace=str(trace), result='{"answer": "a"}')
+        p = self.start(TASKLANE_ENGINE_CONCURRENCY="2")
+        a, b = self.run_params(), self.run_params()
+        a["run_key"], b["run_key"] = "t1", "t2"
+        self.send(p, 1, "run", a)
+        self.send(p, 2, "run", b)
+        self.send(p, 3, "run", dict(a))  # the same ticket again
+        p.stdin.close()
+        self.assertTrue(self.wait_for(3, 40))
+        p.wait(timeout=10)
+        self.assertTrue(all(x["ok"] for _, x in self.answers), self.answers)
+        marks = [l.split()[0] for l in trace.read_text().splitlines()]
+        self.assertEqual(marks[:2], ["start", "start"], "two tickets did not run side by side")
+        self.assertEqual(marks.count("start"), 3)
+        # the repeated ticket started only after its first run ended
+        first_end = marks.index("end")
+        self.assertGreaterEqual(marks.index("start", 2), first_end)
+
+    def test_the_engine_keeps_only_the_end_of_a_very_long_output(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("engine_claude_under_test", str(SCRIPT))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.OUT_KEEP_BYTES = 10_000
+        script = self.dir / "noisy.py"
+        script.write_text(
+            "import sys\n"
+            "sys.stdin.read()\n"
+            "for i in range(2000):\n"
+            "    print('x' * 100 + str(i))\n"
+            "print('{\"type\": \"result\", \"result\": \"done\"}')\n")
+        code, out, err, timed_out = mod.execute([sys.executable, str(script)], str(self.dir), dict(os.environ), "p", 30)
+        self.assertEqual(code, 0)
+        self.assertFalse(timed_out)
+        self.assertLess(len(out), 12_000)
+        self.assertTrue(out.rstrip().endswith('"result": "done"}'))
+
+
+class LiveLogTests(Fixture):
+    SECRET = "sk-test-123"
+
+    def live(self, **kw):
+        d = self.dir / "live"
+        params = {"run_key": "t9001", "live_dir": str(d)}
+        params.update(kw)
+        return d, params
+
+    def rows(self, d, key="t9001"):
+        return [json.loads(l) for l in (d / (key + ".jsonl")).read_text().splitlines()]
+
+    def test_a_run_leaves_the_condensed_lines_of_what_the_agent_did(self):
+        self.behave(result="Changed it.", events=[
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Looking at the file."},
+                                                          {"type": "tool_use", "name": "Read", "input": {"file_path": "src/a.py", "limit": 5}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "x" * 900}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "git status"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": [{"type": "text", "text": "clean"}]}]}},
+            {"type": "rate_limit_event", "rate_limit_info": {}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}])
+        d, extra = self.live()
+        r = self.run_role("dev", extra)
+        self.assertTrue(r["ok"], r)
+        rows = self.rows(d)
+        self.assertEqual([x["kind"] for x in rows], ["start", "say", "tool", "out", "tool", "out", "say", "end"])
+        self.assertEqual(rows[0]["role"], "dev")
+        self.assertEqual((rows[1]["text"], rows[2]["tool"], rows[2]["text"]), ("Looking at the file.", "Read", "src/a.py"))
+        self.assertEqual(len(rows[3]["text"]), 400)
+        self.assertEqual((rows[4]["tool"], rows[4]["text"], rows[5]["text"]), ("Bash", "git status", "clean"))
+        self.assertEqual(rows[-1]["text"], "ok")
+        self.assertTrue(all(isinstance(x["at"], float) for x in rows))
+        self.assertEqual(oct(os.stat(d).st_mode & 0o777), "0o700")
+
+    def test_a_secret_in_a_tool_result_or_in_text_never_reaches_the_file(self):
+        self.behave(result="Done.", events=[
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "key is " + self.SECRET}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result",
+                                                      "content": "ANTHROPIC_API_KEY=%s and ghp_%s" % (self.SECRET, "a" * 30)}]}}])
+        d, extra = self.live()
+        r = self.run_role("dev", extra, env={"ANTHROPIC_API_KEY": self.SECRET})
+        self.assertTrue(r["ok"], r)
+        raw = (d / "t9001.jsonl").read_text()
+        self.assertNotIn(self.SECRET, raw)
+        self.assertNotIn("ghp_", raw)
+        self.assertIn("[redacted]", raw)
+
+    def test_the_file_starts_over_with_each_run_and_ends_with_the_outcome(self):
+        d, extra = self.live()
+        self.behave(result="One.", events=[{"type": "assistant", "message": {"content": [{"type": "text", "text": "first"}]}}])
+        self.run_role("dev", extra)
+        self.behave(is_error=True, result="Invalid API key")
+        r = self.run_role("dev", extra)
+        self.assertFalse(r["ok"])
+        rows = self.rows(d)
+        self.assertEqual([x["kind"] for x in rows], ["start", "end"])
+        self.assertEqual(rows[-1]["text"], "error")
+
+    def test_a_timeout_ends_the_log_as_timeout(self):
+        self.behave(sleep=30)
+        d, extra = self.live()
+        self.run_role("dev", dict(extra, budget={"max_secs": 1}))
+        self.assertEqual(self.rows(d)[-1]["text"], "timeout")
+
+    def test_nothing_is_written_without_a_valid_directory_and_key(self):
+        self.behave(result="Done.")
+        d = self.dir / "live"
+        self.run_role("dev", {"run_key": "t9002"})
+        self.run_role("dev", {"live_dir": str(d)})
+        self.run_role("dev", {"live_dir": "relative/live", "run_key": "t9002"})
+        self.run_role("dev", {"live_dir": str(d), "run_key": "../evil"})
+        self.assertFalse(d.exists())
+        self.assertFalse((Path("relative") / "live").exists())
+        self.assertFalse((self.dir / "evil.jsonl").exists())
+
+    def test_the_file_is_capped_with_one_note_and_the_run_goes_on(self):
+        d = self.dir / "live"
+        log = ev.LiveLog.for_run(str(d), "t9003", "dev")
+        for i in range(2000):
+            log.line(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "y" * 3000}]}}))
+        log.end("ok")
+        path = d / "t9003.jsonl"
+        self.assertLessEqual(path.stat().st_size, 1 << 20)
+        rows = self.rows(d, "t9003")
+        self.assertEqual([x["text"] for x in rows if x["kind"] == "note"], ["log cut"])
+        self.assertEqual(rows[-1]["kind"], "end")
+        self.assertTrue(all(len(x["text"]) <= 1500 for x in rows))
+        log.end("error")  # a second end changes nothing
+        self.assertEqual(len(self.rows(d, "t9003")), len(rows))
+
+    def test_a_run_whose_log_is_capped_still_finishes(self):
+        big = {"type": "assistant", "message": {"content": [{"type": "text", "text": "z" * 3000}]}}
+        self.behave(result="Done.", events=[big] * 700)
+        d, extra = self.live()
+        r = self.run_role("dev", extra)
+        self.assertTrue(r["ok"], r)
+        rows = self.rows(d)
+        self.assertIn("log cut", [x["text"] for x in rows])
+        self.assertEqual(rows[-1]["text"], "ok")
+
+    def test_after_the_cut_a_small_line_does_not_follow_the_note(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("engine_claude_cut", str(SCRIPT))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        d = self.dir / "live"
+        log = mod.LiveLog.for_run(str(d), "t77", "dev")
+        log.write("say", "a" * 1400)
+        while not log.cut:
+            log.write("say", "b" * 1400)
+        log.write("tool", "tiny", tool="Read")
+        log.write("end", "ok", final=True)
+        kinds = [json.loads(l)["kind"] for l in (d / "t77.jsonl").read_text().splitlines()]
+        self.assertEqual(kinds[-2:], ["note", "end"])
+        self.assertEqual(kinds.count("note"), 1)
 
 
 if __name__ == "__main__":

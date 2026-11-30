@@ -70,11 +70,21 @@ Manage the list on the console's Model accounts page, over the protocol (`accoun
 partial output is already usable it is returned with `exit_reason: "budget"`, otherwise a
 `transient` error with `exit_reason: "budget"`. `budget.max_tokens` is NOT enforced: the CLI has no
 token cap flag. CLI failures map to `unauthorized`, `rate_limited` or `transient` by message
-heuristics; a missing binary or bad params are `permanent`. Requests are handled one at a time.
+heuristics; a missing binary or bad params are `permanent`. Heavy requests (`run` and the other ops
+but `describe` and `capabilities`) are handled one at a time, in arrival order; `describe` and
+`capabilities` are answered at once, even while a run is going, so the console still sees the agent.
+
+## Live log
+
+If `params.live_dir` (absolute) and `params.run_key` (`t<ticket id>`) are both given, a run writes
+`<live_dir>/<run_key>.jsonl` (directory 0700, truncated at the start of each run, capped at 1 MiB):
+one JSON line per event with `at`, `kind` (`start`, `say`, `tool`, `out`, `end`, `note`), `text`
+(scrubbed, at most 1500 characters; a tool result keeps 400) and, for `tool`, `tool`. `end` is the
+outcome: `ok`, `error`, `timeout` or `cancelled`. Without both, nothing is written.
 
 ## CLI flags used
 
-`-p`, `--output-format json`, `--permission-mode dontAsk`, `--tools`, `--allowedTools`,
+`-p`, `--output-format stream-json --verbose`, `--permission-mode dontAsk`, `--tools`, `--allowedTools`,
 `--disallowedTools`, `--append-system-prompt`, `--json-schema`, `--model`, `--strict-mcp-config`,
 `--disable-slash-commands`, `--no-session-persistence`. The installed CLI has no `--max-turns`
 flag, so it is not used.

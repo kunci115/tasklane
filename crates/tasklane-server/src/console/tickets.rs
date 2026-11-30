@@ -589,6 +589,132 @@ pub async fn live_fragment(
     }
 }
 
+/// How much of the end of a live log is read, and how many events of it are shown.
+const LIVE_TAIL_BYTES: u64 = 256 * 1024;
+const LIVE_EVENTS: usize = 80;
+/// A log untouched for this long is not a run in progress, whatever its last line says.
+const LIVE_FRESH_SECS: u64 = 90;
+
+/// Where the engine writes the live log of a ticket's run. Built from the numeric id only.
+fn live_log_path(st: &AppState, id: i64) -> std::path::PathBuf {
+    st.orch
+        .config()
+        .data_dir
+        .join("live")
+        .join(format!("t{id}.jsonl"))
+}
+
+pub async fn agent_log(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(r) = guard(&st, &headers).await {
+        return r;
+    }
+    let path = live_log_path(&st, id);
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE ticket_id = $1 AND status = 'running')",
+    )
+    .bind(id)
+    .fetch_one(st.orch.pool())
+    .await
+    .unwrap_or(false);
+    let html = tokio::task::spawn_blocking(move || live_log_html(&path, active))
+        .await
+        .unwrap_or_default();
+    Html(html).into_response()
+}
+
+fn live_log_empty() -> String {
+    "<div class=\"muted small\">No agent run recorded for this ticket yet.</div>".into()
+}
+
+/// The last events of a live log as an HTML fragment. Only the end of the file is read; lines that
+/// are not JSON (the cut one at the start of the window, a half-written one at the end) are skipped.
+fn live_log_html(path: &std::path::Path, active: bool) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return live_log_empty();
+    };
+    let Ok(meta) = f.metadata() else {
+        return live_log_empty();
+    };
+    let cut = meta.len() > LIVE_TAIL_BYTES;
+    let mut raw = Vec::new();
+    let read = if cut {
+        f.seek(SeekFrom::Start(meta.len() - LIVE_TAIL_BYTES))
+            .and_then(|_| f.take(LIVE_TAIL_BYTES).read_to_end(&mut raw))
+    } else {
+        f.read_to_end(&mut raw)
+    };
+    if read.is_err() {
+        return live_log_empty();
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let mut events: Vec<Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v.is_object())
+        .collect();
+    if events.len() > LIVE_EVENTS {
+        events.drain(..events.len() - LIVE_EVENTS);
+    }
+    let idle = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .map_or(u64::MAX, |d| d.as_secs());
+    let last_kind = events
+        .last()
+        .and_then(|e| e["kind"].as_str())
+        .unwrap_or("end");
+    // a run is going when the orchestrator holds a running job for the ticket, or the file moved a moment ago
+    let head = if last_kind != "end" && (active || idle < LIVE_FRESH_SECS) {
+        "<div class=\"livehead\"><span class=\"pill ok\">running</span></div>".to_string()
+    } else {
+        format!(
+            "<div class=\"livehead\"><span class=\"pill\">last run</span> <span class=\"muted small\">{}</span></div>",
+            ago(idle.min(i64::MAX as u64) as i64)
+        )
+    };
+    if events.is_empty() {
+        return format!("{head}{}", live_log_empty());
+    }
+    let mut out = head;
+    for e in &events {
+        let kind = ["start", "say", "tool", "out", "end", "note"]
+            .into_iter()
+            .find(|k| e["kind"].as_str() == Some(k))
+            .unwrap_or("note");
+        let body: String = e["text"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(1500)
+            .collect();
+        let label = match kind {
+            "tool" => format!(
+                "<span class=\"lk\">{}</span> ",
+                esc(e["tool"].as_str().unwrap_or("tool"))
+            ),
+            "start" => format!(
+                "<span class=\"lk\">start {}</span> ",
+                esc(e["role"].as_str().unwrap_or(""))
+            ),
+            "end" => "<span class=\"lk\">end</span> ".to_string(),
+            _ => String::new(),
+        };
+        let bad = kind == "end" && body != "ok";
+        out.push_str(&format!(
+            "<div class=\"ev {kind}{}\">{label}{}</div>",
+            if bad { " bad" } else { "" },
+            esc(&body)
+        ));
+    }
+    out
+}
+
 pub async fn detail(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -717,10 +843,20 @@ pub async fn detail(
             icon("refresh")
         ));
     }
-    if !matches!(
+    let closed = matches!(
         d.state.as_str(),
         "merged" | "closed_done" | "closed_rejected" | "closed_stale" | "closed_duplicate"
-    ) {
+    );
+    if !closed
+        || tokio::fs::try_exists(live_log_path(&st, id))
+            .await
+            .unwrap_or(false)
+    {
+        b.push_str(&format!(
+            "<div class=\"card\" style=\"margin-bottom:1rem\"><h2>Live agent log</h2><div class=\"livelog\" data-live=\"/tickets/{id}/live\" data-every=\"2000\" data-now></div></div>"
+        ));
+    }
+    if !closed {
         b.push_str(&order_card(&st, id, &sess.csrf, &sess.role).await);
         b.push_str(&message_card(&st, id, &d.state, &sess.csrf).await);
     }
@@ -1307,6 +1443,99 @@ pub async fn retry_form(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn live_file(lines: &[String]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t1.jsonl");
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        (dir, path)
+    }
+
+    fn ev(kind: &str, text: &str) -> String {
+        serde_json::json!({"at": 1.0, "kind": kind, "text": text}).to_string()
+    }
+
+    #[test]
+    fn the_live_log_escapes_what_the_agent_wrote() {
+        let (_d, p) = live_file(&[
+            ev("say", "<script>alert(1)</script>"),
+            serde_json::json!({"at": 1.0, "kind": "tool", "tool": "<b>Bash</b>", "text": "ls & \"x\""})
+                .to_string(),
+        ]);
+        let h = live_log_html(&p, false);
+        assert!(!h.contains("<script>") && !h.contains("<b>Bash"), "{h}");
+        assert!(h.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{h}");
+        assert!(h.contains("&lt;b&gt;Bash&lt;/b&gt;") && h.contains("ls &amp; &quot;x&quot;"));
+        assert!(h.contains("class=\"ev say\"") && h.contains("class=\"ev tool\""));
+    }
+
+    #[test]
+    fn the_live_log_shows_the_last_80_events_and_skips_bad_lines() {
+        let mut lines: Vec<String> = (0..120)
+            .map(|i| ev("say", &format!("event-{i}.")))
+            .collect();
+        lines.insert(100, "not json at all".into());
+        lines.push("{\"kind\":\"say\",\"text\":\"half writ".into());
+        let (_d, p) = live_file(&lines);
+        let h = live_log_html(&p, false);
+        assert_eq!(h.matches("class=\"ev say\"").count(), 80, "{h}");
+        assert!(h.contains("event-119.") && h.contains("event-40.") && !h.contains("event-39."));
+        assert!(!h.contains("not json") && !h.contains("half writ"));
+    }
+
+    #[test]
+    fn the_live_log_reads_only_the_end_of_a_big_file() {
+        let big = "x".repeat(1000);
+        let lines: Vec<String> = (0..1000)
+            .map(|i| ev("out", &format!("{big}{i}.")))
+            .collect();
+        let (_d, p) = live_file(&lines);
+        assert!(std::fs::metadata(&p).unwrap().len() > LIVE_TAIL_BYTES);
+        let h = live_log_html(&p, false);
+        assert_eq!(h.matches("class=\"ev out\"").count(), 80);
+        assert!(h.contains("999."));
+    }
+
+    #[test]
+    fn the_live_log_says_running_only_while_the_run_is_open_and_fresh() {
+        let (_d, p) = live_file(&[ev("start", "go"), ev("say", "working")]);
+        let h = live_log_html(&p, false);
+        assert!(h.contains("pill ok\">running"), "{h}");
+        assert!(!h.contains("last run"));
+
+        let (_d, p) = live_file(&[ev("say", "done"), ev("end", "ok")]);
+        let h = live_log_html(&p, false);
+        assert!(h.contains("last run") && !h.contains("running"), "{h}");
+        assert!(h.contains("class=\"ev end\""));
+
+        let (_d, p) = live_file(&[ev("end", "timeout")]);
+        assert!(live_log_html(&p, false).contains("class=\"ev end bad\""));
+
+        // an open run nobody has written to for a while is not running
+        let (_d, p) = live_file(&[ev("say", "stuck")]);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let h = live_log_html(&p, false);
+        assert!(h.contains("last run") && h.contains("10 min ago"), "{h}");
+        // ... unless the orchestrator holds a running job for the ticket (a long silent stretch)
+        let h = live_log_html(&p, true);
+        assert!(h.contains("pill ok\">running"), "{h}");
+    }
+
+    #[test]
+    fn the_live_log_of_a_ticket_without_one_is_a_quiet_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = live_log_html(&dir.path().join("t9.jsonl"), false);
+        assert!(
+            h.contains("No agent run recorded for this ticket yet."),
+            "{h}"
+        );
+    }
 
     const DIFF: &str = "diff --git a/src/a.py b/src/a.py\nindex 1..2 100644\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1,3 +1,4 @@\n keep\n-old <b>\n+new <b>\n+added\n keep2\ndiff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+hello\n";
 

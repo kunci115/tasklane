@@ -290,3 +290,14 @@ h3:before{content:"// ";color:var(--accent);opacity:.8}
 
 .notice{border:1px solid var(--line2);border-radius:10px;padding:.7rem .85rem;margin:.2rem 0 .8rem;font-size:.86rem}
 .notice.warn{border-color:var(--warn);background:var(--warn-bg)}
+/* live agent log on the ticket page */
+.livelog{font:.76rem/1.45 var(--mono);max-height:22rem;overflow:auto;min-width:0;max-width:100%;background:var(--inset);border:1px solid var(--line);border-radius:10px;padding:.5rem .7rem}
+.livelog .livehead{position:sticky;top:-.5rem;margin:-.5rem -.7rem .35rem;padding:.4rem .7rem;background:var(--inset);border-bottom:1px solid var(--line);z-index:1}
+.livelog .ev{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;min-width:0;padding:.12rem 0 .12rem .55rem;border-left:2px solid transparent;color:var(--muted)}
+.livelog .lk{font-weight:600;margin-right:.3rem}
+.livelog .ev.say{color:var(--ink);border-left-color:var(--accent)}
+.livelog .ev.tool{color:var(--accent2);border-left-color:var(--accent2)}
+.livelog .ev.out{color:var(--faint)}
+.livelog .ev.start,.livelog .ev.end{color:var(--ok);border-left-color:var(--ok);font-weight:600}
+.livelog .ev.end.bad{color:var(--bad);border-left-color:var(--bad)}
+.livelog .ev.note{color:var(--warn);border-left-color:var(--warn)}

@@ -49,6 +49,7 @@ pub fn routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/pulls/switch", post(pulls::switch))
         .route("/tickets/{id}", get(tickets::detail))
         .route("/fragments/ticket/{id}", get(tickets::live_fragment))
+        .route("/tickets/{id}/live", get(tickets::agent_log))
         .route("/tickets/{id}/decide", post(tickets::decide_form))
         .route("/tickets/{id}/message", post(tickets::send_message))
         .route("/tickets/{id}/priority", post(tickets::set_priority))

@@ -64,6 +64,8 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     );
     cfg.source_name = s.source_name.clone();
     cfg.max_dev_parallel = s.max_dev_parallel;
+    cfg.min_free_mem_mb = s.min_free_mem_mb;
+    cfg.min_free_disk_gb = s.min_free_disk_gb;
     cfg.max_tokens_per_ticket = s.max_tokens_per_ticket;
     cfg.max_in_ci = s.max_in_ci;
     cfg.duplicate_model = s.duplicate_model;

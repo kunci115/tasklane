@@ -114,6 +114,12 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         o.queue.defer(job, 20.0 + (job.id % 20) as f64).await?;
         return Ok(RunResult::Waiting);
     }
+    // ... and not while the host is short of memory or disk: wait and look again, nothing fails.
+    if let Some(why) = crate::capacity::shortfall(&o.cfg) {
+        eprintln!("develop: ticket {} waits, {why}", t.id);
+        o.queue.defer(job, 60.0 + (job.id % 20) as f64).await?;
+        return Ok(RunResult::Waiting);
+    }
     // ... and not while too many pull requests already wait for CI (a flood of new changes would
     // only lengthen the queue every check waits in).
     let (in_ci,): (i64,) = sqlx::query_as(
@@ -299,6 +305,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
                 "messages": pending.0,
                 "attachments": attached.json(),
                 "run_key": format!("t{}", t.id),
+                "live_dir": o.cfg.live_dir(),
                 "tools": o.tools_for(&t.service, "dev").await,
                 "workspace": prepared.worktree,
                 "branch": branch,

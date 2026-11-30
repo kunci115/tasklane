@@ -28,6 +28,10 @@ pub struct Config {
     pub max_dev_parallel: i64,
     /// Start no new development while this many pull requests are waiting for CI.
     pub max_in_ci: i64,
+    /// Start no new development run while the host has less memory than this available (MB; 0 = no check).
+    pub min_free_mem_mb: u64,
+    /// ... or less free disk than this where mirrors and worktrees live (GB; 0 = no check).
+    pub min_free_disk_gb: u64,
     /// Also ask the model whether a new ticket duplicates a recent one (a person still decides).
     pub duplicate_model: bool,
     /// Seconds between CI checks.
@@ -75,6 +79,8 @@ impl Config {
             data_dir,
             max_dev_parallel: 1,
             max_in_ci: 5,
+            min_free_mem_mb: 0,
+            min_free_disk_gb: 0,
             duplicate_model: false,
             ci_poll_secs: 30.0,
             ci_timeout_secs: 3600,
@@ -91,6 +97,18 @@ impl Config {
             stale_needs_info_days: 14,
             stale_approval_days: 30,
         }
+    }
+}
+
+impl Config {
+    /// Where the engine writes each run's live log, as an absolute path (the engine ignores a relative one,
+    /// and its working directory is not the server's).
+    pub fn live_dir(&self) -> String {
+        let dir = self.data_dir.join("live");
+        std::path::absolute(&dir)
+            .unwrap_or(dir)
+            .to_string_lossy()
+            .into_owned()
     }
 }
 

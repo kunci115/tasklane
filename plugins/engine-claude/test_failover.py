@@ -27,6 +27,8 @@ with open(os.path.join(d, "calls.log"), "a") as f:
 how = plan.get(tok, "ok")
 text = {{"ok": "Changed the file.", "limit": "Claude usage limit reached. Your limit will reset at 5pm.",
         "refused": "Invalid API key - please check it"}}[how]
+print(json.dumps({{"type": "system", "subtype": "init"}}))
+print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "working"}}]}}}}))
 print(json.dumps({{"type": "result", "subtype": "error" if how != "ok" else "success", "is_error": how != "ok",
                   "result": text, "duration_ms": 10, "usage": {{"input_tokens": 1, "output_tokens": 1}}}}))
 """

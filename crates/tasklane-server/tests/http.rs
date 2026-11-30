@@ -341,6 +341,10 @@ async fn the_console_needs_the_admin_token() {
         StatusCode::SEE_OTHER
     );
     assert_eq!(
+        send(&e.app, get("/tickets/1/live", None)).await.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
         send(&e.app, get("/", Some("tl=forged".into()))).await.0,
         StatusCode::SEE_OTHER
     );

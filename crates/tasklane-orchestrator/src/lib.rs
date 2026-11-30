@@ -15,6 +15,7 @@ mod ask;
 mod attachments;
 mod attribution;
 pub mod branch;
+mod capacity;
 mod converse;
 mod ctx;
 mod deps;
