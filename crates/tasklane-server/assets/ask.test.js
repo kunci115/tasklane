@@ -90,11 +90,14 @@ test("nothing makes it throw", () => {
 
 // The cost of reading is linear: marks that never close, and very long lines, must not blow up.
 function ms(f) { const t = performance.now(); f(); return performance.now() - t; }
+// The fastest of a few runs: a pause for garbage collection or a busy machine only ever makes a run slower, so the best run
+// still tells linear growth (4x) from quadratic growth (16x) and a single noisy run does not fail the test.
+function best(f, n = 5) { let m = Infinity; for (let i = 0; i < n; i++) m = Math.min(m, ms(f)); return m; }
 
 test("many unclosed marks are read in time that grows with the length, not with its square", () => {
   const small = "*a ".repeat(4000), big = "*a ".repeat(16000);
   inline(small); // warm up
-  const a = ms(() => inline(small)), b = ms(() => inline(big));
+  const a = best(() => inline(small)), b = best(() => inline(big));
   assert.ok(b < 400, `16k marks took ${b.toFixed(0)} ms`);
   assert.ok(b < Math.max(a, 1) * 12, `4x the input took ${(b / Math.max(a, 1)).toFixed(1)}x the time`);
 });
@@ -103,7 +106,7 @@ test("a long answer is read in time that grows with its length", () => {
   const para = "Some words with `code` and **bold** and a [link](https://example.com) here. ".repeat(40) + "\n\n";
   const small = para.repeat(50), big = para.repeat(200);
   parse(small);
-  const a = ms(() => parse(small)), b = ms(() => parse(big));
+  const a = best(() => parse(small)), b = best(() => parse(big));
   assert.ok(b < 1500, `${big.length} characters took ${b.toFixed(0)} ms`);
   assert.ok(b < Math.max(a, 1) * 10, `4x the text took ${(b / Math.max(a, 1)).toFixed(1)}x the time`);
 });
