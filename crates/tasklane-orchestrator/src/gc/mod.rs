@@ -14,6 +14,7 @@ pub use planner::{
 };
 pub mod disk;
 pub mod executor;
+pub mod level;
 
 pub use executor::{run_pass, GcError, PassOpts, PassOutcome, PassResult, LOCK_KEY};
 
@@ -66,6 +67,11 @@ pub struct GcConfig {
     pub docker: AnyDocker,
     /// The last state and free space seen.
     pub live: Arc<Live>,
+    /// `TASKLANE_OPS_REPO` (`owner/repo`): a plan with anything to delete becomes an issue there and waits
+    /// for the approval its level asks for. `None` (the default): the pass deletes by policy on its own.
+    pub ops_repo: Option<String>,
+    /// `TASKLANE_GC_AUTO_GB`: the most a plan may free and still be level 1 (no approval needed).
+    pub auto_bytes: u64,
 }
 
 impl Default for GcConfig {
@@ -82,6 +88,8 @@ impl Default for GcConfig {
             df_path: None,
             docker: AnyDocker::default(),
             live: Arc::new(Live::default()),
+            ops_repo: None,
+            auto_bytes: 20 * 1_000_000_000,
         }
     }
 }
@@ -102,6 +110,26 @@ fn number(vars: &HashMap<String, String>, k: &str, default: u64) -> Result<u64, 
         Some(v) => v
             .parse()
             .map_err(|_| format!("{k}: {v:?} is not a whole number")),
+    }
+}
+
+/// `TASKLANE_OPS_REPO`: empty or unset means none; otherwise it must look like `owner/repo`.
+fn ops_repo(vars: &HashMap<String, String>) -> Result<Option<String>, String> {
+    let Some(v) = vars
+        .get("TASKLANE_OPS_REPO")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(None);
+    };
+    let ok = |p: &str| {
+        !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    match v.split_once('/') {
+        Some((owner, repo)) if ok(owner) && ok(repo) => Ok(Some(v.to_string())),
+        _ => Err(format!("TASKLANE_OPS_REPO: {v:?} is not owner/repo")),
     }
 }
 
@@ -176,6 +204,8 @@ impl GcConfig {
                 .map(PathBuf::from),
             docker: AnyDocker::default(),
             live: d.live,
+            ops_repo: ops_repo(vars)?,
+            auto_bytes: number(vars, "TASKLANE_GC_AUTO_GB", d.auto_bytes / gb)? * gb,
         })
     }
 }
@@ -220,6 +250,28 @@ mod config_tests {
         );
         assert_eq!(c.policy.volume_patterns, vec!["*_db-data"]);
         assert_eq!(c.policy.keep_tags, 3);
+    }
+
+    #[test]
+    fn the_ops_repository_is_off_unless_set_and_must_be_owner_slash_repo() {
+        let c = GcConfig::from_vars(&vars(&[])).unwrap();
+        assert_eq!(c.ops_repo, None);
+        assert_eq!(c.auto_bytes, 20_000_000_000);
+        let c = GcConfig::from_vars(&vars(&[("TASKLANE_OPS_REPO", "  ")])).unwrap();
+        assert_eq!(c.ops_repo, None);
+        let c = GcConfig::from_vars(&vars(&[
+            ("TASKLANE_OPS_REPO", "acme/ops.repo"),
+            ("TASKLANE_GC_AUTO_GB", "5"),
+        ]))
+        .unwrap();
+        assert_eq!(c.ops_repo.as_deref(), Some("acme/ops.repo"));
+        assert_eq!(c.auto_bytes, 5_000_000_000);
+        for bad in ["ops", "a/b/c", "/b", "a/", "a b/c"] {
+            assert!(
+                GcConfig::from_vars(&vars(&[("TASKLANE_OPS_REPO", bad)])).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
