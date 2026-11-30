@@ -2693,6 +2693,50 @@ async fn the_branch_name_pattern_is_set_per_repository_and_checked() {
 }
 
 #[tokio::test]
+async fn the_promote_workflow_is_saved_checked_and_kept_on_the_card() {
+    let Some(e) = env().await else { return };
+    let id: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let url = format!("/services/{id}/profile");
+    let body = |w: &str| {
+        format!(
+            "csrf={}&system=&test_command=&preview_command=&preview_port=&target_branch=&branch_pattern=&promote_workflow={w}",
+            e.csrf
+        )
+    };
+    // a path, a leading dash, a space: not a file name under .github/workflows
+    for bad in ["..%2Fx.yml", "-x.yml", "a%20b.yml", ".hidden"] {
+        let (st, _, msg) = send(&e.app, form(&url, body(bad), Some(e.cookie.clone()))).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        assert!(msg.contains("file name"), "{msg}");
+    }
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &url,
+            body("promote-to-production.yml"),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert!(st.is_redirection());
+    let w: String =
+        sqlx::query_scalar("SELECT agent_profile->>'promote_workflow' FROM services WHERE id = $1")
+            .bind(id)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(w, "promote-to-production.yml");
+    let (_, _, page) = send(&e.app, get("/services", Some(e.cookie.clone()))).await;
+    assert!(
+        page.contains("Promote workflow") && page.contains("value=\"promote-to-production.yml\""),
+        "the saved workflow is shown"
+    );
+}
+
+#[tokio::test]
 async fn a_ticket_that_stopped_with_nothing_to_change_can_be_closed_as_done() {
     let Some(e) = env().await else { return };
     let (t,): (i64,) = sqlx::query_as("INSERT INTO tickets (service_id, external_ref, state, last_error) SELECT id, '31', 'failed', 'Nothing to change: the development agent made no edit. The agent said: it exists' FROM services WHERE external_id = 'org/repo' RETURNING id")

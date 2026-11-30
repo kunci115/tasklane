@@ -259,6 +259,10 @@ pub async fn page(
             .get("branch_pattern")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let promote_v = profile
+            .get("promote_workflow")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let browser_v = profile.get("browser").and_then(Value::as_bool) == Some(true);
         let attach_v = profile.get("attachments").and_then(Value::as_bool) != Some(false);
         let careful_v = profile.get("ask_on_risk").and_then(Value::as_bool) == Some(true);
@@ -318,6 +322,7 @@ pub async fn page(
 <div class=\"field\"><label for=\"rs{id}\">The reviewer may not block on</label><input id=\"rs{id}\" type=\"text\" name=\"review_skip\" maxlength=\"200\" value=\"{}\" placeholder=\"performance, missing_tests\"><div class=\"hint\">Categories, separated by commas, that the reviewer only notes on the issue and never sends back. Empty means all seven can block.</div></div>
 <div class=\"field\"><label for=\"tb{id}\">Branch pull requests go to</label><input id=\"tb{id}\" type=\"text\" name=\"target_branch\" maxlength=\"100\" value=\"{}\" placeholder=\"{}\"><div class=\"hint\">Empty means the default branch. With another branch (for example dev), the issue stays open after the merge and tasklane closes it once the change reaches the default branch.</div></div>\
 <div class=\"field\"><label for=\"bp{id}\">Branch name pattern</label><input id=\"bp{id}\" type=\"text\" name=\"branch_pattern\" maxlength=\"100\" value=\"{}\" placeholder=\"tasklane/{{id}}\"><div class=\"hint\">How tasklane names the branch it works on. Use it when the repository checks branch names, for example <code>{{type}}/{{issue}}-{{slug}}</code> gives <code>feature/123-short-title</code>. Placeholders: <code>{{id}}</code> ticket number, <code>{{issue}}</code> issue number, <code>{{slug}}</code> the title in short, <code>{{type}}</code> <code>fix</code> for an issue with a bug label and <code>feature</code> otherwise. It needs <code>{{id}}</code> or <code>{{issue}}</code>. Empty means <code>tasklane/{{id}}</code>.</div></div>\
+<div class=\"field\"><label for=\"pw{id}\">Promote workflow</label><input id=\"pw{id}\" type=\"text\" name=\"promote_workflow\" maxlength=\"100\" value=\"{}\" placeholder=\"promote-to-production.yml\"><div class=\"hint\">The file name, under <code>.github/workflows</code>, of the workflow that moves the release branch forward and creates the production tag. Set it and the ticket page shows the clicks to run it once a change is merged. Empty means the page gives the steps by hand.</div></div>\
 <div class=\"field\"><label for=\"dc{id}\">Documents the agents read first</label><textarea id=\"dc{id}\" name=\"docs\" rows=\"3\" placeholder=\"CONTRIBUTING.md&#10;docs/architecture.md\">{}</textarea><div class=\"hint\">One path inside the repository per line. The agents are told to read them before they start, when they exist.</div></div>\
 <div class=\"field\"><label for=\"md{id}\">Model</label><input id=\"md{id}\" type=\"text\" name=\"model\" maxlength=\"100\" value=\"{}\" placeholder=\"account default\"><div class=\"hint\">Empty uses the default of the connected Claude account, which can change. Set a name such as claude-sonnet-5-5 to pin it. The ticket page shows the model each run reported.</div></div>\
 <button class=\"btn primary small\">Save</button></form>{}</details></div>",
@@ -353,6 +358,7 @@ pub async fn page(
             esc(target_v),
             esc(default_v),
             esc(pattern_v),
+            esc(promote_v),
             esc(&docs_v),
             esc(model_v),
             notes_html(id, notes_by.get(&id).map(Vec::as_slice).unwrap_or(&[]), &sess.csrf, &here)
@@ -603,6 +609,8 @@ pub struct ProfileIn {
     #[serde(default)]
     branch_pattern: String,
     #[serde(default)]
+    promote_workflow: String,
+    #[serde(default)]
     model: String,
     #[serde(default)]
     docs: String,
@@ -726,6 +734,19 @@ pub async fn set_profile(
             return (axum::http::StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
         }
     }
+    let promote = f.promote_workflow.trim();
+    if promote.len() > 100
+        || !promote
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || promote.starts_with(['-', '.'])
+    {
+        return (
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "the workflow is a file name: letters, digits and . _ - only",
+        )
+            .into_response();
+    }
     let rules: Vec<String> = f
         .review_rules
         .lines()
@@ -756,7 +777,7 @@ pub async fn set_profile(
     }
     let _ = sqlx::query("UPDATE services SET agent_profile = agent_profile || $2 WHERE id = $1")
         .bind(id)
-        .bind(json!({"system": system, "test_command": cmd, "preview_command": pcmd, "preview_port": port, "target_branch": target, "branch_pattern": pattern, "model": model, "docs": docs, "browser": browser, "attachments": f.attachments.as_deref() == Some("on"), "ask_on_risk": f.ask_on_risk.as_deref() == Some("on"), "review_rules": rules, "review_skip": skip}))
+        .bind(json!({"system": system, "test_command": cmd, "preview_command": pcmd, "preview_port": port, "target_branch": target, "branch_pattern": pattern, "promote_workflow": promote, "model": model, "docs": docs, "browser": browser, "attachments": f.attachments.as_deref() == Some("on"), "ask_on_risk": f.ask_on_risk.as_deref() == Some("on"), "review_rules": rules, "review_skip": skip}))
         .execute(st.orch.pool())
         .await;
     let _ = sqlx::query("INSERT INTO audit_events (actor, action, detail) VALUES ('console:admin', 'service.profile', $1)")
