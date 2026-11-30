@@ -1,6 +1,6 @@
 # 08. Restart without downtime, and disk under control
 
-Two operating problems of the live daemon, with the measured facts, the target design and the order to build it. Status: Part A built (A1 to A3, see below); Part B proposed. Labels: **[read]** seen in code, **[measured]** measured on a busy build host on 2026-11-20, **[guess]** not verified.
+Two operating problems of the live daemon, with the measured facts, the target design and the order to build it. Status: Part A built (A1 to A3, see below); Part B built (B1 to B5 in the cleaner, see `docs/operations.md`); Part D: D1 and D2 built, D3 and D4 proposed. Labels: **[read]** seen in code, **[measured]** measured on a busy build host on 2026-11-20, **[guess]** not verified.
 
 ## Part A. Restart that does not take the console down
 
@@ -123,7 +123,7 @@ One standing, read-only agent role (`steward`) answers for everything that runs 
 - **Does not act.** It opens issues and comments; execution stays with the executor and the approval path.
 
 ### Build order
-D1 ops repository setting, plan-to-issue and result-to-issue with the L1/L2/L3 rule and plan-hash approval. D2 executor runs only an approved hash. D3 steward role (engine role with a schema, evaluation cases under `evals/`). D4 daily report. Until D1 and D2 ship, `TASKLANE_GC=on` (switched on by the owner on 2026-11-20 after reading the first plan) deletes by policy on its own, every hour and when free space drops under a watermark, and records each pass in `gc_runs`; D1 and D2 put the approval in front of it.
+D1 ops repository setting, plan-to-issue and result-to-issue with the L1/L2/L3 rule and plan-hash approval. **Built**: `TASKLANE_OPS_REPO`, `TASKLANE_GC_AUTO_GB`, `gc/level.rs` (the level rule and the plan hash, unit tested), `gc/ops.rs` (issue, ticket, one open issue at a time, result and close), migration 0036. The L1 ticket is created `queued` (nothing waits) and ends `closed_done` through one new edge `queued -> closed_done` for the orchestrator. D2 executor runs only an approved hash. **Built**: the approval enqueues a `gc` job instead of `develop`; the job recomputes the hash from `gc_items`, needs an `approvals` row for exactly that hash when the recomputed level is above L1, re-checks protection before each item and fails the ticket on a failed item. Not built: the L3 reason "critical disk state with a protected item in the way" (a protected item is simply skipped), and no public link to the console in the issue body. D3 steward role (engine role with a schema, evaluation cases under `evals/`). D4 daily report. Until D1 and D2 ship, `TASKLANE_GC=on` (switched on by the owner on 2026-11-20 after reading the first plan) deletes by policy on its own, every hour and when free space drops under a watermark, and records each pass in `gc_runs`; D1 and D2 put the approval in front of it.
 
 ### Done when
 - A plan with a volume cannot execute until a person with the right role approves that exact plan; a test changes the plan after approval and sees it refused.

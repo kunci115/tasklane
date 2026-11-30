@@ -248,6 +248,8 @@ The console covers everything a normal install needs. Environment variables are 
 | `TASKLANE_GC_VOLUME_MIN_AGE_DAYS` | no | A volume younger than this is never deleted (default 7). |
 | `TASKLANE_GC_SOFT_GB`, `TASKLANE_GC_HARD_GB`, `TASKLANE_GC_CRITICAL_GB`, `TASKLANE_GC_HYSTERESIS_GB` | no | Free-space watermarks, default 100, 50, 20 and 10. |
 | `TASKLANE_GC_CHECK_SECS`, `TASKLANE_GC_EVERY_SECS`, `TASKLANE_GC_PAUSE_MS` | no | How often free space is read (300), how often a pass runs when nothing made it run sooner (3600), and the pause after each delete (500 ms). |
+| `TASKLANE_OPS_REPO` | no | `owner/repo` of the operations repository (one this install already knows). Set: a cleanup that finds something to delete opens an issue there and waits for the approval its level asks for, before deleting. Unset (default): the cleaner deletes by policy on its own, as before. See "A cleanup starts as an issue". |
+| `TASKLANE_GC_AUTO_GB` | no | The most a plan may free and still be level 1 (no approval needed), default 20. Only used with `TASKLANE_OPS_REPO`. |
 | `TASKLANE_GC_DF_PATH` | no | The path whose filesystem counts as "the disk" (default: the data directory). Point it at the filesystem that holds `/var/lib/docker` if that is another one. |
 
 The agent-engine plug-in has its own switch, `TASKLANE_ALLOW_UNSANDBOXED=1`, explained in section 7. Plug-in specific variables are documented in `plugins/source-github/README.md` and `plugins/engine-claude/README.md`.
@@ -339,12 +341,33 @@ Docker fills a build host: every staging build leaves an image, every test lane 
 
 **When it runs:** every five minutes it reads the free space (only a `df`). Below **100 GB** (soft) it plans and removes untagged and superseded images. Below **50 GB** (hard) it also prunes the build cache and removes matching volumes, and **new development runs wait** (they are held, not failed). Below **20 GB** (critical) the old brake applies as well. A state goes back down only 10 GB above its limit, so it does not flap. The same pass also runs every hour. One delete at a time, with a pause; a failed delete is recorded and the pass continues. Only one daemon deletes at a time (a Postgres advisory lock).
 
-**Seeing it:** the Health page has a Disk card (free space and state, bytes per class, the last pass, the ten biggest items of the last plan). The owner's button **Run now (plan only)** makes a plan of every class and deletes nothing, even in `on`. Plans and results are in the tables `gc_runs` and `gc_items` (plans nobody executed are kept 3 days, others 30). The Activity page shows `gc.planned`, `gc.deleted` and `gc.skipped`. With `/metrics` on there are `tasklane_disk_free_bytes`, `tasklane_disk_state`, `tasklane_gc_class_bytes`, `tasklane_gc_plan_items`, `tasklane_gc_reclaimed_bytes_total`, `tasklane_gc_deletion_errors_total` and `tasklane_gc_last_good_pass_seconds`. Sizes in a plan come from Docker's rounded figures and count shared layers in full, so "up to"; the free space before and after a pass is measured.
+**Seeing it:** the Health page has a Disk card (free space and state, bytes per class, the last pass, the ten biggest items of the last plan). The owner's button **Run now (plan only)** makes a plan of every class and deletes nothing, even in `on`. Plans and results are in the tables `gc_runs` and `gc_items` (plans nobody executed are kept 3 days, others 30; a plan waiting for approval is kept until its ticket ends). The Activity page shows `gc.planned`, `gc.deleted` and `gc.skipped`. With `/metrics` on there are `tasklane_disk_free_bytes`, `tasklane_disk_state`, `tasklane_gc_class_bytes`, `tasklane_gc_plan_items`, `tasklane_gc_reclaimed_bytes_total`, `tasklane_gc_deletion_errors_total` and `tasklane_gc_last_good_pass_seconds`. Sizes in a plan come from Docker's rounded figures and count shared layers in full, so "up to"; the free space before and after a pass is measured.
 
 **Switching from dry to on:**
 1. Leave `TASKLANE_GC` unset (or `dry`) for a day. Press **Run now (plan only)** and read the list on the Health page, or `SELECT class, ref, bytes, reason FROM gc_items WHERE run_id = (SELECT max(id) FROM gc_runs) ORDER BY bytes DESC`.
 2. Protect what must stay: `TASKLANE_GC_PROTECT=ghcr.io/org/app:prod-*,registry.example.com/base` (a name without a tag protects every tag).
 3. Set `TASKLANE_GC=on` and restart. The first pass after that removes the backlog at one delete per half second; it can take a while on a host with hundreds of images. `TASKLANE_GC=off` turns everything off, including the hold at the hard watermark.
+
+### A cleanup starts as an issue
+
+With **`TASKLANE_OPS_REPO=owner/repo`** (and `TASKLANE_GC=on`) the cleaner no longer deletes on its own authority. Design: `docs/design/08-restart-and-disk.md`, part D. The repository must be one the install already knows (in the Repositories list, not archived, not in `watch` mode, not owned by another install), and the GitHub App needs Issues: write on it. The Disk card says when this is set.
+
+1. A pass that finds items stores the plan (`gc_runs`, `gc_items`) with a **plan hash**, and opens an issue "Disk cleanup 2026-11-20: 12 items, 48.2 GB" in that repository. The body has the free space before, the count and size per class, the ten largest items, what was kept and why, the level and its reasons, and the hash. A ticket is made for the issue, with the hash as its plan.
+2. The **level** comes from the plan:
+
+| Level | When | Who decides |
+|---|---|---|
+| L1 | only images and build cache, and no more than `TASKLANE_GC_AUTO_GB` (default 20 GB) | nobody: the pass goes on at once, the issue is the record, the ticket ends as done |
+| L2 | any volume, or more than the budget | a team approver (or the owner) |
+| L3 | more than 100 GB, or any item outside policy (an unknown class, a named volume that is not on the throw-away list, a name that is protected now) | the owner |
+
+3. An L2 or L3 ticket waits in `awaiting_approval` (the ticket page has the usual approval box). The approval is bound to the plan hash, so a plan that changed since is refused ("the plan changed since this approval was requested"). Closing the issue on GitHub ends the ticket as rejected. Nothing is deleted while it waits.
+4. After the approval the ticket's `gc` job recomputes the hash from the stored items and **refuses** (the ticket fails, with the reason) if it differs from the approved one, if the plan needs a higher level than the ticket has, or if no approval of that exact hash exists. Otherwise it deletes only those items, one at a time, asking Docker again before each one and skipping what became used (or is already gone). It then comments the result on the issue (deleted, skipped, failed, free space before and after) and closes it. **If any item failed, the ticket fails** and shows under Needs you; the issue stays open; "Try again" runs the items that have not been deleted.
+5. **Critical disk (below `TASKLANE_GC_CRITICAL_GB`):** the images and build cache of a plan run at once without waiting, and the issue says so. A volume or an item outside policy still waits for its approval. Nothing above L1 ever runs unapproved otherwise.
+6. **One open cleanup issue at a time.** The same plan an hour later keeps the open issue. A different plan opens a new issue and closes the older waiting one as superseded (with a comment pointing to the new one). A level 1 plan runs and closes its own issue, and leaves a waiting one alone.
+7. **If the issue cannot be opened** (the plug-in refuses, the repository is not known), the pass deletes nothing and `gc_runs.status` is `failed` with the reason, shown on the Disk card; the next five-minute tick tries again. A plan-only run from the console never opens an issue.
+
+The Activity page and the audit log show `gc.issue_opened`, `ticket.decided` (the approval), `gc.executed`, and `gc.refused` or `gc.superseded` when they happen. An issue the daemon opened and then could not comment on or close is retried every five minutes for a week. If the daemon stops while a level 1 plan runs, the next pass fails that ticket so a person sees it.
 
 To protect one image, either put its name in `TASKLANE_GC_PROTECT` or keep a container (even a stopped one) made from it. The daemon needs the `docker` command and access to the Docker socket on the host it cleans; in a container that means mounting the socket, which gives the daemon control of the host's Docker. If you do not want that, leave the cleaner in `dry` or `off` and run it from the host.
 

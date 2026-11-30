@@ -110,7 +110,7 @@ Device actions are not tickets' code changes. They follow `04-threat-model.md` a
 
 ## 9. Implementation notes (kept in sync with the code)
 
-- Job kinds: `triage`, `develop`, `pr`, `ci`, `review`, `merge`. An approval enqueues the kind that resumes the work: `merge` if a pull request exists, `pr` if a branch exists, otherwise `develop`. For that, three extra edges exist: `queued -> rescoring`, `queued -> merge_ready`, and `merge_ready -> ci_running` (a head that moved before the merge is checked and reviewed again).
+- Job kinds: `triage`, `develop`, `pr`, `ci`, `review`, `merge`, `gc`. An approval enqueues the kind that resumes the work: `gc` for a disk cleanup ticket (`docs/design/08-restart-and-disk.md`, part D; it has no code, so `queued -> closed_done` is an edge for the orchestrator), `merge` if a pull request exists, `pr` if a branch exists, otherwise `develop`. For that, three extra edges exist: `queued -> rescoring`, `queued -> merge_ready`, and `merge_ready -> ci_running` (a head that moved before the merge is checked and reviewed again).
 - The orchestrator may move any live ticket to `failed` when a step cannot continue or attempts run out; the reason is stored in `tickets.last_error` and posted on the ticket.
 - A pull request with no checks at all is treated as pending, not green, unless `allow_no_checks` is set.
 - Waiting (CI pending, no free development slot) uses `defer`, which does not use up an attempt.
