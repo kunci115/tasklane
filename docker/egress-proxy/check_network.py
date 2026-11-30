@@ -33,7 +33,7 @@ def direct(host, port):
 def host_reachable(gw):
     if not gw:
         return "blocked"
-    return "reachable" if any(direct(gw, p) == "reachable" for p in (22, 80, 443, 18091)) else "blocked"
+    return "reachable" if any(direct(gw, p) == "reachable" for p in (22, 80, 443, 8080)) else "blocked"
 def asked(raw):
     s = socket.socket(); s.settimeout(8)
     try:
