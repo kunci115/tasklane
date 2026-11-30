@@ -35,6 +35,7 @@ A second view on the same page, chosen with the **Galaxy / Office** switch at th
   every merge of the last 24 hours (twelve at most). A red CI run lets off a puff of smoke.
 * **The strip above the room** counts the agents at work, the tickets that need you, the tickets waiting and the merges
   of the day. When the work is paused the lights go down, the strip says so and everybody is asleep.
+* **A *Full screen* button** in the strip draws the room as large as the screen allows, for a screen on the wall.
 * **Day and night follow the browser's clock** (windows and lighting), because an office that is always midnight looks
   closed.
 
@@ -74,7 +75,7 @@ F folders in the air and K particles (both bounded, they live for two seconds).
 | `/map/office`, files | R reads of at most 1 KiB at the start and 8 KiB at the end of a log: O(R) however long a log is |
 | Response | 2 to 8 KiB, never more than a few tens of KiB |
 | When nobody has the Office view open | 0: nothing polls. The galaxy stops drawing and asking while the office is the view on show, so one page costs the server one poll loop, not two |
-| Page, per poll (every 2 s while the view is on screen and the tab is visible) | O(A + P): compare the tickets with the last look, give the tasks their desks in O(R · D), and walk in O(V + E) only the people who change place |
+| Page, per poll (every 2 s while the view is on screen and the tab is visible) | O(A + P): compare the tickets with the last look, give the tasks their desks in O(R · D), walk in O(V + E) only the people who change place, and rewrite the list for screen readers only when its words changed |
 | Page, per picture (about 15 a second) | O(P + D + F + K) rectangle fills, roughly 1,500, one light layer and one cached picture of the room. The room is drawn again only when the page changes size |
 | Memory | three canvases the size of the picture and a few hundred small objects |
 

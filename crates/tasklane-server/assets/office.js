@@ -796,6 +796,14 @@
     Object.keys(cards).forEach(function (k) { if (!seen[k]) cards[k].root.hidden = true; });
   }
 
+  var fsBtn = el("button", "ofs", "Full screen");
+  fsBtn.type = "button";
+  fsBtn.addEventListener("click", function () {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if (wrapEl.requestFullscreen) wrapEl.requestFullscreen().catch(function () { /* refused */ });
+  });
+  document.addEventListener("fullscreenchange", function () { fsBtn.textContent = document.fullscreenElement ? "Exit full screen" : "Full screen"; });
+
   function renderStrip(counts) {
     var working = people.filter(function (p) { return p.busy; }).length;
     var waiting = 0; ["inbox", "triage", "develop", "review", "runner"].forEach(function (z) { waiting += counts[z].n; });
@@ -807,17 +815,23 @@
     item("#2ee6a8", (data && data.merged_24h) || 0, "merged in 24 h", false);
     if (data && data.paused) { var p = el("span", "oitem opaused", "PAUSED: nobody is given work"); stripEl.appendChild(p); }
     else if (!working) { stripEl.appendChild(el("span", "oitem omuted", "Everyone is on a break.")); }
+    stripEl.appendChild(fsBtn);
   }
 
+  var srSig = "";
+  /** The list for screen readers, rewritten only when it says something new (a live region announces every rewrite). Cost: O(P). */
   function renderSr() {
-    srEl.textContent = "";
-    var any = false;
+    var lines = [];
     people.forEach(function (p) {
-      if (!p.busy) return; any = true;
+      if (!p.busy) return;
       var b = p.busy, dg = b.doing;
-      srEl.appendChild(el("li", null, p.name + ", " + ROLE[p.role].title + ", works on " + refOf(b) + (dg ? ": " + doingText(dg) : "")));
+      lines.push(p.name + ", " + ROLE[p.role].title + ", works on " + refOf(b) + (dg ? ": " + doingText(dg) : ""));
     });
-    if (!any) srEl.appendChild(el("li", null, "Nobody is working right now."));
+    if (!lines.length) lines.push("Nobody is working right now.");
+    var sig = lines.join("\n");
+    if (sig === srSig) return;
+    srSig = sig; srEl.textContent = "";
+    lines.forEach(function (t) { srEl.appendChild(el("li", null, t)); });
   }
 
   function showTip(h, mx, my) {

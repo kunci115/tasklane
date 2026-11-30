@@ -257,6 +257,8 @@ details>summary{list-style:none} details>summary::-webkit-details-marker{display
 .oitem{display:inline-flex;align-items:center;gap:.4rem;color:#8f9bc8}.oitem i{width:9px;height:9px;border-radius:50%;box-shadow:0 0 8px currentColor}
 .oitem b{color:#e9edff;font:700 .95rem var(--mono)}.oitem.strong,.oitem.strong b{color:#fff}
 .opaused{color:#ffb800;font-weight:700;letter-spacing:.05em}.omuted{color:#8f9bc8}
+.ofs{margin-left:auto;background:#0f1530;color:#e9edff;border:1px solid rgba(148,163,255,.25);border-radius:8px;padding:.25rem .65rem;font:600 .74rem var(--sans);cursor:pointer}.ofs:hover{border-color:#5b9bf0}
+.officewrap:fullscreen{display:flex;flex-direction:column;justify-content:center;background:#05070f;border:0;border-radius:0;overflow:hidden}.officewrap:fullscreen .ostage{width:min(100%,calc((100vh - 56px) * 640 / 288));margin:0 auto}
 .ostage{position:relative;min-width:640px;background:#05070f;container-type:inline-size}
 .ostage canvas{display:block;width:100%;image-rendering:pixelated}
 .ozones,.ocards{position:absolute;inset:0;pointer-events:none}
