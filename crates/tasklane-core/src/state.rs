@@ -185,6 +185,10 @@ pub fn transition(from: State, to: State, actor: Actor) -> Result<(), Transition
         }
         return Err(TransitionError::NotAllowed { from, to, actor });
     }
+    // A person closed the issue on the ticket source: that ends any live ticket that is not yet merged.
+    if to == ClosedRejected && actor == Approver && from != Merged {
+        return Ok(());
+    }
     // The orchestrator may fail any live ticket whose retries ran out.
     if to == Failed && actor == Orchestrator && from != Failed {
         return Ok(());
@@ -229,6 +233,26 @@ mod tests {
         ];
         for (f, t, a) in path {
             assert_eq!(transition(f, t, a), Ok(()), "{f:?} -> {t:?} by {a:?}");
+        }
+    }
+
+    #[test]
+    fn a_person_closing_the_issue_ends_any_live_ticket_but_a_merged_one() {
+        for from in State::ALL {
+            let live = !from.is_terminal() && from != Stopped && from != Merged;
+            assert_eq!(
+                transition(from, ClosedRejected, Approver).is_ok(),
+                live,
+                "{from:?}"
+            );
+            if live {
+                for actor in [Orchestrator, Runner, Reporter, Timer, Console] {
+                    assert!(
+                        transition(from, ClosedRejected, actor).is_err(),
+                        "{from:?} by {actor:?}"
+                    );
+                }
+            }
         }
     }
 

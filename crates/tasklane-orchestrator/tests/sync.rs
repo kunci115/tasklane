@@ -328,3 +328,54 @@ async fn a_repository_the_source_stops_listing_is_archived_and_returns_when_list
     w.orch.sync_once().await.unwrap();
     assert!(live("org/b").await);
 }
+
+#[tokio::test]
+async fn a_ticket_whose_issue_was_closed_on_the_source_is_closed_and_its_waiting_job_dropped() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    write(
+        &w,
+        "services.json",
+        serde_json::json!([
+            {"external_id": "org/repo", "default_branch": "main", "archived": false, "private": true}
+        ]),
+    );
+    let shut = ticket(&w, "closed-1").await;
+    let open = ticket(&w, "still-open").await;
+
+    w.orch.sync_once().await.unwrap();
+
+    assert_eq!(state(&w.pool, shut).await, "closed_rejected");
+    assert_eq!(state(&w.pool, open).await, "new");
+    assert_eq!(
+        count(
+            &w.pool,
+            &format!("SELECT count(*) FROM jobs WHERE ticket_id = {shut} AND status = 'queued'")
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &w.pool,
+            &format!("SELECT count(*) FROM jobs WHERE ticket_id = {open} AND status = 'queued'")
+        )
+        .await,
+        1
+    );
+    assert!(audit_actions(&w.pool, shut)
+        .await
+        .contains(&"ticket.closed_by_person".to_string()));
+
+    // a ticket whose change was merged ends as done, not as rejected
+    let merged = ticket(&w, "closed-2").await;
+    sqlx::query("UPDATE tickets SET state = 'merged' WHERE id = $1")
+        .bind(merged)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.orch.sync_once().await.unwrap();
+    assert_eq!(state(&w.pool, merged).await, "closed_done");
+}

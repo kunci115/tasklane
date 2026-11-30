@@ -134,6 +134,7 @@ impl Orchestrator {
             }
         }
         self.fill_missing_titles().await;
+        self.settle_closed_issues().await;
         self.settle_merged().await;
         self.settle_release().await;
         // Advance the cursor only after every item was handled (not while some were held back).
@@ -147,6 +148,98 @@ impl Orchestrator {
                 .await?;
         }
         Ok(report)
+    }
+
+    /// A person closed the issue on the ticket source, so its ticket must not stay open here: it ends as
+    /// "closed by a person" (or as done, when its change was already merged), its waiting jobs are dropped
+    /// and whatever it blocked is released. Looked at a few tickets per pass, each at most every five
+    /// minutes; a ticket with a job running is left until that job ends. Best effort: a source that
+    /// cannot answer is skipped and asked again later.
+    async fn settle_closed_issues(&self) {
+        let rows: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT t.id, s.external_id, t.external_ref
+             FROM tickets t JOIN services s ON s.id = t.service_id
+             WHERE s.source = $1 AND NOT s.archived
+               AND t.state NOT IN ('stopped', 'closed_stale', 'closed_duplicate', 'closed_rejected', 'closed_done')
+               AND (t.issue_checked_at IS NULL OR t.issue_checked_at < now() - interval '5 minutes')
+               AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.ticket_id = t.id AND j.status = 'running')
+             ORDER BY t.issue_checked_at NULLS FIRST, t.id LIMIT 20",
+        )
+        .bind(&self.cfg.source_name)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        for (id, service, reference) in rows {
+            let _ = sqlx::query("UPDATE tickets SET issue_checked_at = now() WHERE id = $1")
+                .bind(id)
+                .execute(&self.pool)
+                .await;
+            let item = match self
+                .source
+                .call(
+                    "get_item",
+                    json!({"service": service, "ref": reference}),
+                    self.cfg.call_timeout,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("settle: {service}#{reference}: {e}");
+                    continue;
+                }
+            };
+            if item.get("is_pull_request").and_then(Value::as_bool) == Some(true)
+                || item.get("state").and_then(Value::as_str) != Some("closed")
+            {
+                continue;
+            }
+            if let Err(e) = self.close_with_issue(id).await {
+                eprintln!("settle: closing ticket {service}#{reference}: {e}");
+            }
+        }
+    }
+
+    /// End one live ticket because its issue was closed on the ticket source.
+    async fn close_with_issue(&self, id: i64) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT state FROM tickets t WHERE id = $1
+               AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.ticket_id = t.id AND j.status = 'running')
+             FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((state,)) = row else {
+            return Ok(());
+        };
+        let from = State::parse(&state).unwrap_or(State::Failed);
+        let (to, action) = if from == State::Merged {
+            (State::ClosedDone, "ticket.closed_done")
+        } else {
+            (State::ClosedRejected, "ticket.closed_by_person")
+        };
+        if transition(from, to, Actor::Approver).is_err() {
+            return Ok(());
+        }
+        sqlx::query("UPDATE tickets SET state = $2, updated_at = now() WHERE id = $1")
+            .bind(id)
+            .bind(to.as_str())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE jobs SET status = 'done', lease_owner = NULL, lease_until = NULL WHERE ticket_id = $1 AND status = 'queued'")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('sync', $2, $1, $3)")
+            .bind(id)
+            .bind(action)
+            .bind(json!({"why": "the issue was closed on the ticket source", "was": from.as_str()}))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// A ticket whose pull request was merged is done when the change is in the default branch:
