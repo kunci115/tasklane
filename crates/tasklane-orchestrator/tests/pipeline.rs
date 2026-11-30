@@ -1952,3 +1952,39 @@ async fn what_a_reviewer_asked_for_reaches_the_developer_as_a_short_list() {
         "{feedback}"
     );
 }
+
+#[tokio::test]
+async fn the_jobs_of_a_repository_in_watch_mode_wait_without_being_picked_up_and_put_back() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    let t = ticket(&w, "T-plain").await;
+    sqlx::query("UPDATE services SET mode = 'watch'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(w.orch.run_one().await.unwrap(), RunResult::Idle);
+    }
+    let (status, attempts): (String, i16) =
+        sqlx::query_as("SELECT status, attempts FROM jobs WHERE ticket_id = $1")
+            .bind(t)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), attempts), ("queued", 0), "never claimed");
+    // a repository whose own file caps it at watch is held the same way
+    sqlx::query("UPDATE services SET mode = 'full', overrides = '{\"mode_cap\": \"watch\"}'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(w.orch.run_one().await.unwrap(), RunResult::Idle);
+    // and it goes on when the repository is switched back on
+    sqlx::query("UPDATE services SET mode = 'triage', overrides = '{}'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    drive(&w).await;
+    assert_ne!(state(&w.pool, t).await, "new");
+}

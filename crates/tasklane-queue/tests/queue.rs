@@ -55,8 +55,8 @@ async fn test_db() -> Option<TestDb> {
 
 async fn seed_ticket(pool: &PgPool, n: i64) -> i64 {
     let (svc,): (i64,) = sqlx::query_as(
-        "INSERT INTO services (kind, source, external_id) VALUES ('repo','test',$1)
-         ON CONFLICT (source, external_id) DO UPDATE SET kind = 'repo' RETURNING id",
+        "INSERT INTO services (kind, source, external_id, mode) VALUES ('repo','test',$1,'triage')
+         ON CONFLICT (source, external_id) DO UPDATE SET kind = 'repo', mode = 'triage' RETURNING id",
     )
     .bind("svc")
     .fetch_one(pool)

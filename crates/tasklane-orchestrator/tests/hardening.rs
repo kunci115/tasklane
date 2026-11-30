@@ -470,7 +470,16 @@ async fn switching_a_repository_to_watch_stops_the_work_already_queued() {
         .execute(&w.pool)
         .await
         .unwrap();
-    assert_eq!(w.orch.run_one().await.unwrap(), RunResult::Waiting);
+    // the job is not even picked up and put back: it waits where it is
+    assert_eq!(w.orch.run_one().await.unwrap(), RunResult::Idle);
+    assert_eq!(
+        count(
+            &w.pool,
+            "SELECT count(*) FROM jobs WHERE status = 'queued' AND attempts = 0"
+        )
+        .await,
+        1
+    );
     assert_eq!(state(&w.pool, t).await, "queued", "nothing was developed");
     assert!(!w.state_dir().join("dev_calls.log").exists());
     sqlx::query("UPDATE services SET mode = 'full'")

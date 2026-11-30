@@ -115,6 +115,11 @@ impl Queue {
                SELECT id FROM jobs
                WHERE status = 'queued' AND run_after <= now()
                  AND (cardinality($3::text[]) = 0 OR kind = ANY($3))
+                 -- a repository in watch mode (or capped at it) is left alone: its jobs wait, they are not picked up and put back
+                 AND NOT EXISTS (
+                   SELECT 1 FROM tickets t JOIN services s ON s.id = t.service_id
+                    WHERE t.id = jobs.ticket_id
+                      AND (s.mode = 'watch' OR s.overrides->>'mode_cap' = 'watch'))
                ORDER BY priority + LEAST(floor(extract(epoch FROM now() - created_at) / 43200), 20)::int DESC,
                         run_after, id
                FOR UPDATE SKIP LOCKED
