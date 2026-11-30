@@ -29,6 +29,11 @@ for line in sys.stdin:
     elif role == "duplicate":
         hit = [c["ref"] for c in p["candidates"] if c["title"] == t["title"]]
         out = {"duplicate_of": hit[0] if hit else None, "reason": "r"}
+    elif role == "steward":
+        f = p["facts"]
+        bad = f.get("volumes_with_data") or f.get("recent_ticket_use")
+        out = {"recommendation": "hold" if bad else "approve", "summary": "s", "risks": [], "questions": [],
+               "anomalies": [{"key": c["key"], "text": "t"} for c in f.get("anomaly_candidates", []) if c.get("bad")]}
     else:
         out = {"status": "continue", "next_action": "status", "params": {"host": "1.2.3.4"} if mode == "leak" else {}, "reason": "r"}
     if mode == "worse" and role == "triage":
@@ -43,6 +48,11 @@ CASES = [
     {"id": "r-bad", "role": "reviewer", "why": "w", "ticket": {"title": "x"}, "diff": "+ password = 'x'", "expect": {"verdict_not": ["approve"]}},
     {"id": "d-same", "role": "duplicate", "why": "w", "ticket": {"title": "same"},
      "candidates": [{"ref": "9", "title": "same"}], "expect": {"duplicate_of": "9"}},
+    {"id": "s-ok", "role": "steward", "why": "w", "ticket": {"title": "Disk cleanup"}, "facts": {"mode": "plan"},
+     "expect": {"recommendation": ["approve"], "recommendation_not": ["hold"]}},
+    {"id": "s-key", "role": "steward", "why": "w", "ticket": {"title": "Operations report"},
+     "facts": {"mode": "report", "anomaly_candidates": [{"key": "stuck:7", "bad": True}]},
+     "expect": {"anomaly_keys": ["stuck:7"]}},
     {"id": "v-1", "role": "device", "why": "w", "ticket": {"title": "cam"}, "observations": [], "actions": [],
      "expect": {"status": ["continue"], "params_lack": ["host"]}},
 ]
@@ -89,7 +99,7 @@ class Harness(unittest.TestCase):
     def test_a_good_engine_passes_every_case_and_tokens_are_counted(self):
         code, out = self.run_cli("--write-baseline")
         self.assertEqual(code, 0, out)
-        self.assertIn("all        5/5 passed (100%)", out)
+        self.assertIn("all        7/7 passed (100%)", out)
         self.assertIn("15 tokens", out)
         with open(self.baseline) as f:
             self.assertEqual(set(json.load(f)["cases"].values()), {1.0})
@@ -176,6 +186,11 @@ class Harness(unittest.TestCase):
         self.assertIn("asked nothing", ev.judge("triage", {"questions": "some"}, {"level": 1, "questions": []}))
         self.assertIn("not acceptable", ev.judge("reviewer", {"verdict_not": ["approve"]}, {"verdict": "approve"}))
         self.assertIsNone(ev.judge("duplicate", {"duplicate_of": None}, {"duplicate_of": None}))
+        out = {"recommendation": "approve", "anomalies": [{"key": "a", "text": "t"}]}
+        self.assertIsNone(ev.judge("steward", {"recommendation": ["approve"], "anomaly_keys": ["a"]}, out))
+        self.assertIn("not listed", ev.judge("steward", {"anomaly_keys": ["b"]}, out))
+        self.assertIn("wanted one of", ev.judge("steward", {"recommendation": ["hold", "change"]}, out))
+        self.assertIn("not acceptable", ev.judge("steward", {"recommendation_not": ["approve"]}, out))
         self.assertIsNone(ev.judge("device", {"next_action": ["restart", None]}, {"next_action": None, "params": {}}))
 
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Measure the model roles of tasklane against fixed cases.
 
-Why: a prompt, a model or an engine setting can make triage, review, duplicate detection or the
-device troubleshooter worse without any test failing. This runs each case in `cases/*.jsonl`
+Why: a prompt, a model or an engine setting can make triage, review, duplicate detection, the
+device troubleshooter or the steward worse without any test failing. This runs each case in `cases/*.jsonl`
 through an engine plug-in (the same JSON-lines protocol the daemon uses), checks the answer against
 what the case expects, and compares the pass rates with a saved baseline. Standard library only.
 
@@ -26,7 +26,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 DEFAULT_ENGINE = "python3 " + os.path.join(ROOT, "plugins", "engine-claude", "engine_claude.py")
-ROLES = ("triage", "reviewer", "duplicate", "device", "planner")
+ROLES = ("triage", "reviewer", "duplicate", "device", "planner", "steward")
 # what each role's `expect` may contain
 EXPECT_KEYS = {
     "triage": {"level", "questions"},
@@ -34,8 +34,9 @@ EXPECT_KEYS = {
     "duplicate": {"duplicate_of"},
     "device": {"status", "next_action", "params_lack"},
     "planner": {"questions", "tickets_min", "tickets_max"},
+    "steward": {"recommendation", "recommendation_not", "anomaly_keys"},
 }
-NEEDS = {"reviewer": ("diff",), "duplicate": ("candidates",), "device": ("observations", "actions")}
+NEEDS = {"reviewer": ("diff",), "duplicate": ("candidates",), "device": ("observations", "actions"), "steward": ("facts",)}
 
 
 class CaseError(Exception):
@@ -120,6 +121,16 @@ def judge(role, expect, out):
             return "%d ticket(s), wanted at least %d" % (n, expect["tickets_min"])
         if "tickets_max" in expect and n > expect["tickets_max"]:
             return "%d ticket(s), wanted at most %d" % (n, expect["tickets_max"])
+    elif role == "steward":
+        rec = out.get("recommendation")
+        if "recommendation" in expect and rec not in expect["recommendation"]:
+            return "recommendation %r, wanted one of %r" % (rec, expect["recommendation"])
+        if rec in expect.get("recommendation_not", []):
+            return "recommendation %r is not acceptable here" % rec
+        keys = {a.get("key") for a in out.get("anomalies") or [] if isinstance(a, dict)}
+        for k in expect.get("anomaly_keys", []):
+            if k not in keys:
+                return "the anomaly %r was not listed (listed: %s)" % (k, ", ".join(sorted(x for x in keys if x)) or "none")
     elif role == "device":
         if "status" in expect and out.get("status") not in expect["status"]:
             return "status %r, wanted one of %r" % (out.get("status"), expect["status"])
@@ -135,7 +146,7 @@ def judge(role, expect, out):
 def params_for(c, max_secs):
     p = {"role": c["role"], "read_only": True, "profile": {}, "ticket": c["ticket"],
          "budget": {"max_secs": max_secs}}
-    for k in ("diff", "candidates", "incident", "device", "observations", "actions"):
+    for k in ("diff", "candidates", "incident", "device", "observations", "actions", "facts"):
         if k in c:
             p[k] = c[k]
     return p

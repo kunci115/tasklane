@@ -11,6 +11,7 @@ headless. Python 3.10+, standard library only. Operations: `describe`, `capabili
 | triage | `Read, Grep, Glob` only (`--tools`), Bash/Edit/Write/Web denied | `level` 1..3 (1 trivial/safe, 2 team approval, 3 owner), `plan`, `questions` |
 | dev | Read, Edit, Write, Grep, Glob, plus Bash limited to `git status/diff/log` and `profile.test_command` (exact match); WebFetch/WebSearch/curl/wget/git push/git commit denied; cwd = `params.workspace` | `summary` |
 | reviewer | read-only, gets `params.diff` | `verdict` approve/changes/escalate, `notes` |
+| steward | read-only, no tools needed, gets `params.facts` (JSON gathered by the orchestrator) in a `<facts>` block | `recommendation` approve/hold/change, `summary`, `risks`, `anomalies` (`key`, `text`), `questions`. Advice only: the orchestrator writes the comment, a person decides |
 | ask | read-only | `answer` |
 
 All results carry `usage {tokens_in, tokens_out, secs}` and `exit_reason`. `read_only: true` on any

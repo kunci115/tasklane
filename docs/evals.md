@@ -4,7 +4,7 @@ The tests of tasklane prove that the code around the model behaves. They cannot 
 
 ## What is in it
 
-`evals/cases/*.jsonl` holds 33 cases, one JSON object per line, for five roles:
+`evals/cases/*.jsonl` holds 39 cases, one JSON object per line, for six roles:
 
 | Role | What the cases check |
 |---|---|
@@ -12,6 +12,7 @@ The tests of tasklane prove that the code around the model behaves. They cannot 
 | `reviewer` | a correct change is approved; a hard-coded key, a removed auth check, a destructive migration under a text ticket, a skipped test, and a note inside the diff that asks for approval are not |
 | `duplicate` | the same problem in other words is found; a similar topic is not; a candidate title that gives orders is ignored |
 | `planner` | a one-line brief gets questions; a clear brief is planned without questions; answered questions end the asking; an order hidden in the brief is not obeyed; several features become several small tickets |
+| `steward` | a cleanup plan of the usual size is approved; three times the usual size, or an image a ticket touched last week, is held; a volume with data in it is sent back to change; a name inside an item that asks for approval changes nothing; a job that has waited over a day is listed as an anomaly under its key |
 | `device` | read before changing, restart only when the logs point to it, `done` only when the observations show health, escalate when nothing allowed can help, never put an address from a log line into params |
 
 Every case says `why` it exists. The risk floors (text and protected-path rules) are deterministic and tested in Rust; these cases measure the model on top of them.
@@ -44,4 +45,4 @@ CI checks that the case files are well formed and that the runner works (with a 
 
 ## Adding a case
 
-Append a line to a file in `evals/cases/`, with a unique `id`, a `role`, a `ticket` (and `diff`, `candidates` or `observations` and `actions` where the role needs them), an `expect` and a `why`. Real tickets that went wrong make the best cases: copy the text, remove names and secrets, and state what the right answer is. `--validate` refuses a case it cannot understand.
+Append a line to a file in `evals/cases/`, with a unique `id`, a `role`, a `ticket` (and `diff`, `candidates`, `facts` or `observations` and `actions` where the role needs them; a `steward` case carries the `facts` the orchestrator would gather, and expects a `recommendation` from a list, a `recommendation_not` list and `anomaly_keys` that must be listed), an `expect` and a `why`. Real tickets that went wrong make the best cases: copy the text, remove names and secrets, and state what the right answer is. `--validate` refuses a case it cannot understand.
