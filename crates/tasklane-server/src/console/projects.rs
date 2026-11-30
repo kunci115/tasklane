@@ -18,6 +18,19 @@ use crate::tickets::{create_ticket, Created};
 
 const CALL: Duration = Duration::from_secs(60);
 
+/// The templates the form offers, as (value sent to the source, label shown). A template is the `.gitignore` the
+/// new repository starts with; the source plug-in holds its text (`TEMPLATES` in
+/// `plugins/source-github/source_github.py`), so a name added here is added there too. Listing or looking one up
+/// is O(T) with T = 6.
+const TEMPLATES: [(&str, &str); 6] = [
+    ("blank", "Blank"),
+    ("python", "Python (.gitignore)"),
+    ("node", "Node (.gitignore)"),
+    ("rust", "Rust (.gitignore)"),
+    ("go", "Go (.gitignore)"),
+    ("php", "PHP (.gitignore)"),
+];
+
 #[derive(Deserialize, Default)]
 pub struct FormQuery {
     owner: Option<String>,
@@ -68,6 +81,10 @@ async fn form_html(st: &AppState, csrf: &str, owner: &str, notice: &str) -> Stri
         .iter()
         .map(|a| format!("<option value=\"{}\">", esc(a)))
         .collect();
+    let templates: String = TEMPLATES
+        .iter()
+        .map(|(value, label)| format!("<option value=\"{value}\">{label}</option>"))
+        .collect();
     let mut b = head(
         "New project",
         "Start from nothing: tasklane creates the repository, adds the basics, registers it and opens a first ticket from your brief. The plan then waits for your approval.",
@@ -87,7 +104,7 @@ async fn form_html(st: &AppState, csrf: &str, owner: &str, notice: &str) -> Stri
         field("Organization", "owner", &format!("<input id=\"owner\" type=\"text\" name=\"owner\" list=\"owners\" value=\"{}\" maxlength=\"39\" required autocomplete=\"off\"><datalist id=\"owners\">{options}</datalist>", esc(&default_owner)), "The organization the App is installed on."),
         field("Repository name", "name", "<input id=\"name\" type=\"text\" name=\"name\" maxlength=\"100\" pattern=\"[A-Za-z0-9_.\\-]+\" placeholder=\"my-new-app\" required>", "Letters, numbers, dots, hyphens and underscores."),
         field("One-line description", "description", "<input id=\"description\" type=\"text\" name=\"description\" maxlength=\"350\">", ""),
-        field("Template", "template", "<select id=\"template\" name=\"template\"><option value=\"blank\">Blank</option><option value=\"python\">Python (.gitignore)</option><option value=\"node\">Node (.gitignore)</option></select>", ""),
+        field("Template", "template", &format!("<select id=\"template\" name=\"template\">{templates}</select>"), ""),
         field("Who can see it", "visibility", "<select id=\"visibility\" name=\"visibility\"><option value=\"private\">Private (recommended)</option><option value=\"public\">Public</option></select>", ""),
         field("Brief for the first ticket (optional)", "brief", "<textarea id=\"brief\" name=\"brief\" rows=\"7\" maxlength=\"4000\" placeholder=\"What should this project do? Who uses it? Any stack you want?\"></textarea>", "Leave it empty to create only the repository."),
     ));
@@ -123,7 +140,7 @@ pub struct NewIn {
     extra: std::collections::HashMap<String, String>,
 }
 
-/// What is wrong with the fields of the form, if anything.
+/// What is wrong with the fields of the form, if anything. O(|owner| + |name| + |brief| + T), T = 6 templates.
 fn check_fields(owner: &str, name: &str, template: &str, brief: &str) -> Option<&'static str> {
     let owner_ok = !owner.is_empty()
         && owner.len() <= 39
@@ -142,7 +159,7 @@ fn check_fields(owner: &str, name: &str, template: &str, brief: &str) -> Option<
         Some("The organization is only letters, numbers and hyphens.")
     } else if !name_ok {
         Some("The repository name is letters, numbers, dots, hyphens and underscores.")
-    } else if !matches!(template, "blank" | "python" | "node") {
+    } else if !TEMPLATES.iter().any(|(value, _)| *value == template) {
         Some("Choose one of the templates.")
     } else if brief.chars().count() > 4000 {
         Some("The brief is longer than 4000 characters.")

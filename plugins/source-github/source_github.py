@@ -767,10 +767,16 @@ def op_create_item(params):
 
 OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+# The `.gitignore` each template starts a repository with; the console offers the same names (console/projects.rs).
+# `/target/` and `/vendor/` are anchored: a folder of that name deeper in the tree (`public/vendor/` of a PHP app)
+# is source, not build output.
 TEMPLATES = {
     "blank": "",
     "python": "__pycache__/\n*.pyc\n.venv/\n.pytest_cache/\n.env\n",
     "node": "node_modules/\ndist/\n.env\n*.log\n",
+    "rust": "/target/\n**/*.rs.bk\n*.pdb\n.env\n",
+    "go": "*.exe\n*.test\n*.out\ngo.work\ngo.work.sum\n.env\n",
+    "php": "/vendor/\ncomposer.phar\n.phpunit.cache/\n.phpunit.result.cache\n.php-cs-fixer.cache\n.env\n",
 }
 
 

@@ -558,6 +558,8 @@ Press **Plan it with the AI first** instead of creating straight away: the AI as
 
 **New project** in the console creates a repository, registers it in triage mode and opens a first ticket from your brief, so a project can start from an idea instead of an existing repository.
 
+The **Template** is the `.gitignore` the repository starts with: Blank (none), Python, Node, Rust, Go or PHP. It adds no code: the skeleton (`Cargo.toml`, `go.mod`, `composer.json`) is what the plan's first ticket sets up. Once those files exist the sandbox can prepare an environment for Python, PHP, Go and Node (see "Prepared environments" below); it cannot for Rust yet, so the developer of a Rust project writes code it cannot test in the sandbox and the repository's CI is what runs the tests.
+
 GitHub only lets an App create repositories in an organization, and only with the **Administration** permission (write). tasklane does not ask for that when it creates the App, to keep the App's rights small. To use this page: open the App's settings on GitHub, under Permissions add Repository permissions, Administration, Read and write, and accept the change in the organization. Install the App with **All repositories** so the new repository is included by itself; with selected repositories the new one has to be added to the installation by hand. The seeded `.tasklane.yml` keeps `.github/` (workflows) behind a person, because the App cannot change workflow files anyway.
 
 ## A repository with no CI

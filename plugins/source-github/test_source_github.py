@@ -568,8 +568,29 @@ class Reading(Base):
         R[("POST", "/orgs/me/repos")] = (404, {}, {"message": "Not Found"})
         self.assertIn("organization", self.err("create_repo", {"owner": "me", "name": "x"})["message"])
         for bad in ({"owner": "a/b", "name": "x"}, {"owner": "acme", "name": "../x"}, {"owner": "acme", "name": "x.git"},
-                    {"owner": "acme", "name": "x", "template": "rust"}):
+                    {"owner": "acme", "name": "x", "template": "cobol"}):
             self.assertEqual(self.err("create_repo", bad)["kind"], "permanent", bad)
+
+    def test_create_repo_starts_each_template_with_its_own_gitignore(self):
+        R = self.fake.routes
+        for template, ignored in (("python", ".venv/"), ("node", "node_modules/"), ("rust", "/target/"),
+                                  ("go", "go.work"), ("php", "/vendor/")):
+            name = f"app-{template}"
+            R[("POST", "/orgs/acme/repos")] = (201, {}, {"full_name": f"acme/{name}", "default_branch": "main"})
+            for f in ("README.md", ".gitignore", ".tasklane.yml"):
+                R[("PUT", f"/repos/acme/{name}/contents/{f}")] = (201, {}, {"content": {}})
+            r = self.ok("create_repo", {"owner": "acme", "name": name, "template": template})
+            self.assertEqual((r["seeded"], r["seed_error"]), (["README.md", ".gitignore", ".tasklane.yml"], ""), template)
+            (put,) = self.fake.seen("PUT", f"/repos/acme/{name}/contents/.gitignore")
+            lines = base64.b64decode(put["body"]["content"]).decode().splitlines()
+            self.assertIn(ignored, lines, template)
+            self.assertIn(".env", lines, f"{template}: a secret file must not reach the first commit")
+        # a blank project has no .gitignore to add
+        R[("POST", "/orgs/acme/repos")] = (201, {}, {"full_name": "acme/plain", "default_branch": "main"})
+        for f in ("README.md", ".tasklane.yml"):
+            R[("PUT", f"/repos/acme/plain/contents/{f}")] = (201, {}, {"content": {}})
+        self.assertEqual(self.ok("create_repo", {"owner": "acme", "name": "plain"})["seeded"],
+                         ["README.md", ".tasklane.yml"])
 
     def test_get_user_gives_the_id_behind_a_login_and_only_for_people(self):
         R = self.fake.routes

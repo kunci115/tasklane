@@ -5973,7 +5973,7 @@ async fn a_new_project_is_created_registered_in_triage_and_gets_a_first_ticket()
     for bad in [
         "owner=ac%2Fme&name=app",
         "owner=acme&name=..%2Fx",
-        "owner=acme&name=app&template=rust",
+        "owner=acme&name=app&template=cobol",
         "owner=acme&name=x.git",
         "owner=&name=app",
     ] {
@@ -6024,6 +6024,29 @@ async fn a_new_project_is_created_registered_in_triage_and_gets_a_first_ticket()
             .await
             .unwrap();
     assert_eq!(audited, 1);
+}
+
+#[tokio::test]
+async fn every_template_the_new_project_page_offers_is_accepted_and_reaches_the_source() {
+    let Some(e) = env().await else { return };
+    let (_, _, page) = send(&e.app, get("/projects/new", Some(e.cookie.clone()))).await;
+    let templates = ["blank", "python", "node", "rust", "go", "php"];
+    for t in templates {
+        assert!(
+            page.contains(&format!("<option value=\"{t}\">")),
+            "the page does not offer {t}"
+        );
+    }
+    for t in templates {
+        let body = format!("csrf={}&owner=acme&name=app-{t}&template={t}", e.csrf);
+        let (st, _, ok) = send(&e.app, form("/projects/new", body, Some(e.cookie.clone()))).await;
+        assert_eq!(st, StatusCode::OK, "{t}: {ok}");
+        let made = std::fs::read_to_string(e.dir.path().join("state/created_repo.json")).unwrap();
+        assert!(
+            made.contains(&format!("\"template\": \"{t}\"")),
+            "{t}: {made}"
+        );
+    }
 }
 
 #[tokio::test]
