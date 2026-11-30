@@ -50,7 +50,7 @@ It is the orchestration layer around an agent, not another agent: a durable job 
 1. **Triage.** A read-only agent reads the issue and the code and writes a plan. Strangers' issues and anything near protected paths always wait for a person.
 2. **Develop.** After approval (or automatically for low-risk work in repositories you let it), the developer agent edits files in a throwaway git worktree. It cannot push.
 3. **Re-check.** tasklane scores the real diff with the same fixed rules. A protected path or a much bigger change than planned sends it back for approval of that exact diff.
-4. **Pull request, CI, review.** tasklane opens the PR, waits for your CI, and a second agent reviews the diff. Requested changes go back to the developer, within a retry budget.
+4. **Pull request, review, CI.** tasklane opens the PR and a second agent reviews the diff at once, so a change the reviewer sends back does not wait for a slow CI run on code that is about to change. Then it waits for your CI. Requested changes, and a red CI, go back to the developer, within a retry budget. Only a commit that was both approved and passed CI is merged.
 5. **Merge.** Only the reviewed head commit is merged, to your development branch, and only if branch rules pass on the server. Promotion to production is outside the system.
 
 ## Quickstart

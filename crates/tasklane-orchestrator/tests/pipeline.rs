@@ -42,8 +42,8 @@ async fn a_level_one_ticket_goes_all_the_way_to_merged_without_a_human() {
             "ticket.developing",
             "ticket.developed",
             "ticket.pr_opened",
-            "ticket.ci_green",
             "ticket.reviewed",
+            "ticket.ci_green",
             "ticket.merged"
         ]
     );
@@ -326,6 +326,50 @@ async fn a_reviewer_who_asks_for_changes_sends_the_ticket_back_with_the_notes() 
     drive(&w).await;
     assert_eq!(state(&w.pool, t).await, "merged");
     assert!(w.read_state("dev_calls.log").contains("please add a test"));
+    // the reviewer looks before CI: the first review comes before any CI result, and the commit
+    // the reviewer sent back never waits for CI
+    let actions = audit_actions(&w.pool, t).await;
+    let first_review = actions.iter().position(|a| a == "ticket.reviewed").unwrap();
+    let first_ci = actions.iter().position(|a| a == "ticket.ci_green").unwrap();
+    assert!(first_review < first_ci, "{actions:?}");
+    assert_eq!(
+        actions.iter().filter(|a| *a == "ticket.ci_green").count(),
+        1,
+        "CI was only looked at for the commit the reviewer approved: {actions:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_commit_is_merged_only_when_it_was_approved_and_passed_ci() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    let t = ticket(&w, "T-plain").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    // the same ticket put back to the point of the merge with only one of the two proofs
+    for (reviewed, green) in [("h1", "NULL"), ("NULL", "'h1'"), ("'other'", "'h1'")] {
+        let reviewed = if reviewed == "NULL" {
+            "NULL".to_string()
+        } else {
+            format!("'{}'", reviewed.trim_matches('\''))
+        };
+        sqlx::query(&format!(
+            "UPDATE tickets SET state = 'merge_ready', head_sha = 'h1', reviewed_head = {reviewed}, ci_green_head = {green} WHERE id = $1"
+        ))
+        .bind(t)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        w.queue.enqueue(t, "merge", 0, 0.0).await.unwrap();
+        drive(&w).await;
+        assert_eq!(
+            state(&w.pool, t).await,
+            "failed",
+            "reviewed {reviewed}, CI green {green}: not merged"
+        );
+    }
 }
 
 #[tokio::test]

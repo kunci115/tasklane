@@ -5,8 +5,8 @@ use tasklane_queue::ClaimedJob;
 use super::{sha256_hex, text_of};
 use crate::{Error, Orchestrator, RunResult};
 
-/// A read-only agent looks at the diff that CI passed. Only the exact head it
-/// reviewed can be merged afterwards.
+/// A read-only agent looks at the diff of the pull request, before CI is checked. Only the exact
+/// head it reviewed, and that CI passed, can be merged afterwards.
 pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult, Error> {
     let t = o.load_ticket(job.ticket_id).await?;
     if t.state != State::Reviewing {
@@ -24,18 +24,18 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         .head_sha
         .clone()
         .ok_or_else(|| Error::Fatal("review step without a head".into()))?;
-    // Bring the mirror up to date so the diff is exactly what CI saw.
+    // Bring the mirror up to date so the diff is exactly what is on the pull request.
     let token = o.run_token(&t, &["contents:read"]).await?;
     let url = o.repo_url(&t, Some(&token)).await?;
     o.ws.fetch_branch(&t.service, &url, &branch).await?;
     let head_now = o.ws.head(&t.service, &branch).await?;
     if head_now != reviewed_head {
         return Err(Error::Fatal(format!(
-            "the branch moved after CI ({reviewed_head} -> {head_now})"
+            "the branch moved after the pull request was opened ({reviewed_head} -> {head_now})"
         )));
     }
     let (diff, files) = o.ws.diff(&t.service, &t.base_branch(), &branch).await?;
-    // The same deterministic rules as at development time, on the diff CI actually ran.
+    // The same deterministic rules as at development time, on the diff of the pull request.
     // A diff that needs a person and was not approved as this exact diff goes back to a person.
     let chk = super::develop::check_diff(o, &t.facts, &diff, &files);
     let diff_hash = sha256_hex(&diff);
@@ -125,7 +125,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
                 &mut tx,
                 t.id,
                 State::Reviewing,
-                State::MergeReady,
+                State::CiRunning,
                 Actor::Orchestrator,
             )
             .await?;
@@ -133,8 +133,8 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
                 .bind(t.id)
                 .execute(&mut *tx)
                 .await?;
-            o.enqueue(&mut tx, t.id, "merge", 0.0).await?;
-            State::MergeReady
+            o.enqueue(&mut tx, t.id, "ci", 0.0).await?;
+            State::CiRunning
         }
         "changes" => {
             sqlx::query("UPDATE tickets SET last_error = $2 WHERE id = $1")

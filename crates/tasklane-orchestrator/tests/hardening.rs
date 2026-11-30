@@ -222,22 +222,65 @@ async fn events_about_pull_requests_and_closed_issues_create_no_ticket() {
 // ---- 7/8. re-development updates the existing pull request; approvals pick the right job ----
 
 #[test]
-fn the_job_after_an_approval_depends_on_what_was_pushed() {
-    assert_eq!(resume_kind(None, None, None, None), "develop");
+fn the_job_after_an_approval_depends_on_what_was_pushed_reviewed_and_passed_by_ci() {
+    assert_eq!(resume_kind(None, None, None, None, None, None), "develop");
     assert_eq!(
-        resume_kind(Some("b"), None, Some("h1"), None),
+        resume_kind(Some("b"), None, Some("h1"), None, None, None),
         "pr",
         "local work must be pushed first"
     );
     assert_eq!(
-        resume_kind(Some("b"), Some("7"), Some("h2"), Some("h1")),
+        resume_kind(
+            Some("b"),
+            Some("7"),
+            Some("h2"),
+            Some("h1"),
+            Some("h1"),
+            Some("h1")
+        ),
         "pr",
         "a re-developed head is not what is on the pull request"
     );
     assert_eq!(
-        resume_kind(Some("b"), Some("7"), Some("h1"), Some("h1")),
+        resume_kind(Some("b"), Some("7"), Some("h1"), Some("h1"), None, None),
+        "pr",
+        "a head nobody approved goes through review and CI again"
+    );
+    assert_eq!(
+        resume_kind(
+            Some("b"),
+            Some("7"),
+            Some("h1"),
+            Some("h1"),
+            Some("h1"),
+            None
+        ),
+        "ci",
+        "approved but not yet passed by CI: CI is looked at first"
+    );
+    assert_eq!(
+        resume_kind(
+            Some("b"),
+            Some("7"),
+            Some("h1"),
+            Some("h1"),
+            Some("h1"),
+            Some("h0")
+        ),
+        "ci",
+        "CI passed another commit"
+    );
+    assert_eq!(
+        resume_kind(
+            Some("b"),
+            Some("7"),
+            Some("h1"),
+            Some("h1"),
+            Some("h1"),
+            Some("h1")
+        ),
         "merge",
-        "only a pushed, unchanged head is merged"
+        "only a pushed, approved, unchanged head that passed CI is merged"
     );
 }
 
@@ -701,8 +744,29 @@ async fn a_retry_never_merges_a_head_the_reviewer_did_not_approve() {
         count(&w.pool, "SELECT count(*) FROM jobs WHERE kind = 'pr'").await,
         1
     );
-    // a head the reviewer did approve may be merged again
-    sqlx::query("UPDATE tickets SET state = 'failed', reviewed_head = 'h1' WHERE id = $1")
+    // a head the reviewer approved but CI has not passed is looked at by CI first
+    sqlx::query("UPDATE tickets SET state = 'failed', reviewed_head = 'h1', ci_green_head = NULL WHERE id = $1")
+        .bind(t)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM jobs")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    retry_or_close(&w.pool, t, &console("boss"), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&w.pool, "SELECT count(*) FROM jobs WHERE kind = 'merge'").await,
+        0
+    );
+    assert_eq!(
+        count(&w.pool, "SELECT count(*) FROM jobs WHERE kind = 'ci'").await,
+        1
+    );
+    // a head both approved and passed by CI may be merged again
+    sqlx::query("UPDATE tickets SET state = 'failed', reviewed_head = 'h1', ci_green_head = 'h1' WHERE id = $1")
         .bind(t)
         .execute(&w.pool)
         .await

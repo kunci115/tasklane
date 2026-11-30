@@ -124,11 +124,12 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         &mut tx,
         t.id,
         State::PrOpen,
-        State::CiRunning,
+        State::Reviewing,
         Actor::Runner,
     )
     .await?;
-    sqlx::query("UPDATE tickets SET pr_ref = $2, pushed_head = head_sha, superseded_pr = NULL WHERE id = $1")
+    // a new head has been neither reviewed nor passed by CI yet
+    sqlx::query("UPDATE tickets SET pr_ref = $2, pushed_head = head_sha, reviewed_head = NULL, ci_green_head = NULL, superseded_pr = NULL WHERE id = $1")
         .bind(t.id)
         .bind(&pr_ref)
         .execute(&mut *tx)
@@ -140,14 +141,14 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         json!({"pr": pr_ref, "branch": branch, "base": t.base_branch(), "replaces": superseded}),
     )
     .await?;
-    o.enqueue(&mut tx, t.id, "ci", o.cfg.ci_poll_secs).await?;
+    o.enqueue(&mut tx, t.id, "review", 0.0).await?;
     o.finish_job(&mut tx, job).await?;
     tx.commit().await?;
     o.say(
         &t,
         &match left_open {
-            None => format!("Opened pull request {pr_ref}. Waiting for CI."),
-            Some(old) => format!("Opened pull request {pr_ref}. Waiting for CI. It replaces pull request {old}, which I could not close: please close that one by hand."),
+            None => format!("Opened pull request {pr_ref}. The reviewer looks at it first, then CI is checked."),
+            Some(old) => format!("Opened pull request {pr_ref}. The reviewer looks at it first, then CI is checked. It replaces pull request {old}, which I could not close: please close that one by hand."),
         },
     )
     .await;

@@ -9,8 +9,8 @@ Set on the **Repositories** page, one repository at a time. New repositories sta
 | Mode | What tasklane does | When a person is needed |
 |---|---|---|
 | `watch` | Nothing. Issues are ignored. | Never (it is off). |
-| `triage` | Reads the issue and the code and posts a plan, then **waits**. Once a person approves that plan, the agent writes the change and it goes on through CI, review and merge. An approval never changes the mode, so the next ticket asks again. | Always: every ticket waits for approval of its plan. |
-| `full` | Plans, writes the change, opens the pull request, runs CI, has a second agent review, and **merges to your development branch by itself**. | Only when something fails, or when the repository chose to be asked about risk (below). |
+| `triage` | Reads the issue and the code and posts a plan, then **waits**. Once a person approves that plan, the agent writes the change and it goes on through review, CI and merge. An approval never changes the mode, so the next ticket asks again. | Always: every ticket waits for approval of its plan. |
+| `full` | Plans, writes the change, opens the pull request, has a second agent review it, checks CI, and **merges to your development branch by itself**. | Only when something fails, or when the repository chose to be asked about risk (below). |
 
 ## When a ticket runs on its own (the autonomous path)
 

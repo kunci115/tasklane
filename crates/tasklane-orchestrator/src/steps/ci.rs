@@ -4,10 +4,25 @@ use tasklane_queue::ClaimedJob;
 
 use crate::{Error, Orchestrator, RunResult};
 
-/// Looks at the pull request's checks. Pending: look again later. Green: on to
-/// review. Red: back to development once, then a person takes over.
+/// Looks at the pull request's checks, after the reviewer approved it. Pending: look again later.
+/// Green: on to the merge (or back to review if the head is not the one that was reviewed). Red:
+/// back to development once, then a person takes over.
 pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult, Error> {
-    let t = o.load_ticket(job.ticket_id).await?;
+    let mut t = o.load_ticket(job.ticket_id).await?;
+    if t.state == State::Queued {
+        // a person approved the change after the review stage: CI is checked before the merge
+        let mut tx = o.begin(job).await?;
+        o.set_state(
+            &mut tx,
+            t.id,
+            State::Queued,
+            State::CiRunning,
+            Actor::Orchestrator,
+        )
+        .await?;
+        tx.commit().await?;
+        t.state = State::CiRunning;
+    }
     if t.state != State::CiRunning {
         return Err(Error::WrongState {
             ticket_id: t.id,
@@ -63,29 +78,42 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             if head.is_empty() {
                 return Err(Error::BadOutput("get_checks without head_sha".into()));
             }
+            // The reviewer looked at the pull request before CI. If the head CI passed is that one it
+            // can be merged; if it moved, the new head is reviewed first.
+            let reviewed: Option<String> =
+                sqlx::query_scalar("SELECT reviewed_head FROM tickets WHERE id = $1")
+                    .bind(t.id)
+                    .fetch_one(&o.pool)
+                    .await?;
+            let (to, next) = if reviewed.as_deref() == Some(head.as_str()) {
+                (State::MergeReady, "merge")
+            } else {
+                (State::Reviewing, "review")
+            };
             let mut tx = o.begin(job).await?;
-            o.set_state(
+            o.set_state(&mut tx, t.id, State::CiRunning, to, Actor::Orchestrator)
+                .await?;
+            // a green run clears the count of red ones: a return from review gets its own tries
+            sqlx::query(
+                "UPDATE tickets SET head_sha = $2, ci_green_head = $2, ci_runs = 0 WHERE id = $1",
+            )
+            .bind(t.id)
+            .bind(&head)
+            .execute(&mut *tx)
+            .await?;
+            o.audit(
                 &mut tx,
                 t.id,
-                State::CiRunning,
-                State::Reviewing,
-                Actor::Orchestrator,
+                "ticket.ci_green",
+                json!({"head": head, "reviewed": to == State::MergeReady}),
             )
             .await?;
-            // a green run clears the count of red ones: a return from review gets its own tries
-            sqlx::query("UPDATE tickets SET head_sha = $2, ci_runs = 0 WHERE id = $1")
-                .bind(t.id)
-                .bind(&head)
-                .execute(&mut *tx)
-                .await?;
-            o.audit(&mut tx, t.id, "ticket.ci_green", json!({"head": head}))
-                .await?;
-            o.enqueue(&mut tx, t.id, "review", 0.0).await?;
+            o.enqueue(&mut tx, t.id, next, 0.0).await?;
             o.finish_job(&mut tx, job).await?;
             tx.commit().await?;
             Ok(RunResult::Moved {
                 ticket_id: t.id,
-                to: State::Reviewing,
+                to,
             })
         }
         _ => {

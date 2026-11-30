@@ -103,11 +103,31 @@ pub async fn decide(
     let (to, kind) = match decision {
         Decision::Reject => (State::ClosedRejected, None),
         Decision::Approve => {
+            // A person approving the exact diff of a pull request that is already open counts as its
+            // review; CI is then looked at (or, if it already passed on this head, the merge goes on).
+            let on_the_pull_request =
+                pr_ref.is_some() && head_sha.is_some() && head_sha == pushed_head;
+            let (reviewed, green): (Option<String>, Option<String>) = if on_the_pull_request {
+                sqlx::query_as("SELECT head_sha, ci_green_head FROM tickets WHERE id = $1")
+                    .bind(ticket_id)
+                    .fetch_one(&mut *tx)
+                    .await?
+            } else {
+                (None, None)
+            };
+            if reviewed.is_some() {
+                sqlx::query("UPDATE tickets SET reviewed_head = head_sha WHERE id = $1")
+                    .bind(ticket_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             let kind = resume_kind(
                 branch.as_deref(),
                 pr_ref.as_deref(),
                 head_sha.as_deref(),
                 pushed_head.as_deref(),
+                reviewed.as_deref(),
+                green.as_deref(),
             );
             (State::Queued, Some(kind))
         }
@@ -147,14 +167,21 @@ pub async fn decide(
 
 /// Which job continues the work after an approval or a retry. Work that exists
 /// only locally must be pushed first; only a pushed, unchanged head can be merged.
+///
+/// A head on the pull request that was approved and passed CI goes on to the merge; one that was
+/// approved but not yet passed by CI goes to CI; anything else is pushed or developed again.
 pub fn resume_kind(
     branch: Option<&str>,
     pr_ref: Option<&str>,
     head: Option<&str>,
     pushed: Option<&str>,
+    reviewed: Option<&str>,
+    green: Option<&str>,
 ) -> &'static str {
+    let on_pr = head.is_some() && head == pushed;
     match (branch, pr_ref) {
-        (_, Some(_)) if head.is_some() && head == pushed => "merge",
+        (_, Some(_)) if on_pr && head == reviewed && head == green => "merge",
+        (_, Some(_)) if on_pr && head == reviewed => "ci",
         (Some(_), _) => "pr",
         _ => "develop",
     }
@@ -228,17 +255,18 @@ pub async fn retry_or_close(
             "develop"
         } else {
             // A retry never skips the review: only a head a reviewer approved may go straight to merge.
-            let reviewed: Option<String> =
-                sqlx::query_scalar("SELECT reviewed_head FROM tickets WHERE id = $1")
+            let (reviewed, green): (Option<String>, Option<String>) =
+                sqlx::query_as("SELECT reviewed_head, ci_green_head FROM tickets WHERE id = $1")
                     .bind(ticket_id)
                     .fetch_one(&mut *tx)
                     .await?;
-            let head = head.filter(|h| reviewed.as_deref() == Some(h.as_str()));
             resume_kind(
                 branch.as_deref(),
                 pr_ref.as_deref(),
                 head.as_deref(),
                 pushed.as_deref(),
+                reviewed.as_deref(),
+                green.as_deref(),
             )
         };
         sqlx::query("INSERT INTO jobs (ticket_id, kind) VALUES ($1, $2)")

@@ -128,6 +128,13 @@ const EDGES: &[(State, State, &[Actor])] = &[
     (Rescoring, PrOpen, &[Runner]),
     (Rescoring, AwaitingApproval, &[Runner]),
     (PrOpen, CiRunning, &[Runner]),
+    // The reviewer looks at the pull request first and CI comes after it: a change the reviewer
+    // sends back does not wait for a CI run on code that is about to change.
+    (PrOpen, Reviewing, &[Runner]),
+    (Reviewing, CiRunning, &[Orchestrator]),
+    (CiRunning, MergeReady, &[Orchestrator]),
+    // approved by a person after the review stage: CI is looked at before the merge
+    (Queued, CiRunning, &[Orchestrator]),
     (CiRunning, Reviewing, &[Orchestrator]),
     (CiRunning, Developing, &[Orchestrator]),
     (CiRunning, Failed, &[Orchestrator]),
@@ -214,9 +221,9 @@ mod tests {
             (Queued, Developing, Orchestrator),
             (Developing, Rescoring, Orchestrator),
             (Rescoring, PrOpen, Runner),
-            (PrOpen, CiRunning, Runner),
-            (CiRunning, Reviewing, Orchestrator),
-            (Reviewing, MergeReady, Orchestrator),
+            (PrOpen, Reviewing, Runner),
+            (Reviewing, CiRunning, Orchestrator),
+            (CiRunning, MergeReady, Orchestrator),
             (MergeReady, Merged, Runner),
             (Merged, ClosedDone, Approver),
         ];
@@ -251,7 +258,8 @@ mod tests {
 
     #[test]
     fn agents_and_runners_cannot_skip_review_or_merge() {
-        assert!(transition(CiRunning, MergeReady, Orchestrator).is_err());
+        assert!(transition(PrOpen, MergeReady, Orchestrator).is_err());
+        assert!(transition(Reviewing, MergeReady, Runner).is_err());
         assert!(transition(Reviewing, Merged, Runner).is_err());
         assert!(transition(Developing, PrOpen, Orchestrator).is_err());
     }

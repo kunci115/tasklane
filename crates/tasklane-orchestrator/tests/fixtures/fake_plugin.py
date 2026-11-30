@@ -378,7 +378,15 @@ def handle(op, params):
             open(os.path.join(STATE, "merged"), "w").write(params["token"])
             return {"merged": True, "sha": "abc"}
         branch = open(os.path.join(STATE, "pr_branch")).read()
-        if once("head_moves") or remote_head(params["service"], branch) != params["expected_head_sha"]:
+        if once("head_moves"):
+            # somebody pushes to the branch: the head really moves, to a commit with the same files
+            git = ["git", f"--git-dir={REMOTE}/{params['service']}.git"]
+            head = remote_head(params["service"], branch)
+            env = dict(os.environ, GIT_AUTHOR_NAME="x", GIT_AUTHOR_EMAIL="x@x", GIT_COMMITTER_NAME="x", GIT_COMMITTER_EMAIL="x@x")
+            new = subprocess.run(git + ["commit-tree", head + "^{tree}", "-p", head, "-m", "moved"], capture_output=True, text=True, env=env).stdout.strip()
+            subprocess.run(git + ["update-ref", f"refs/heads/{branch}", new], capture_output=True)
+            return {"merged": False, "reason": "head_moved"}
+        if remote_head(params["service"], branch) != params["expected_head_sha"]:
             return {"merged": False, "reason": "head_moved"}
         open(os.path.join(STATE, "merged"), "w").write(params["token"])
         return {"merged": True, "sha": "abc"}

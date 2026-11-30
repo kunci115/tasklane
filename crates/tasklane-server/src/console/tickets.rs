@@ -404,8 +404,8 @@ fn stepper(state: &str, has_branch: bool, has_pr: bool, has_head: bool) -> Strin
         "Approval",
         "Develop",
         "Pull request",
-        "CI",
         "Review",
+        "CI",
         "Merged",
     ];
     // (index of the current step, how it stands)
@@ -415,12 +415,12 @@ fn stepper(state: &str, has_branch: bool, has_pr: bool, has_head: bool) -> Strin
         "awaiting_approval" => (1, "stop"),
         "queued" | "developing" | "rescoring" => (2, "now"),
         "pr_open" => (3, "now"),
-        "ci_running" => (4, "now"),
-        "reviewing" | "merge_ready" => (5, "now"),
+        "reviewing" => (4, "now"),
+        "ci_running" | "merge_ready" => (5, "now"),
         "merged" => (7, "done"),
         "failed" => (
             if has_pr && has_head {
-                4
+                5
             } else if has_branch {
                 3
             } else {

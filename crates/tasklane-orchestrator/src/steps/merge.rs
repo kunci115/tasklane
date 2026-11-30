@@ -23,6 +23,17 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         .head_sha
         .clone()
         .ok_or_else(|| Error::Fatal("merge step without a reviewed head".into()))?;
+    // Only a commit that a reviewer (or a person) approved and that CI passed is merged.
+    let (reviewed, green): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT reviewed_head, ci_green_head FROM tickets WHERE id = $1")
+            .bind(t.id)
+            .fetch_one(&o.pool)
+            .await?;
+    if reviewed.as_deref() != Some(head.as_str()) || green.as_deref() != Some(head.as_str()) {
+        return Err(Error::Fatal(format!(
+            "commit {head} is not both approved by a reviewer and passed by CI, so it is not merged"
+        )));
+    }
     let token = o
         .run_token(&t, &["contents:write", "pull_requests:write"])
         .await?;
@@ -110,7 +121,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             "the merge was refused three times ({reason}); a check that tasklane cannot see may be required, or the branch keeps changing"
         )));
     } else if reason == "head_moved" || reason == "checks_failing" {
-        // Something changed under us: look at CI again for the new head, then review again.
+        // Something changed under us: look at CI again; a new head is reviewed again before it is merged.
         o.set_state(
             &mut tx,
             t.id,
