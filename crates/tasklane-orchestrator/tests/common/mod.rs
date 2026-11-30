@@ -138,7 +138,7 @@ pub async fn world(pool: PgPool, tweak: impl FnOnce(&mut Config)) -> World {
         cfg,
     );
     sqlx::query(
-        "INSERT INTO services (kind, source, external_id, mode, facts) VALUES ('repo','test','org/repo','full', $1)",
+        "INSERT INTO services (kind, source, external_id, mode, facts, agent_profile) VALUES ('repo','test','org/repo','full', $1, '{\"ask_on_risk\": true}')",
     )
     .bind(serde_json::json!({"default_branch": "main", "protected_paths": [".github/workflows/"]}))
     .execute(&pool)

@@ -184,6 +184,25 @@ pub(crate) struct Ticket {
 }
 
 impl Ticket {
+    /// Whether this ticket runs with no person asked: the repository is in `full` mode, does not
+    /// say `always_ask` and has not chosen to be asked about risk. Then the risk level, the author, protected paths, the size of the diff and
+    /// the reviewer's doubts are recorded but never hold the ticket back; only a failure does.
+    pub fn unattended(&self) -> bool {
+        self.mode == "full"
+            && self.overrides.get("always_ask").and_then(Value::as_bool) != Some(true)
+            && !self.asks_on_risk()
+    }
+
+    /// The repository chose to be asked about risky tickets even in `full` mode (the careful setting
+    /// in its Settings): a high level, a stranger as the author, a protected path, a big diff or a
+    /// doubtful reviewer then wait for a person.
+    pub fn asks_on_risk(&self) -> bool {
+        self.agent_profile
+            .get("ask_on_risk")
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
     /// Where pull requests go: the branch set for this repository in the console, else its default branch.
     pub fn base_branch(&self) -> String {
         if let Some(b) = self.stored_base.as_deref().filter(|b| !b.is_empty()) {

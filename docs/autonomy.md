@@ -10,37 +10,27 @@ Set on the **Repositories** page, one repository at a time. New repositories sta
 |---|---|---|
 | `watch` | Nothing. Issues are ignored. | Never (it is off). |
 | `triage` | Reads the issue and the code and posts a plan, then **waits**. Once a person approves that plan, the agent writes the change and it goes on through CI, review and merge. An approval never changes the mode, so the next ticket asks again. | Always: every ticket waits for approval of its plan. |
-| `full` | Plans, writes the change, opens the pull request, runs CI, has a second agent review, and **merges to your development branch by itself**. | Only when one of the rules below says so. |
+| `full` | Plans, writes the change, opens the pull request, runs CI, has a second agent review, and **merges to your development branch by itself**. | Only when something fails, or when the repository chose to be asked about risk (below). |
 
 ## When a ticket runs on its own (the autonomous path)
 
-In a `full` repository a ticket goes from issue to merge with nobody pressing anything only if **all** of these hold:
+In a `full` repository a ticket goes from issue to merge with nobody pressing anything. The risk level, who wrote the issue, the paths the change touches and the size of the change are still worked out and written down on the ticket (so you can see them), but **they do not hold the ticket back**. What does stop it is a failure:
 
-1. The issue's author is a collaborator, member or owner of the repository (or tasklane itself).
-2. No risk rule matched the text, so the level is **L1**.
-3. The change touches no protected path and is not larger than the limits (below).
-4. Your CI is green on the exact commit, with no failed checks.
-5. The reviewer agent approves that commit.
-6. The repository's branch rules pass on the server.
+1. CI is red on the exact commit after the allowed number of tries.
+2. The reviewer agent keeps asking for changes. A reviewer who is merely unsure and would like a person to decide is treated the same way: the work goes back to the developer with that note, and nobody is asked.
+3. The developer fails, changes nothing when sent back, or the ticket runs out of its token budget.
+4. The repository's branch rules refuse the merge on the server.
 
-Then tasklane merges **only the reviewed commit** into the development branch. Production is never touched; promoting it is yours.
+Then the ticket is `failed` and a person can retry or close it. tasklane merges **only the reviewed commit** into the development branch. Production is never touched; promoting it is yours.
 
-## When a person is needed (escalation)
+## When a person is needed
 
-| Trigger | What happens | Who can approve |
+| Situation | What happens | Who can approve |
 |---|---|---|
-| The ticket text mentions a database migration, login or permissions, deploy or infrastructure, message templates, or security or an outage | Level **L2** | team approver or owner |
-| The text mentions secrets or credentials, payments or refunds, deleting or altering data, or personal data | Level **L3** | owner only |
-| The model thinks the risk is higher than the rules | The level is raised to the model's | as above |
-| The issue's author is a stranger (not a collaborator) | Always waits for a person, whatever the level | team approver or owner |
-| The finished change touches a protected path (CI and deploy config, Dockerfiles and compose files, `migrations/`, `.env`, key files such as `.pem`, `CODEOWNERS`, and the paths you add) | Back to approval, **for that exact diff** | team approver or owner |
-| The change is bigger than planned: more than 800 changed lines or 200 KB (lower with `max_diff_lines`) | Back to approval for that exact diff | team approver or owner |
-| The reviewer agent answers "escalate" | Waits for a person | team approver or owner |
-| The repository is in `triage` mode, or its `.tasklane.yml` says `always_ask: true` | Every ticket waits | team approver or owner |
-| The ticket text changes after approval and now matches a risk rule | Scored again; asks again if needed | as above |
-| A collaborator comments or asks for changes on the pull request | The developer works on it again (their words are given as feedback), then the change is re-scored, goes through CI and review again, and asks a person if it now touches a protected path | as above |
-
-Level rules are a **floor**. The model may raise a level and never lowers it. Matching is a case-insensitive text search, so it errs on the side of asking.
+| The repository is in `triage` mode | Every ticket waits for approval of its plan, and a change that touches a protected path or is very big waits again for that exact diff | team approver or owner |
+| `.tasklane.yml` in the repository says `always_ask: true` | Every ticket waits, in any mode | team approver or owner |
+| The ticket was made from a security alert | A person always decides | team approver or owner |
+| **Ask a person about risky tickets** is ticked in the repository's Settings (careful setting, off by default) | In `full` mode: a ticket whose text matches a risk rule (L2: database migration, login or permissions, deploy or infrastructure, message templates, security or an outage; L3, owner only: secrets, payments, deleting or altering data, personal data), whose author is not a collaborator, whose change touches a protected path (CI and deploy config, Dockerfiles and compose files, `migrations/`, `.env`, key files, `CODEOWNERS` and the paths you add), is bigger than 800 changed lines or 200 KB, or on which the reviewer answers "escalate" waits for a person, for that exact plan or diff | L2 team approver or owner, L3 owner |
 
 An approval is bound to a **hash of the exact plan or diff** it was given for. If anything changes, the approval no longer applies and a person is asked again. Only a person pressing a button counts: **a timer, a comment, or typing "ok" never approves anything.**
 
@@ -60,10 +50,11 @@ A retry never skips review: only a commit a reviewer approved can go straight to
 
 | You want | Do this |
 |---|---|
-| Everything on its own for safe repositories | Mode `full` on those repositories |
+| Everything on its own, a person only when something fails | Mode `full` (the default behaviour of `full`) |
+| Mostly on its own, but ask about risky tickets | Mode `full` and tick **Ask a person about risky tickets** in the repository's Settings |
 | Always ask a person | Mode `triage`, or `always_ask: true` in `.tasklane.yml` |
-| More protected areas | Add paths in the console, or `protected_paths` in `.tasklane.yml` |
-| Smaller changes only | `max_diff_lines` in `.tasklane.yml` |
+| More protected areas (matter in `triage` mode, or in `full` with the careful setting) | Add paths in the console, or `protected_paths` in `.tasklane.yml` |
+| Smaller changes only (same) | `max_diff_lines` in `.tasklane.yml` |
 | A hard stop | Mode `watch`, or **Pause all work** in the console |
 | Limit cost | `TASKLANE_MAX_TOKENS_PER_TICKET`, and `TASKLANE_MAX_DEV` for parallel runs |
 

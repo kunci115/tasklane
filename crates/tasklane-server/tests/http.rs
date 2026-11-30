@@ -4390,3 +4390,46 @@ async fn the_audit_log_can_be_read_by_a_siem_in_a_chain_with_secrets_removed() {
         StatusCode::UNPROCESSABLE_ENTITY
     );
 }
+
+#[tokio::test]
+async fn being_asked_about_risk_is_a_per_repository_choice_that_is_off_by_default() {
+    let Some(e) = env().await else { return };
+    let id: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let url = format!("/services/{id}/profile");
+    let read = || async {
+        sqlx::query_scalar::<_, Option<bool>>(
+            "SELECT (agent_profile->>'ask_on_risk')::boolean FROM services WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap()
+    };
+    let base = format!(
+        "csrf={}&system=&test_command=&preview_command=&preview_port=&target_branch=&branch_pattern=",
+        e.csrf
+    );
+    let (st, _, _) = send(&e.app, form(&url, base.clone(), Some(e.cookie.clone()))).await;
+    assert!(st.is_redirection());
+    assert_eq!(read().await, Some(false), "unticked means hands off");
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &url,
+            format!("{base}&ask_on_risk=on"),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert!(st.is_redirection());
+    assert_eq!(read().await, Some(true));
+    let (_, _, page) = send(&e.app, get("/services", Some(e.cookie.clone()))).await;
+    assert!(
+        page.contains("Ask a person about risky tickets")
+            && page.contains("name=\"ask_on_risk\" value=\"on\" checked"),
+        "the choice is shown, ticked"
+    );
+}

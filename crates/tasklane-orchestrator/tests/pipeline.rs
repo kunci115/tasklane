@@ -1446,3 +1446,84 @@ async fn a_failed_check_that_says_nothing_still_reaches_the_developer_and_the_pe
         "the person is told what to grant: {err}"
     );
 }
+
+// ---- full mode with nobody asked ----
+
+/// The repository as a person sets it up for a hands-off run: full mode, no careful setting.
+async fn hands_off(w: &World) {
+    sqlx::query("UPDATE services SET agent_profile = '{}'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn full_mode_runs_a_risky_ticket_to_the_merge_with_no_person_asked() {
+    for (reference, what) in [
+        ("T-l3", "a text that matches a level three rule"),
+        (
+            "T-stranger",
+            "an issue from someone who is not a collaborator",
+        ),
+        ("T-protected", "a change to a protected path"),
+        ("T-big", "a very big change"),
+    ] {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let w = world(pool, |_| {}).await;
+        hands_off(&w).await;
+        let t = ticket(&w, reference).await;
+        drive(&w).await;
+        assert_eq!(state(&w.pool, t).await, "merged", "{what}");
+        assert_eq!(
+            count(&w.pool, "SELECT count(*) FROM approvals").await,
+            0,
+            "{what}: nobody approved anything"
+        );
+    }
+}
+
+#[tokio::test]
+async fn full_mode_sends_a_doubtful_reviewer_back_to_the_developer_instead_of_asking() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    w.arm("escalate");
+    let t = ticket(&w, "T-escalate").await;
+    drive(&w).await;
+    assert_ne!(
+        state(&w.pool, t).await,
+        "awaiting_approval",
+        "no person is asked in a hands-off repository"
+    );
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM approvals").await, 0);
+}
+
+#[tokio::test]
+async fn a_repository_that_asks_about_risk_or_always_asks_still_waits_in_full_mode() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    std::fs::write(
+        w.state_dir().join("overrides.json"),
+        r#"{"always_ask": true}"#,
+    )
+    .unwrap();
+    let t = ticket(&w, "T-plain").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "awaiting_approval");
+
+    let w = world(test_pool().await.unwrap(), |_| {}).await;
+    sqlx::query("UPDATE services SET agent_profile = '{\"ask_on_risk\": true}'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let t = ticket(&w, "T-protected").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "awaiting_approval");
+}

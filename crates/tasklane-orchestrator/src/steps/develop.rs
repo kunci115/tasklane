@@ -172,7 +172,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         .unwrap_or("");
     let (text_floor, text_why) =
         floor_from_text(&format!("{title}\n{body}\n{comment_text}\n{pr_words}"));
-    if text_floor.needs_human() && t.level.is_none_or(|l| text_floor > l) {
+    if !t.unattended() && text_floor.needs_human() && t.level.is_none_or(|l| text_floor > l) {
         let level = text_floor.max(t.level.unwrap_or(Level::L1));
         let mut tx = o.begin(job).await?;
         o.set_state(
@@ -350,7 +350,8 @@ The agent said: {said}"
     // is approved as that exact diff, whatever was approved before.
     let chk = check_diff(o, &t.facts, &diff, &files);
     let diff_hash = sha256_hex(&diff);
-    let ask = chk.needs_person && t.plan_hash.as_deref() != Some(diff_hash.as_str());
+    let ask =
+        chk.needs_person && !t.unattended() && t.plan_hash.as_deref() != Some(diff_hash.as_str());
     let level = if chk.needs_person {
         t.level.unwrap_or(Level::L2).max(Level::L2)
     } else {

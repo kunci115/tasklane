@@ -113,7 +113,11 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     let level = Level::with_model_suggestion(floor, suggestion);
     let to = if !out.questions.is_empty() {
         State::NeedsInfo
-    } else if level.needs_human() || t.mode != "full" || untrusted || always_ask || alert_asks {
+    } else if t.mode != "full"
+        || always_ask
+        || alert_asks
+        || (t.asks_on_risk() && (level.needs_human() || untrusted))
+    {
         State::AwaitingApproval
     } else {
         State::Queued

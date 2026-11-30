@@ -39,7 +39,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     // A diff that needs a person and was not approved as this exact diff goes back to a person.
     let chk = super::develop::check_diff(o, &t.facts, &diff, &files);
     let diff_hash = sha256_hex(&diff);
-    if chk.needs_person && t.plan_hash.as_deref() != Some(diff_hash.as_str()) {
+    if chk.needs_person && !t.unattended() && t.plan_hash.as_deref() != Some(diff_hash.as_str()) {
         let level = t.level.unwrap_or(Level::L2).max(Level::L2);
         let mut tx = o.begin(job).await?;
         o.set_state(
@@ -109,7 +109,14 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let notes = text_of(&out, "notes");
+    let mut notes = text_of(&out, "notes");
+    // Nobody is asked in full mode: a reviewer who wants a person to decide sends the work back instead.
+    let verdict = if verdict == "escalate" && t.unattended() {
+        notes = format!("The reviewer was unsure and no person is asked in this repository, so please address this: {notes}");
+        "changes".to_string()
+    } else {
+        verdict
+    };
 
     let mut tx = o.begin(job).await?;
     let to = match verdict.as_str() {
