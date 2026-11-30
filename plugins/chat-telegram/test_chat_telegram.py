@@ -152,6 +152,16 @@ class Telegram(unittest.TestCase):
         self.assertEqual(e["kind"], "message")  # addressed to another bot
         self.assertEqual((f["command"], f["args"]), ("start", "payload"))
 
+    def test_report_is_a_command_so_an_owner_gets_the_weekly_numbers(self):
+        # The chat bridge answers `/report` only as a `command` event; as a plain message the owner got the inbox.
+        self.srv.updates = [msg(1, "/report"), msg(2, "/report@tl_bot"), msg(3, "/reports"),
+                            msg(4, "/report@other_bot")]
+        a, b, c, d = self.events()
+        self.assertEqual((a["kind"], a["command"], a["args"]), ("command", "report", ""))
+        self.assertEqual((b["kind"], b["command"]), ("command", "report"))
+        self.assertEqual(c["kind"], "message")  # not the command /report
+        self.assertEqual(d["kind"], "message")  # addressed to another bot
+
     def test_callback_query_and_answer(self):
         self.srv.updates = [{"update_id": 5, "callback_query": {
             "id": "cbq1", "from": {"id": 42, "first_name": "Bob"}, "data": "approve:12",

@@ -31,7 +31,7 @@ MAX_TEXT = 4096          # Telegram limit, in UTF-16 code units
 MAX_CALLBACK_BYTES = 64
 MAX_POLL_SECS = 50
 ALLOWED_UPDATES = ["message", "callback_query", "my_chat_member", "chat_member"]
-COMMAND_RE = re.compile(r"^/(ask|task|start|help|id)(?:@(\w+))?(?:\s+(.*))?$", re.S)
+COMMAND_RE = re.compile(r"^/(ask|task|start|help|id|report)(?:@(\w+))?(?:\s+(.*))?$", re.S)
 GONE = ("left", "kicked")
 
 START_TIME = time.time()
