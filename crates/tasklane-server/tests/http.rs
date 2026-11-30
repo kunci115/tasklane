@@ -2758,6 +2758,28 @@ async fn metrics_tell_first_try_merges_from_ones_that_needed_another_round() {
 }
 
 #[tokio::test]
+async fn a_pipeline_column_scrolls_inside_and_links_to_the_rest_when_it_is_long() {
+    let Some(e) = env().await else { return };
+    for i in 0..43 {
+        seed_ticket(
+            &e,
+            &format!("{}", 900 + i),
+            &format!("Waiting {i}"),
+            "triaged",
+            1,
+        )
+        .await;
+    }
+    let (_, _, page) = send(&e.app, get("/", Some(e.cookie.clone()))).await;
+    assert!(page.contains("class=\"cards\""), "{page}");
+    // newest first: the 40 newest are listed, the 3 oldest are behind the link
+    assert!(page.contains(">Waiting 42<"), "{page}");
+    assert!(!page.contains(">Waiting 0<"), "{page}");
+    assert!(page.contains("+3 more, see all tickets"), "{page}");
+    assert!(page.contains("href=\"/tickets\""), "{page}");
+}
+
+#[tokio::test]
 async fn the_health_page_has_a_results_card_that_counts_only_the_last_thirty_days() {
     let Some(e) = env().await else { return };
     let (_, _, page) = send(&e.app, get("/health", Some(e.cookie.clone()))).await;

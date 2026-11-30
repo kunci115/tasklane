@@ -139,6 +139,12 @@ td.nw,th.nw{white-space:nowrap}
 /* board */
 .board{display:grid;grid-template-columns:repeat(5,minmax(215px,1fr));gap:.9rem;align-items:start;overflow-x:auto;padding-bottom:.4rem}
 .col{background:rgba(255,255,255,.018);border:1px solid var(--line);border-radius:var(--radius);padding:.75rem;min-height:9rem}
+.board .col{display:flex;flex-direction:column;max-height:min(24rem,56vh)}
+.board .col .cards{overflow-y:auto;min-height:0;margin:0 -.25rem;padding:0 .25rem;scrollbar-width:thin}
+.board .tcard{padding:.5rem .7rem .5rem .85rem;margin-bottom:.4rem}
+.board .tcard .t{-webkit-line-clamp:1;margin-bottom:.3rem;font-size:.88rem}
+.board .more{display:block;text-align:center;color:var(--faint);font-size:.78rem;padding:.4rem 0}
+.board .col .empty{padding:1.1rem .6rem}
 .col h3{display:flex;align-items:center;gap:.45rem;margin:.1rem .25rem .7rem}
 .col h3 .count{margin-left:auto;background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:.12rem .5rem;font-size:.68rem;color:var(--ink);letter-spacing:.02em}
 .col.you{border-color:rgba(251,191,36,.34);background:radial-gradient(260px 140px at 0 0,rgba(251,191,36,.10),transparent 70%),rgba(255,255,255,.018)}

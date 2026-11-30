@@ -163,16 +163,18 @@ pub async fn live(st: &AppState) -> String {
             if items.is_empty() {
                 c.push_str(&format!("<div class=\"empty\">{}</div>", empty_text));
             }
+            // the column keeps one height and scrolls inside, so more tickets never push the page down
+            c.push_str("<div class=\"cards\">");
             for t in items.iter().take(limit) {
                 c.push_str(&tcard(t));
             }
             if items.len() > limit {
                 c.push_str(&format!(
-                    "<div class=\"empty small\">+{} more</div>",
+                    "<a class=\"more\" href=\"/tickets\">+{} more, see all tickets</a>",
                     items.len() - limit
                 ));
             }
-            c.push_str("</div>");
+            c.push_str("</div></div>");
             c
         };
     let intake: Vec<&T> = tickets
@@ -194,15 +196,15 @@ pub async fn live(st: &AppState) -> String {
         })
         .collect();
     h.push_str("<h2>Pipeline</h2><div class=\"board\">");
-    h.push_str(&col("New", "list", "", &intake, 6, "No new tickets"));
-    h.push_str(&col("Needs you", "shield", "you", &you, 6, "All clear"));
-    h.push_str(&col("Working", "zap", "", &planned, 6, "Idle"));
+    h.push_str(&col("New", "list", "", &intake, 40, "No new tickets"));
+    h.push_str(&col("Needs you", "shield", "you", &you, 40, "All clear"));
+    h.push_str(&col("Working", "zap", "", &planned, 40, "Idle"));
     h.push_str(&col(
         "Checking",
         "eye",
         "",
         &checking,
-        6,
+        40,
         "Nothing in review",
     ));
     h.push_str(&col(
@@ -214,7 +216,7 @@ pub async fn live(st: &AppState) -> String {
             .copied()
             .filter(|t| t.state == "merged" || t.state == "closed_done")
             .collect::<Vec<_>>(),
-        5,
+        30,
         "Nothing merged yet",
     ));
     h.push_str("</div>");
