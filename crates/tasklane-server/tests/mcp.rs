@@ -42,11 +42,13 @@ struct Env {
 }
 
 async fn env() -> Option<Env> {
-    env_with(None).await
+    env_with(None, None).await
 }
 
-/// The test environment with the knowledge gateway the operator would have set (`TASKLANE_MCP_KNOWLEDGE_URL`), if any.
-async fn env_with(knowledge: Option<String>) -> Option<Env> {
+/// The test environment with the gateways the operator would have set, if any: the knowledge gateway
+/// (`TASKLANE_MCP_KNOWLEDGE_URL`) and the note gateway (`TASKLANE_MCP_NOTES_URL`), whose key file is `notes-key` in the
+/// test's own directory.
+async fn env_with(knowledge: Option<String>, notes: Option<String>) -> Option<Env> {
     let Ok(url) = std::env::var("TASKLANE_TEST_DATABASE_URL") else {
         if std::env::var("TASKLANE_REQUIRE_DB").as_deref() == Ok("1") {
             panic!("TASKLANE_REQUIRE_DB=1 but TASKLANE_TEST_DATABASE_URL is not set");
@@ -116,6 +118,9 @@ async fn env_with(knowledge: Option<String>) -> Option<Env> {
     .execute(&pool)
     .await
     .unwrap();
+    if notes.is_some() {
+        std::fs::write(dir.path().join("notes-key"), "the-notes-key-0123456789\n").unwrap();
+    }
     let state = Arc::new(AppState {
         orch: orch.clone(),
         admin_token: ADMIN.into(),
@@ -134,6 +139,10 @@ async fn env_with(knowledge: Option<String>) -> Option<Env> {
         alert_secret: None,
         siem_token: None,
         mcp_knowledge_url: knowledge,
+        mcp_notes: notes.map(|url| tasklane_server::NotesGateway {
+            url,
+            key_file: dir.path().join("notes-key"),
+        }),
     });
     let app = api::routes()
         .merge(console::routes(state.clone()))
@@ -1642,6 +1651,17 @@ async fn fake_gateway() -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
     (base, seen)
 }
 
+/// The definitions `tools/list` offers, by name.
+async fn tool_defs(e: &Env, tok: &str) -> Value {
+    let (_, _, text) = send(&e.app, rpc(Some(tok), &request(1, "tools/list", json!({})))).await;
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let mut by_name = serde_json::Map::new();
+    for t in v["result"]["tools"].as_array().unwrap() {
+        by_name.insert(t["name"].as_str().unwrap().to_string(), t.clone());
+    }
+    Value::Object(by_name)
+}
+
 /// What `tools/list` offers, by name.
 async fn tool_names(e: &Env, tok: &str) -> Vec<String> {
     let (_, _, text) = send(&e.app, rpc(Some(tok), &request(1, "tools/list", json!({})))).await;
@@ -1678,6 +1698,20 @@ async fn the_knowledge_tools_are_not_offered_and_not_known_until_a_gateway_is_se
     )
     .await;
     assert!(text.contains("-32602"), "{text}");
+    assert!(!names.contains(&"knowledge_note".to_string()), "{names:?}");
+    let (_, _, text) = send(
+        &e.app,
+        rpc(
+            Some(&alice),
+            &request(
+                5,
+                "tools/call",
+                json!({"name": "knowledge_note", "arguments": {"text": "x"}}),
+            ),
+        ),
+    )
+    .await;
+    assert!(text.contains("-32602"), "{text}");
     // and the model is not told about them
     let (_, _, text) = send(
         &e.app,
@@ -1687,13 +1721,16 @@ async fn the_knowledge_tools_are_not_offered_and_not_known_until_a_gateway_is_se
         ),
     )
     .await;
-    assert!(!text.contains("knowledge_search"), "{text}");
+    assert!(
+        !text.contains("knowledge_search") && !text.contains("knowledge_note"),
+        "{text}"
+    );
 }
 
 #[tokio::test]
 async fn the_teams_knowledge_is_read_through_the_gateway_the_operator_named_and_only_through_it() {
     let (base, seen) = fake_gateway().await;
-    let Some(e) = env_with(Some(base)).await else {
+    let Some(e) = env_with(Some(base), None).await else {
         return;
     };
     let (_, alice) = person(&e, "github", "alice", "member").await;
@@ -1802,11 +1839,297 @@ async fn the_teams_knowledge_is_read_through_the_gateway_the_operator_named_and_
 
 #[tokio::test]
 async fn a_gateway_that_is_away_is_said_so() {
-    let Some(e) = env_with(Some("http://127.0.0.1:1".into())).await else {
+    let Some(e) = env_with(Some("http://127.0.0.1:1".into()), None).await else {
         return;
     };
     let (_, alice) = person(&e, "github", "alice", "member").await;
     let (bad, m) = call(&e, &alice, "knowledge_search", json!({"query": "x"})).await;
+    assert!(bad && m.as_str().unwrap().contains("not answering"), "{m}");
+}
+
+/// A stand-in for the note gateway: it keeps every request whole (the head and the body) and answers what a test says.
+async fn fake_note_gateway() -> (
+    String,
+    std::sync::Arc<Mutex<Vec<String>>>,
+    std::sync::Arc<Mutex<(u16, String)>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let answer = std::sync::Arc::new(Mutex::new((200u16, "noted (fact 61)".to_string())));
+    let (log, said) = (seen.clone(), answer.clone());
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (log, said) = (log.clone(), said.clone());
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+                        let want = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length: "))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= split + 4 + want {
+                            break;
+                        }
+                    }
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&raw).to_string());
+                let (code, body) = said.lock().unwrap().clone();
+                let reply = format!("HTTP/1.0 {code} X\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    (base, seen, answer)
+}
+
+#[tokio::test]
+async fn a_note_is_left_through_the_note_gateway_with_its_key_and_the_persons_name_and_the_text_is_never_audited(
+) {
+    let (base, seen, answer) = fake_note_gateway().await;
+    let Some(e) = env_with(None, Some(base)).await else {
+        return;
+    };
+    let (_, alice) = person(&e, "github", "alice", "member").await;
+    let note = |text: &str| json!({"text": text, "about": "webapp"});
+
+    // offered, and the model is told what it is for; the knowledge tools are not, they are another setting
+    let names = tool_names(&e, &alice).await;
+    assert_eq!(names.len(), 7, "{names:?}");
+    assert!(names.contains(&"knowledge_note".to_string()), "{names:?}");
+    assert!(
+        !names.contains(&"knowledge_search".to_string()),
+        "{names:?}"
+    );
+    let (_, _, text) = send(
+        &e.app,
+        rpc(
+            Some(&alice),
+            &request(2, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})),
+        ),
+    )
+    .await;
+    assert!(
+        text.contains("knowledge_note leaves one short note"),
+        "{text}"
+    );
+    assert!(
+        names.iter().any(|n| n == "knowledge_note")
+            && tool_defs(&e, &alice).await["knowledge_note"]["annotations"]["readOnlyHint"]
+                == false,
+        "it writes and says so"
+    );
+
+    // a note: one line, the subject cleaned, the key in its header, the person and the token in `by`
+    let (bad, v) = call(
+        &e,
+        &alice,
+        "knowledge_note",
+        json!({"text": "The leave form\n sends  the wrong month", "about": " webapp "}),
+    )
+    .await;
+    assert!(!bad, "{v}");
+    let said = v.as_str().unwrap();
+    assert!(
+        said.starts_with("noted (fact 61).") && said.contains("not verified"),
+        "{said}"
+    );
+    let raw = seen.lock().unwrap()[0].clone();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    let head = head.to_ascii_lowercase();
+    assert!(head.starts_with("post /note http/1.1"), "{head}");
+    assert!(
+        head.contains("\r\nx-notes-key: the-notes-key-0123456789"),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\ncontent-type: application/json"),
+        "{head}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({"text": "The leave form sends the wrong month", "about": "webapp",
+               "by": "github:alice, tool \"test\""})
+    );
+    // without a subject the field is empty, and a note that was kept before is not an error
+    *answer.lock().unwrap() = (200, "already noted".to_string());
+    let (bad, v) = call(&e, &alice, "knowledge_note", json!({"text": "again"})).await;
+    assert!(
+        !bad && v.as_str().unwrap().starts_with("already noted."),
+        "{v}"
+    );
+    let raw = seen.lock().unwrap()[1].clone();
+    let sent: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(sent["about"], Value::Null);
+
+    // the audit log says who used the tool and that it worked, never what was written
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE actor = 'github:alice' AND action = 'mcp.call'
+           AND detail->>'tool' = 'knowledge_note' AND detail->>'ok' = 'true'",
+    )
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 2);
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE detail::text ILIKE '%leave form%' OR detail::text ILIKE '%again%'",
+    )
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0, "the text of a note is not in the audit log");
+
+    // what the model sent is checked before anything is asked
+    let reached = seen.lock().unwrap().len();
+    for args in [
+        json!({"text": ""}),
+        json!({"text": " \n\t "}),
+        json!({"text": "x".repeat(601)}),
+        json!({"text": "ok", "about": "a\"b"}),
+        json!({"text": "ok", "about": "x".repeat(61)}),
+        json!({"text": "ok", "ref": "t1"}),
+        json!({"about": "webapp"}),
+    ] {
+        let (bad, m) = call(&e, &alice, "knowledge_note", args.clone()).await;
+        assert!(bad, "{args}: {m}");
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        reached,
+        "nothing bad reached the gateway"
+    );
+    *answer.lock().unwrap() = (200, "noted (fact 62)".to_string());
+    let (bad, _) = call(
+        &e,
+        &alice,
+        "knowledge_note",
+        json!({"text": "x".repeat(600)}),
+    )
+    .await;
+    assert!(!bad, "600 characters are allowed");
+
+    // what the gateway refuses: its own words for a note that must change or wait, the owner's task for a key it did not
+    // accept, and no detail of GBrain for the rest
+    for (code, body, expect, hidden) in [
+        (
+            422,
+            "the note is 700 characters and the most is 600: say it shorter",
+            "700 characters",
+            "",
+        ),
+        (
+            429,
+            "enough notes for now (100 an hour, 500 a day): leave it",
+            "enough notes",
+            "",
+        ),
+        (
+            400,
+            "text is required: one claim in one line",
+            "one claim",
+            "",
+        ),
+        (
+            401,
+            "this tool may not write notes",
+            "tell the owner",
+            "may not write",
+        ),
+        (404, "notes are off", "tell the owner", "notes are off"),
+        (
+            502,
+            "GBrain did not take the note: db password rejected",
+            "502",
+            "password",
+        ),
+    ] {
+        *answer.lock().unwrap() = (code, body.to_string());
+        let (bad, m) = call(&e, &alice, "knowledge_note", note(&format!("n{code}"))).await;
+        let m = m.as_str().unwrap();
+        assert!(bad && m.contains(expect), "{code}: {m}");
+        assert!(hidden.is_empty() || !m.contains(hidden), "{code}: {m}");
+    }
+
+    // a loop is stopped: 30 notes in an hour, for this person only, and old or failed calls do not count
+    *answer.lock().unwrap() = (200, "noted (fact 61)".to_string());
+    let (_, bob) = person(&e, "github", "bob", "member").await;
+    sqlx::query(
+        "INSERT INTO audit_events (actor, action, detail)
+         SELECT 'github:alice', 'mcp.call', jsonb_build_object('tool', 'knowledge_note', 'ok', true)
+         FROM generate_series(1, 30)",
+    )
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO audit_events (at, actor, action, detail)
+         SELECT now() - interval '2 days', 'github:bob', 'mcp.call', jsonb_build_object('tool', 'knowledge_note', 'ok', true)
+         FROM generate_series(1, 400)",
+    )
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO audit_events (actor, action, detail)
+         SELECT 'github:bob', 'mcp.call', jsonb_build_object('tool', 'knowledge_note', 'ok', false)
+         FROM generate_series(1, 400)",
+    )
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    let reached = seen.lock().unwrap().len();
+    let (bad, m) = call(&e, &alice, "knowledge_note", note("one more")).await;
+    assert!(
+        bad && m.as_str().unwrap().contains("enough notes for now"),
+        "{m}"
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        reached,
+        "stopped before the gateway"
+    );
+    let (bad, v) = call(&e, &bob, "knowledge_note", note("bob's note")).await;
+    assert!(!bad, "{v}");
+
+    // the key is read on each note: a key that has gone is the owner's to put right and nothing is sent, and a new one needs
+    // no restart
+    let key_file = e.dir.path().join("notes-key");
+    let reached = seen.lock().unwrap().len();
+    std::fs::remove_file(&key_file).unwrap();
+    let (bad, m) = call(&e, &bob, "knowledge_note", note("no key")).await;
+    assert!(bad && m.as_str().unwrap().contains("tell the owner"), "{m}");
+    std::fs::write(&key_file, "   \n").unwrap();
+    let (bad, m) = call(&e, &bob, "knowledge_note", note("blank key")).await;
+    assert!(bad && m.as_str().unwrap().contains("tell the owner"), "{m}");
+    assert_eq!(seen.lock().unwrap().len(), reached, "no key, no call");
+    std::fs::write(&key_file, "a-new-key-9876543210\n").unwrap();
+    let (bad, v) = call(&e, &bob, "knowledge_note", note("new key")).await;
+    assert!(!bad, "{v}");
+    let raw = seen.lock().unwrap().last().unwrap().to_ascii_lowercase();
+    assert!(
+        raw.contains("\r\nx-notes-key: a-new-key-9876543210\r\n"),
+        "{raw}"
+    );
+}
+
+#[tokio::test]
+async fn a_note_gateway_that_is_away_is_said_so() {
+    let Some(e) = env_with(None, Some("http://127.0.0.1:1".into())).await else {
+        return;
+    };
+    let (_, alice) = person(&e, "github", "alice", "member").await;
+    let (bad, m) = call(&e, &alice, "knowledge_note", json!({"text": "x"})).await;
     assert!(bad && m.as_str().unwrap().contains("not answering"), "{m}");
 }
 

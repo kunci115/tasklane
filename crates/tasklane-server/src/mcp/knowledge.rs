@@ -12,6 +12,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+/// The most a note's request carries, in bytes: the gateway's own limit is far above this.
+const MAX_BODY: usize = 8 * 1024;
 /// What is read of an answer at most, and how long a call may take.
 const MAX_RESPONSE: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -94,6 +96,42 @@ pub(crate) async fn get(base: &str, target: &str) -> Result<(u16, String), Strin
         check_target(target)?;
         Ok(format!(
             "GET {target} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: text/plain\r\nUser-Agent: tasklane-mcp\r\n\r\n"
+        ))
+    })
+    .await
+}
+
+/// `POST <target>` with a JSON body, and the one header that proves who asks (the note gateway's key). The header's name is
+/// letters, digits and `-`, its value has no space and no control character, and the body is at most 8 KiB: anything else is
+/// refused before a connection is made, so nothing a model wrote can start a second header or a second request. Cost: one
+/// connection and one request, at most 64 KiB read, 15 seconds.
+pub(crate) async fn post_json(
+    base: &str,
+    target: &str,
+    header: Option<(&str, &str)>,
+    body: &str,
+) -> Result<(u16, String), String> {
+    exchange(base, |host, port| {
+        check_target(target)?;
+        let extra = match header {
+            Some((name, value)) => {
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return Err("not a header name".into());
+                }
+                if value.is_empty() || value.bytes().any(|b| b <= b' ' || b >= 0x7f) {
+                    return Err("not a header value".into());
+                }
+                format!("{name}: {value}\r\n")
+            }
+            None => String::new(),
+        };
+        if body.len() > MAX_BODY {
+            return Err("the body is too big".into());
+        }
+        Ok(format!(
+            "POST {target} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: text/plain\r\nUser-Agent: tasklane-mcp\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n{body}",
+            body.len()
         ))
     })
     .await
@@ -188,6 +226,40 @@ mod tests {
         // a good one gets as far as the connection
         let e = get("http://127.0.0.1:1", "/search?q=a").await.unwrap_err();
         assert_ne!(e, "not a path");
+    }
+
+    #[tokio::test]
+    async fn nothing_a_model_wrote_can_start_a_second_header_or_a_second_request_in_a_post() {
+        let base = "http://127.0.0.1:1";
+        // a refusal comes before any connection: the port is closed, so a connection would say so instead
+        for (target, header, body) in [
+            ("/note\r\nX: y", None, "{}"),
+            ("/no te", None, "{}"),
+            ("note", None, "{}"),
+            ("/note", Some(("X-Notes-Key", "a\r\nX-Evil: 1")), "{}"),
+            ("/note", Some(("X-Notes-Key", "a b")), "{}"),
+            ("/note", Some(("X-Notes-Key", "")), "{}"),
+            ("/note", Some(("X Notes", "k")), "{}"),
+            ("/note", Some(("X-Notes-Key\r\nX-Evil", "k")), "{}"),
+        ] {
+            let e = post_json(base, target, header, body).await.unwrap_err();
+            assert!(e.starts_with("not a "), "{target:?} {header:?}: {e}");
+        }
+        let big = "x".repeat(MAX_BODY + 1);
+        assert_eq!(
+            post_json(base, "/note", None, &big).await.unwrap_err(),
+            "the body is too big"
+        );
+        // and an address that is not this machine is not asked, whatever the body
+        assert!(post_json("http://192.0.2.17:18098", "/note", None, "{}")
+            .await
+            .unwrap_err()
+            .contains("not on this machine"));
+        // a good one gets as far as the connection
+        let e = post_json(base, "/note", Some(("X-Notes-Key", "abc123")), "{}")
+            .await
+            .unwrap_err();
+        assert!(!e.starts_with("not a "), "{e}");
     }
 
     #[test]

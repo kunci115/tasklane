@@ -180,6 +180,7 @@ async fn env_cfg(
         alert_secret: None,
         siem_token: None,
         mcp_knowledge_url: None,
+        mcp_notes: None,
     });
     let app = api::routes()
         .merge(console::routes(state.clone()))

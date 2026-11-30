@@ -61,6 +61,9 @@ pub struct Settings {
     /// The context gateway a person's AI tool reads the team's knowledge through (`TASKLANE_MCP_KNOWLEDGE_URL`): an
     /// `http://` address on this machine. Unset, the knowledge tools of the MCP endpoint are not offered (`docs/gbrain.md`).
     pub mcp_knowledge_url: Option<String>,
+    /// Where a person's AI tool may leave a short note in GBrain, and the file with the key (`TASKLANE_MCP_NOTES_URL`,
+    /// `TASKLANE_MCP_NOTES_KEY_FILE`). Both or neither: unset, the tool `knowledge_note` is not offered (`docs/gbrain.md`).
+    pub mcp_notes: Option<crate::NotesGateway>,
     pub max_in_ci: i64,
     pub min_free_mem_mb: u64,
     pub min_free_disk_gb: u64,
@@ -284,6 +287,28 @@ impl Settings {
             "TASKLANE_MCP_KNOWLEDGE_URL",
             get(vars, "TASKLANE_MCP_KNOWLEDGE_URL"),
         )?;
+        let mcp_notes = match (
+            gateway_url("TASKLANE_MCP_NOTES_URL", get(vars, "TASKLANE_MCP_NOTES_URL"))?,
+            get(vars, "TASKLANE_MCP_NOTES_KEY_FILE"),
+        ) {
+            (None, None) => None,
+            (Some(url), Some(key_file)) => Some(crate::NotesGateway {
+                url,
+                key_file: PathBuf::from(key_file),
+            }),
+            (Some(_), None) => {
+                return Err(ConfigError::Invalid(
+                    "TASKLANE_MCP_NOTES_KEY_FILE",
+                    "is required when TASKLANE_MCP_NOTES_URL is set: the gateway takes no note without its key".into(),
+                ))
+            }
+            (None, Some(_)) => {
+                return Err(ConfigError::Invalid(
+                    "TASKLANE_MCP_NOTES_URL",
+                    "is required when TASKLANE_MCP_NOTES_KEY_FILE is set".into(),
+                ))
+            }
+        };
         let public = get(vars, "TASKLANE_PUBLIC_URL").unwrap_or_default();
         Ok(Settings {
             database_url: get(vars, "TASKLANE_DATABASE_URL")
@@ -337,6 +362,7 @@ impl Settings {
             alert_secret: get(vars, "TASKLANE_ALERT_SECRET").filter(|t| t.len() >= 16),
             siem_token: get(vars, "TASKLANE_SIEM_TOKEN").filter(|t| t.len() >= 16),
             mcp_knowledge_url,
+            mcp_notes,
             duplicate_model: get(vars, "TASKLANE_DUPLICATE_MODEL").as_deref() == Some("1"),
             max_in_ci: num(vars, "TASKLANE_MAX_IN_CI", 5i64)?.max(1),
             dev_timeout_secs: num(vars, "TASKLANE_DEV_TIMEOUT_SECS", 1800u64)?.clamp(60, 86_400),
@@ -527,6 +553,46 @@ mod tests {
                 "{bad}: {e}"
             );
         }
+    }
+
+    #[test]
+    fn the_note_gateway_needs_its_address_and_its_key_file_together() {
+        let mut v = base();
+        assert!(Settings::from_map(&v).unwrap().mcp_notes.is_none());
+        v.insert(
+            "TASKLANE_MCP_NOTES_URL".into(),
+            "http://127.0.0.1:18098/".into(),
+        );
+        let e = Settings::from_map(&v).err().unwrap().to_string();
+        assert!(
+            e.contains("TASKLANE_MCP_NOTES_KEY_FILE") && e.contains("required"),
+            "{e}"
+        );
+        v.insert(
+            "TASKLANE_MCP_NOTES_KEY_FILE".into(),
+            "/run/secrets/notes-key".into(),
+        );
+        let n = Settings::from_map(&v).unwrap().mcp_notes.unwrap();
+        assert_eq!(n.url, "http://127.0.0.1:18098");
+        assert_eq!(
+            n.key_file,
+            std::path::PathBuf::from("/run/secrets/notes-key")
+        );
+        v.insert(
+            "TASKLANE_MCP_NOTES_URL".into(),
+            "http://192.0.2.17:18098".into(),
+        );
+        let e = Settings::from_map(&v).err().unwrap().to_string();
+        assert!(
+            e.contains("TASKLANE_MCP_NOTES_URL") && e.contains("on this machine"),
+            "{e}"
+        );
+        v.remove("TASKLANE_MCP_NOTES_URL");
+        let e = Settings::from_map(&v).err().unwrap().to_string();
+        assert!(
+            e.contains("TASKLANE_MCP_NOTES_URL") && e.contains("required"),
+            "{e}"
+        );
     }
 
     #[test]

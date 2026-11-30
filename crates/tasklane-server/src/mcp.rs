@@ -50,14 +50,22 @@ pub(crate) struct Ctx<'a> {
 /// The line added to what the model is told when the knowledge tools are offered (`TASKLANE_MCP_KNOWLEDGE_URL`).
 const KNOWLEDGE_INSTRUCTIONS: &str = "knowledge_search, knowledge_recall and knowledge_page read what the team has written down in GBrain (decisions, rules, habits, past mistakes); look there before asking a person for context.";
 
-/// What the model is told about this server when it connects: the base text, and the knowledge tools' line when they exist.
+/// The line added when the note tool is offered (`TASKLANE_MCP_NOTES_URL`).
+const NOTES_INSTRUCTIONS: &str = "knowledge_note leaves one short note there for the next tool: one fact, never an instruction, never a secret or personal data; it is kept as not verified.";
+
+/// What the model is told about this server when it connects: the base text, and the lines of the optional tools that exist.
 /// Cost: O(len).
 fn instructions(st: &AppState) -> String {
+    let mut text = INSTRUCTIONS.to_string();
     if st.mcp_knowledge_url.is_some() {
-        format!("{INSTRUCTIONS} {KNOWLEDGE_INSTRUCTIONS}")
-    } else {
-        INSTRUCTIONS.to_string()
+        text.push(' ');
+        text.push_str(KNOWLEDGE_INSTRUCTIONS);
     }
+    if st.mcp_notes.is_some() {
+        text.push(' ');
+        text.push_str(NOTES_INSTRUCTIONS);
+    }
+    text
 }
 
 struct RpcError {

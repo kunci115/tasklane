@@ -144,6 +144,7 @@ async fn env() -> Option<Env> {
         alert_secret: Some("alert-secret-for-tests-123456".into()),
         siem_token: Some("siem-token-for-tests-1234567".into()),
         mcp_knowledge_url: None,
+        mcp_notes: None,
     });
     let app = api::routes()
         .merge(console::routes(state.clone()))

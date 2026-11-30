@@ -51,6 +51,17 @@ pub struct AppState {
     pub siem_token: Option<String>,
     /// The context gateway the MCP knowledge tools read through (`TASKLANE_MCP_KNOWLEDGE_URL`); `None`: they are not offered.
     pub mcp_knowledge_url: Option<String>,
+    /// Where a person's note goes and the file that holds the key it carries (`TASKLANE_MCP_NOTES_URL` and
+    /// `TASKLANE_MCP_NOTES_KEY_FILE`); `None`: the `knowledge_note` tool is not offered.
+    pub mcp_notes: Option<NotesGateway>,
+}
+
+/// The gateway that takes a person's note: an `http://` address on this machine, and the file with the key the gateway asks
+/// for in `X-Notes-Key`. The file is read on each note, so the key can be changed without a restart.
+#[derive(Debug, Clone)]
+pub struct NotesGateway {
+    pub url: String,
+    pub key_file: std::path::PathBuf,
 }
 
 pub fn now_unix() -> i64 {

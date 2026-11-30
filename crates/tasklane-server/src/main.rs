@@ -150,6 +150,7 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
         alert_secret: s.alert_secret.clone(),
         siem_token: s.siem_token.clone(),
         mcp_knowledge_url: s.mcp_knowledge_url.clone(),
+        mcp_notes: s.mcp_notes.clone(),
     });
     tasks.extend(runtime::spawn_background(
         runtime::Background {

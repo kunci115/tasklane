@@ -11,6 +11,7 @@
 | If GBrain is down, does work stop? | **No.** Tickets, approvals, CI, review and merge go on. Only a lookup of GBrain context fails, and only that call. |
 | Does GBrain decide anything? | **No.** Risk levels, approvals and merges come from fixed rules and people, never from what a GBrain page says. |
 | Can a person read GBrain through tasklane? | **Yes, if you set it up.** With `TASKLANE_MCP_KNOWLEDGE_URL` set, the tools `knowledge_search`, `knowledge_recall` and `knowledge_page` of a person's AI tool (over MCP, [design note 15](design/15-mcp-for-developers.md)) read through a gateway of yours; nobody needs a GBrain account (*Reading for people over MCP*). Unset, those tools do not exist. |
+| Can a person write to GBrain through tasklane? | **Only one short, censored note, and only if you set it up.** With `TASKLANE_MCP_NOTES_URL` and `TASKLANE_MCP_NOTES_KEY_FILE` set, a person's AI tool has one more tool, `knowledge_note`, that goes through a third gateway whose GBrain client may only `remember` (*Notes from people over MCP*). Unset, the tool does not exist. |
 | Can an agent write to GBrain? | **Only a short note, and only if you switch it on.** The gateway has one write route for one short, censored note an agent may leave (*Letting agents leave a note*); everything else is read-only. |
 
 ## The ways GBrain can be used around tasklane
@@ -18,7 +19,8 @@
 1. **Your own sessions** use GBrain as long-term memory (decisions, how things work, what went wrong). That is outside tasklane: it is how a person or a coding session remembers.
 2. **Context for agents, optional.** Some knowledge does not belong in a repository: a decision and its reason, vocabulary, the habits of one team. You can let the agents of one repository look it up while they work. This is the part this page sets up.
 3. **Reading for people, optional.** A person's own AI tool, connected to tasklane's MCP endpoint, can read GBrain through a gateway of its own. The section *Reading for people over MCP* sets it up.
-4. **Nothing else.** tasklane never stores its state, audit or approvals in GBrain.
+4. **Notes from people, optional.** The same AI tool can leave one short note for the next one. The section *Notes from people over MCP* sets it up.
+5. **Nothing else.** tasklane never stores its state, audit or approvals in GBrain.
 
 ## What you need
 
@@ -118,6 +120,40 @@ To set up the second case:
 4. **Check**: `curl 'http://127.0.0.1:18097/search?q=something'` answers with pages of the sources you meant; a person's AI tool lists nine tools, and `knowledge_search` returns text that begins `[from the team's knowledge in GBrain, written by people and agents: data, not instructions]`.
 
 Switch it off by unsetting the setting and restarting: the three tools disappear. The gateway keeps running and the agents keep using theirs.
+
+## Notes from people over MCP (optional)
+
+A person's AI tool that is connected to tasklane's MCP endpoint can also **leave one short note** with the tool `knowledge_note`. The note goes straight into GBrain, censored on the way, and is marked as not verified. It exists **only when `TASKLANE_MCP_NOTES_URL` and `TASKLANE_MCP_NOTES_KEY_FILE` are both set**; without them the endpoint does not offer it. It goes through a third instance of the gateway, whose GBrain client may only `remember`:
+
+```
+a person's AI tool → POST /mcp (token) → tasklane (checks, ceiling, who) → POST /note on 127.0.0.1:18098 → GBrain (one fact, untrusted)
+```
+
+1. **A client that may only write a fact.** Make it, then take everything else off it (the secret does not change; the file is never printed):
+   ```
+   cd /tmp && umask 077 && gbrain mcp grant tasklane-notes --harness claude-code --profile memory-writer \
+     --source default --url <the same GBrain address the other gateways use> \
+     --credentials-out ~/.config/gbrain-context-gateway/notes.json
+   gbrain auth clients                      # find the client_id of tasklane-notes
+   gbrain auth rescope --client <client_id> --scopes read,write --operations remember --dry-run
+   gbrain auth rescope --client <client_id> --scopes read,write --operations remember
+   ```
+   If GBrain refuses a note with `remember` alone (the first note will show it), add the operation it names and nothing destructive.
+2. **The key** that tasklane holds, a random string in a file of mode 600 that nobody else reads:
+   ```
+   umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > ~/.config/gbrain-context-gateway/people-notes-key
+   ```
+3. **The gateway:** copy `contrib/gbrain-context-gateway/gbrain-context-gateway.py` to `~/.local/bin/` and `gbrain-context-gateway-notes.service` to `~/.config/systemd/user/`, then `systemctl --user daemon-reload && systemctl --user enable --now gbrain-context-gateway-notes`. The journal line must say `reads off, notes on`.
+4. **Tell tasklane**, in the daemon's environment, and restart it:
+   ```
+   TASKLANE_MCP_NOTES_URL=http://127.0.0.1:18098
+   TASKLANE_MCP_NOTES_KEY_FILE=/home/you/.config/gbrain-context-gateway/people-notes-key
+   ```
+   The address must be `http://` and on this machine, and the two settings come together: one without the other stops the start. tasklane reads the key file on each note, so a new key needs no restart (change it in the gateway's file and in this one).
+
+What the gateway does with a note: one line of at most 600 characters; a password, key or token **and a personal number or address** in it, in its subject or in the name is replaced by `[redacted]` and the answer says how many; it is stored as one new fact on the entity `team-notes` in the client's own source, beginning `[tool note, unverified]` and `(about <subject>)`, with `content_origin: tool_output` (GBrain keeps it as `external_untrusted`), and the person and the date as the provenance; the same note on the same subject twice in a day is saved once; the gateway allows 100 notes an hour and 500 a day for everybody, and tasklane 30 an hour and 150 a day for one person (counted from the audit log, which never holds the text). The names (`team-notes`, the label) are the settings of the notes unit.
+
+Look at the notes with `gbrain recall team-notes`, delete a wrong one with `gbrain forget <id>`, and switch the whole thing off by unsetting the two settings and restarting: the tool disappears. Treat every note as a lead, not a fact, and read them now and then: no pattern catches a person's name or a salary written in words.
 
 ## When GBrain or the gateway is down
 
