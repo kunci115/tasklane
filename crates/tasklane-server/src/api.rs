@@ -15,10 +15,15 @@ use crate::auth::verify_hs256;
 use crate::tickets::{create_ticket, CreateError, Created};
 use crate::{now_unix, AppState};
 
-pub fn routes() -> Router<Arc<AppState>> {
+/// Just `/healthz` and `/readyz`: all a worker-role process serves.
+pub fn health_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))
+}
+
+pub fn routes() -> Router<Arc<AppState>> {
+    health_routes()
         .route("/metrics", get(metrics))
         .route("/api/v1/audit", get(crate::siem::audit_export))
         .route(

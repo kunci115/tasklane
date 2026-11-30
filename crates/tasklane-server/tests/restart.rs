@@ -11,6 +11,7 @@ use sqlx::{ConnectOptions, PgPool};
 use tasklane_orchestrator::host::{PluginClient, PluginSpec};
 use tasklane_orchestrator::{Config, Orchestrator, RunResult};
 use tasklane_queue::Queue;
+use tasklane_server::config::Role;
 use tasklane_server::leader::{Leadership, Timing, LEADER_KEY};
 use tasklane_server::runtime;
 use tokio::sync::watch;
@@ -398,4 +399,65 @@ async fn the_source_sync_runs_only_in_the_leader_and_moves_when_it_stops() {
     new.stop.send(true).unwrap();
     new.task.await.unwrap();
     let _ = tokio::join!(sa, sb);
+}
+
+fn background(role: Role, d: &Db) -> runtime::Background {
+    runtime::Background {
+        role,
+        workers: 1,
+        retention_days: 365,
+        sync_every: Duration::from_secs(60),
+        database_url: d.url.clone(),
+        leader_timing: FAST,
+        chat: None,
+    }
+}
+
+#[tokio::test]
+async fn the_web_role_claims_no_job_and_takes_no_lock() {
+    let Some(d) = db().await else { return };
+    let orch = d.orch("host-1-aaaaaaaa");
+    let (t, j) = d.ticket("T-plain").await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let tasks = runtime::spawn_background(background(Role::Web, &d), &orch, &stop_rx);
+    assert!(tasks.is_empty(), "the web role starts nothing");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(d.job(j).await, ("queued".to_string(), 0, None));
+    assert_eq!(d.ticket_state(t).await, "new");
+    let locks: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(locks, 0, "no leader lock");
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn the_worker_and_all_roles_claim_jobs_and_one_of_them_leads() {
+    let Some(d) = db().await else { return };
+    // two processes on one database: a worker and a daemon that does everything
+    let (w, a) = (d.orch("host-1-aaaaaaaa"), d.orch("host-2-bbbbbbbb"));
+    let (t, j) = d.ticket("T-plain").await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut tasks = runtime::spawn_background(background(Role::Worker, &d), &w, &stop_rx);
+    tasks.extend(runtime::spawn_background(
+        background(Role::All, &d),
+        &a,
+        &stop_rx,
+    ));
+    for _ in 0..100 {
+        if d.job(j).await.0 == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(d.job(j).await.0, "done");
+    assert_ne!(d.ticket_state(t).await, "new");
+    let locks: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(locks, 1, "exactly one process holds the leader lock");
+    let report = runtime::drain(&w, &stop_tx, tasks, Duration::from_secs(20)).await;
+    assert!(!report.interrupted, "{report:?}");
 }

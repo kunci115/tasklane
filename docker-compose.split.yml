@@ -1,0 +1,16 @@
+# Run the console and the job runner as two processes, so the console can be restarted in seconds
+# without waiting for a running job (see "Restarting without downtime" in docs/operations.md):
+#   POSTGRES_PASSWORD=... docker compose -f docker-compose.prod.yml -f docker-compose.split.yml up -d --build
+# `tasklane` keeps the name, the port and the volume and becomes the web process; `worker` runs the jobs.
+services:
+  tasklane:
+    environment:
+      TASKLANE_ROLE: web
+    stop_grace_period: 30s
+  worker:
+    extends:
+      file: docker-compose.prod.yml
+      service: tasklane
+    environment:
+      TASKLANE_ROLE: worker
+    ports: !reset []

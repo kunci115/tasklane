@@ -224,8 +224,64 @@ pub fn engine_spec(base: &PluginSpec, agent: &AgentSettings, secrets: &Secrets) 
     spec
 }
 
-/// Rebuild both plug-in specs from the current settings and restart the plug-ins.
+/// Rebuild both plug-in specs from the current settings and restart the plug-ins, and tell the other
+/// processes on this database (a worker runs its own plug-ins) that the settings changed.
 pub async fn apply(st: &crate::AppState) -> Result<(), tasklane_orchestrator::Error> {
+    let r = reload(st).await;
+    let _ = sqlx::query("INSERT INTO sync_state (key, value) VALUES ('connections_rev', $1 || '@' || clock_timestamp()::text) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()")
+        .bind(writer())
+        .execute(st.orch.pool())
+        .await;
+    r
+}
+
+/// Who made a change: this process, told apart from every other process on the database.
+fn writer() -> &'static str {
+    crate::runtime::process_id()
+}
+
+/// The last change anyone made to the connections (empty if none yet).
+pub async fn revision(pool: &PgPool) -> String {
+    sqlx::query_scalar("SELECT value FROM sync_state WHERE key = 'connections_rev'")
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Poll for connection changes made by another process (the console runs in a web process while the
+/// jobs run in a worker) and reload the plug-ins here. `seen` is the revision read before this
+/// process loaded its settings.
+pub fn spawn_watch(
+    st: std::sync::Arc<crate::AppState>,
+    mut seen: String,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+                _ = stop.changed() => return,
+            }
+            let now = revision(st.orch.pool()).await;
+            if now != seen {
+                seen = now;
+                // a change this process made itself was applied when it was made
+                if !seen.starts_with(&format!("{}@", writer())) {
+                    match reload(&st).await {
+                        Ok(()) => {
+                            eprintln!("connections changed in another process; plug-ins reloaded")
+                        }
+                        Err(e) => eprintln!("connections: reload failed: {e}"),
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn reload(st: &crate::AppState) -> Result<(), tasklane_orchestrator::Error> {
     let gh: Option<GithubConn> = get(st.orch.pool(), "github").await;
     let agent: AgentSettings = get(st.orch.pool(), "agent").await.unwrap_or_default();
     st.orch

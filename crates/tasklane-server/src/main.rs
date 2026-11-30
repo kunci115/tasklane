@@ -6,7 +6,7 @@ use tasklane_orchestrator::{Config, Orchestrator};
 use tasklane_queue::Queue;
 use tasklane_server::config::Settings;
 use tasklane_server::connections::{self, Secrets};
-use tasklane_server::leader::{Leadership, Timing, LEADER_KEY};
+use tasklane_server::leader::Timing;
 use tasklane_server::{api, console, runtime, AppState};
 use tokio::sync::watch;
 
@@ -43,10 +43,12 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
     // Bind first: a second daemon on the same address stops here, before it has claimed a job, and the
     // address is held from now on so a request that arrives while the rest starts waits instead of failing.
-    let listener = if cmd == "migrate" {
-        None
-    } else {
+    // A web process always listens; a worker only when TASKLANE_BIND is set (then it answers /healthz and /readyz).
+    let listens = cmd != "migrate" && (s.role.serves_console() || s.bind_set);
+    let listener = if listens {
         Some(tokio::net::TcpListener::bind(&s.bind).await?)
+    } else {
+        None
     };
     std::fs::create_dir_all(&s.data_dir)?;
     let secrets = Secrets::new(&s.data_dir)?;
@@ -66,7 +68,7 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let queue = Queue::new(pool.clone(), 3);
-    let mut cfg = Config::new(runtime::instance_id(), s.data_dir.clone());
+    let mut cfg = Config::new(runtime::process_id(), s.data_dir.clone());
     cfg.source_name = s.source_name.clone();
     cfg.max_dev_parallel = s.max_dev_parallel;
     cfg.min_free_mem_mb = s.min_free_mem_mb;
@@ -81,6 +83,7 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     cfg.cleanup_ended = s.cleanup_ended;
     cfg.watch_failed = s.watch_failed;
     // what the console connected (an App, the agent's key and isolation) is added to what the environment says
+    let connections_rev = connections::revision(&pool).await;
     let gh: Option<connections::GithubConn> = connections::get(&pool, "github").await;
     let agent: connections::AgentSettings =
         connections::get(&pool, "agent").await.unwrap_or_default();
@@ -95,33 +98,16 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     let (stop_tx, stop_rx) = watch::channel(false);
-    // Job claiming and the reaper run in every process. The loops that must run once (sync, pull-request
-    // feedback, housekeeping, chat) run only in the process that holds the leader lock.
-    let (leader, leader_task) = Leadership::spawn(
-        s.database_url.clone(),
-        LEADER_KEY,
-        Timing::default(),
-        stop_rx.clone(),
-    );
-    let mut tasks = runtime::spawn_workers(&orch, s.workers, &stop_rx);
-    tasks.push(leader_task);
-    tasks.push(runtime::spawn_reaper(&orch, &stop_rx));
-    tasks.push(runtime::spawn_housekeeping(
-        &orch,
-        s.retention_days,
-        &leader,
-        &stop_rx,
-    ));
-    tasks.push(runtime::spawn_sync(&orch, s.sync_every, &leader, &stop_rx));
-    if let Some(spec) = &s.chat {
-        let bridge = Arc::new(tasklane_server::chat::ChatBridge {
+    let mut tasks: Vec<tokio::task::JoinHandle<()>> = vec![];
+    let chat_bridge = match &s.chat {
+        Some(spec) if s.role.runs_jobs() => Some(Arc::new(tasklane_server::chat::ChatBridge {
             orch: orch.clone(),
             chat: PluginClient::spawn(spec)?,
             channel: "telegram".into(),
             user_daily_limit: s.user_daily_limit,
-        });
-        tasks.push(runtime::spawn_chat(bridge, &leader, &stop_rx));
-    }
+        })),
+        _ => None,
+    };
 
     let state = Arc::new(AppState {
         orch: orch.clone(),
@@ -138,13 +124,39 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
         alert_secret: s.alert_secret.clone(),
         siem_token: s.siem_token.clone(),
     });
-    let app = api::routes()
-        .merge(console::routes(state.clone()))
-        .with_state(state);
-    let listener = listener.expect("bound above");
+    tasks.extend(runtime::spawn_background(
+        runtime::Background {
+            role: s.role,
+            workers: s.workers,
+            retention_days: s.retention_days,
+            sync_every: s.sync_every,
+            database_url: s.database_url.clone(),
+            leader_timing: Timing::default(),
+            chat: chat_bridge,
+        },
+        &orch,
+        &stop_rx,
+    ));
+    // the console may run in another process (or another replica); pick up what it connects
+    tasks.push(connections::spawn_watch(
+        state.clone(),
+        connections_rev,
+        stop_rx.clone(),
+    ));
+    let app = if s.role.serves_console() {
+        api::routes().merge(console::routes(state.clone()))
+    } else {
+        api::health_routes()
+    }
+    .with_state(state);
     eprintln!(
-        "tasklane listening on {} with {} workers",
-        s.bind, s.workers
+        "tasklane ({:?}) listening on {}; {} workers",
+        s.role,
+        listener
+            .as_ref()
+            .map(|l| l.local_addr().map(|a| a.to_string()).unwrap_or_default())
+            .unwrap_or_else(|| "no address".into()),
+        if s.role.runs_jobs() { s.workers } else { 0 }
     );
     // SIGTERM or Ctrl-C: drain the workers first, close HTTP last (the console keeps answering
     // meanwhile, and /readyz says "draining").
@@ -165,14 +177,22 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("shutdown: {report:?}; closing the console");
         let _ = http_stop_tx.send(());
     });
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        let _ = http_stop_rx.await;
-    })
-    .await?;
+    match listener {
+        Some(listener) => {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = http_stop_rx.await;
+            })
+            .await?;
+        }
+        // a worker without an address: nothing to close, just wait for the drain
+        None => {
+            let _ = http_stop_rx.await;
+        }
+    }
     let _ = drainer.await;
     Ok(())
 }

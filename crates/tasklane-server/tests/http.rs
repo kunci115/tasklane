@@ -31,6 +31,7 @@ const SECRET: &str = "platform-shared-secret-123";
 struct Env {
     pool: PgPool,
     app: Router,
+    state: Arc<AppState>,
     orch: Arc<Orchestrator>,
     dir: tempfile::TempDir,
     cookie: String,
@@ -119,7 +120,7 @@ async fn env() -> Option<Env> {
     });
     let app = api::routes()
         .merge(console::routes(state.clone()))
-        .with_state(state);
+        .with_state(state.clone());
     let (st, h, _) = send(&app, form("/login", format!("token={ADMIN}"), None)).await;
     assert_eq!(st, StatusCode::SEE_OTHER);
     let cookie = h[header::SET_COOKIE]
@@ -137,6 +138,7 @@ async fn env() -> Option<Env> {
     Some(Env {
         pool,
         app,
+        state,
         orch,
         dir,
         cookie,
@@ -203,6 +205,38 @@ async fn readiness_says_draining_while_the_daemon_shuts_down_and_health_stays_up
         (StatusCode::SERVICE_UNAVAILABLE, "draining")
     );
     assert_eq!(send(&e.app, get("/healthz", None)).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_worker_process_answers_health_and_nothing_else() {
+    let Some(e) = env().await else { return };
+    let app = api::health_routes().with_state(e.state.clone());
+    assert_eq!(send(&app, get("/healthz", None)).await.0, StatusCode::OK);
+    assert_eq!(send(&app, get("/readyz", None)).await.0, StatusCode::OK);
+    for path in ["/", "/login", "/metrics", "/api/v1/audit"] {
+        assert_eq!(
+            send(&app, get(path, None)).await.0,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    e.orch.begin_drain();
+    assert_eq!(
+        send(&app, get("/readyz", None)).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn a_change_to_the_connections_is_recorded_with_the_process_that_made_it() {
+    let Some(e) = env().await else { return };
+    assert_eq!(tasklane_server::connections::revision(&e.pool).await, "");
+    tasklane_server::connections::apply(&e.state).await.unwrap();
+    let rev = tasklane_server::connections::revision(&e.pool).await;
+    assert!(
+        rev.starts_with(&format!("{}@", tasklane_server::runtime::process_id())),
+        "{rev}"
+    );
 }
 
 #[tokio::test]

@@ -7,9 +7,32 @@ use std::time::Duration;
 
 use tasklane_orchestrator::host::PluginSpec;
 
+/// What this process does (`TASKLANE_ROLE`). `All` is the single-daemon setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Console, API and webhooks only. Claims no job, runs no background loop.
+    Web,
+    /// Claims and runs jobs and (as leader) the singleton loops. Serves only /healthz and /readyz,
+    /// and only when `TASKLANE_BIND` is set.
+    Worker,
+    All,
+}
+
+impl Role {
+    pub fn runs_jobs(self) -> bool {
+        self != Role::Web
+    }
+    pub fn serves_console(self) -> bool {
+        self != Role::Worker
+    }
+}
+
 pub struct Settings {
     pub database_url: String,
+    pub role: Role,
     pub bind: String,
+    /// `TASKLANE_BIND` was set, so the operator wants a listener (a worker has none otherwise).
+    pub bind_set: bool,
     pub data_dir: PathBuf,
     /// From the environment, if set. Otherwise one is generated on first start and stored in the data directory.
     pub admin_token: Option<String>,
@@ -170,6 +193,18 @@ impl Settings {
         Ok(Settings {
             database_url: get(vars, "TASKLANE_DATABASE_URL")
                 .ok_or(ConfigError::Missing("TASKLANE_DATABASE_URL"))?,
+            role: match get(vars, "TASKLANE_ROLE").as_deref() {
+                None | Some("all") => Role::All,
+                Some("web") => Role::Web,
+                Some("worker") => Role::Worker,
+                Some(other) => {
+                    return Err(ConfigError::Invalid(
+                        "TASKLANE_ROLE",
+                        format!("{other:?} is not one of web, worker, all"),
+                    ))
+                }
+            },
+            bind_set: get(vars, "TASKLANE_BIND").is_some(),
             bind: get(vars, "TASKLANE_BIND").unwrap_or_else(|| "127.0.0.1:8080".into()),
             data_dir: get(vars, "TASKLANE_DATA_DIR")
                 .map(PathBuf::from)
@@ -335,6 +370,34 @@ mod tests {
         assert_eq!(Settings::from_map(&v).unwrap().drain_secs, 3600);
         v.insert("TASKLANE_DRAIN_SECS".into(), "300".into());
         assert_eq!(Settings::from_map(&v).unwrap().drain_secs, 300);
+    }
+
+    #[test]
+    fn the_role_defaults_to_all_and_rejects_unknown_names() {
+        let mut v = base();
+        let s = Settings::from_map(&v).unwrap();
+        assert_eq!(s.role, Role::All);
+        assert!(!s.bind_set);
+        for (name, role) in [
+            ("web", Role::Web),
+            ("worker", Role::Worker),
+            ("all", Role::All),
+        ] {
+            v.insert("TASKLANE_ROLE".into(), name.into());
+            assert_eq!(Settings::from_map(&v).unwrap().role, role);
+        }
+        assert!(Role::All.runs_jobs() && Role::All.serves_console());
+        assert!(!Role::Web.runs_jobs() && Role::Web.serves_console());
+        assert!(Role::Worker.runs_jobs() && !Role::Worker.serves_console());
+        v.insert("TASKLANE_ROLE".into(), "webb".into());
+        assert!(Settings::from_map(&v)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("not one of web, worker, all"));
+        v.insert("TASKLANE_ROLE".into(), "worker".into());
+        v.insert("TASKLANE_BIND".into(), "0.0.0.0:9000".into());
+        assert!(Settings::from_map(&v).unwrap().bind_set);
     }
 
     #[test]

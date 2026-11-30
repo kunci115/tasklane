@@ -9,7 +9,8 @@ use std::time::Instant;
 use tasklane_orchestrator::{Orchestrator, RunResult};
 use tokio::sync::watch;
 
-use crate::leader::Leadership;
+use crate::config::Role;
+use crate::leader::{Leadership, Timing, LEADER_KEY};
 
 /// The console's own approver identity (one admin token = one owner).
 pub async fn ensure_admin(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
@@ -44,6 +45,13 @@ pub fn instance_id() -> String {
     let rnd: String = b.iter().map(|x| format!("{x:02x}")).collect();
     let host = if host.is_empty() { "host" } else { &host };
     format!("{host}-{}-{rnd}", std::process::id())
+}
+
+/// `instance_id` made once per process: the lease owner and the name under which a change to the
+/// connections is recorded.
+pub fn process_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(instance_id)
 }
 
 /// What a shutdown did.
@@ -97,6 +105,41 @@ pub async fn drain(
         interrupted: true,
         aborted,
     }
+}
+
+/// What one process runs in the background, by role.
+pub struct Background {
+    pub role: Role,
+    pub workers: usize,
+    pub retention_days: i64,
+    pub sync_every: Duration,
+    pub database_url: String,
+    pub leader_timing: Timing,
+    pub chat: Option<Arc<crate::chat::ChatBridge>>,
+}
+
+/// Start what the role asks for. `web` starts nothing: it claims no job and holds no lock. `worker` and
+/// `all` start the workers and the reaper (safe in every process) and contend for leadership; the
+/// loops that must run once (sync, pull-request feedback, housekeeping, chat) wait for it.
+pub fn spawn_background(
+    b: Background,
+    orch: &Arc<Orchestrator>,
+    stop: &watch::Receiver<bool>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    if !b.role.runs_jobs() {
+        return vec![];
+    }
+    let (leader, leader_task) =
+        Leadership::spawn(b.database_url, LEADER_KEY, b.leader_timing, stop.clone());
+    let mut tasks = spawn_workers(orch, b.workers, stop);
+    tasks.push(leader_task);
+    tasks.push(spawn_reaper(orch, stop));
+    tasks.push(spawn_housekeeping(orch, b.retention_days, &leader, stop));
+    tasks.push(spawn_sync(orch, b.sync_every, &leader, stop));
+    if let Some(bridge) = b.chat {
+        tasks.push(spawn_chat(bridge, &leader, stop));
+    }
+    tasks
 }
 
 pub fn spawn_workers(

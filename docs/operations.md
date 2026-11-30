@@ -217,7 +217,9 @@ The console covers everything a normal install needs. Environment variables are 
 | `TASKLANE_ENGINE_CMD` | no | Command that starts the agent-engine plug-in. Defaults to the shipped Claude plug-in. |
 | `TASKLANE_SOURCE_ENV` / `TASKLANE_ENGINE_ENV` | no | Comma-separated names of variables to pass to that plug-in. **Nothing else is inherited**, apart from `PATH`. |
 | `TASKLANE_CHAT_CMD`, `TASKLANE_CHAT_ENV` | no | Chat plug-in (see "Chat"). |
-| `TASKLANE_BIND` | no | Listen address, default `127.0.0.1:8080` (`0.0.0.0:8080` in the image). |
+| `TASKLANE_BIND` | no | Listen address, default `127.0.0.1:8080` (`0.0.0.0:8080` in the image). A `worker` process listens only if this is set (the image sets it). |
+| `TASKLANE_ROLE` | no | `all` (default: console, API and jobs in one process), `web` (console, API and webhooks only; claims no job) or `worker` (jobs only, plus `/healthz` and `/readyz`). See "Restarting without downtime". |
+| `TASKLANE_DRAIN_SECS` | no | On SIGTERM or Ctrl-C the daemon stops claiming jobs and waits this long for running ones (default 120, kept between 5 and 3600). What is still running then is stopped and put back in the queue without using an attempt. Keep the container's stop grace period above it (`docker-compose.prod.yml` uses 200 s). |
 | `TASKLANE_PUBLIC_URL` | no | If it starts with `https://`, the session cookie is marked `Secure`. |
 | `TASKLANE_HIDDEN_REPOS` | no | Full repository names, separated by commas (`acme/legacy,acme/sandbox`), kept out of the Repositories list and the live map. Their tickets, runs and approvals go on as before; the Hide button does the same one repository at a time. Read once at start. |
 | `TASKLANE_DATA_DIR` | no | Git mirrors and worktrees, default `./data` (`/data` in the image). Keep it on a volume. |
@@ -322,6 +324,42 @@ Anyone in a registered group can read what `/ask` can read from that repository.
 - **Stuck job?** The reaper returns jobs whose worker died; a ticket that waits too long shows in the console. A paused system shows "paused" on the home page.
 - **`readyz` fails:** the database is unreachable.
 - **Nothing happens after installing the App:** check the repository's mode, that the issue is new (not older than the install), and the daemon log for `sync:` lines.
+
+## Restarting without downtime
+
+Stopping the daemon (SIGTERM, which is what `docker stop` and `systemctl stop` send) goes in this order: it stops claiming jobs, waits up to `TASKLANE_DRAIN_SECS` for the running ones, stops what is still running and puts that job back in the queue (no attempt used, the ticket does not fail), and only then closes the console. While it waits, `/readyz` answers 503 `draining` and `/healthz` stays 200, so a load balancer can take it out. The console in one `all` process is therefore up during the drain, but a new process cannot take the port until the old one has exited.
+
+To restart the console without waiting for a job at all, run it as its own process. The jobs then run in a `worker` process, and restarting `web` takes seconds:
+
+```bash
+# once: start the two processes (the existing service keeps its name, port and volume and becomes the web process)
+docker compose -f docker-compose.prod.yml -f docker-compose.split.yml up -d --build
+
+# restart the console only: a run in progress is not touched
+docker compose -f docker-compose.prod.yml -f docker-compose.split.yml restart tasklane
+
+# restart the job runner: running jobs get up to TASKLANE_DRAIN_SECS, the rest go back to the queue
+docker compose -f docker-compose.prod.yml -f docker-compose.split.yml restart worker
+
+# after an upgrade: rebuild, then replace each process; the web process first
+docker compose -f docker-compose.prod.yml -f docker-compose.split.yml build
+docker compose -f docker-compose.prod.yml -f docker-compose.split.yml up -d --no-deps tasklane
+docker compose -f docker-compose.prod.yml -f docker-compose.split.yml up -d --no-deps worker
+```
+
+What each role does:
+
+- `web`: the console, the API and the webhooks. It claims no job, runs no background loop and takes no lock, so it holds nothing worth waiting for.
+- `worker`: claims and runs jobs, and (as leader, below) the loops that must run once. It has no console. If `TASKLANE_BIND` is set it answers `/healthz` and `/readyz` there (the image sets it, so the image's health check works); otherwise it listens nowhere.
+- `all`: both in one process, as before.
+
+The loops that must run once (reading the ticket source, pull-request feedback, hourly housekeeping, the chat bridge) run only in the process that holds a Postgres advisory lock on a connection of its own. If that process exits or loses its connection, another process tries again every 3 seconds and takes over; the old leader notices a cut connection within 5 seconds. Claiming jobs and returning expired leases are safe in every process, so you can run a second worker while you replace the first. During a handover two processes can briefly both do a sync pass; a pass that finds nothing new changes nothing.
+
+Things to know:
+
+- Both processes need the same `/data` volume (the secrets saved in the console, the live agent logs the console shows, the git checkouts) and the same database. Settings connected in the console (GitHub, the agent) are noticed by the other process within about 15 seconds.
+- The console's **Stop** button for a running agent signals the run through files and a process id under `/data`, so it only reaches a run that is on the same host and in the same process namespace. With separate containers, give `web` `pid: host` or stop the run from the host; otherwise the button reports no run found. This has not been tried here.
+- Upgrades that change the database must keep the old binary working until it has exited: add columns and tables, never drop or rename in the same release.
 
 ## Talking to an agent that is working
 

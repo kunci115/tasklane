@@ -1,6 +1,6 @@
 # 08. Restart without downtime, and disk under control
 
-Two operating problems of the live daemon, with the measured facts, the target design and the order to build it. Status: proposed. Labels: **[read]** seen in code, **[measured]** measured on a busy build host on 2026-11-20, **[guess]** not verified.
+Two operating problems of the live daemon, with the measured facts, the target design and the order to build it. Status: Part A built (A1 to A3, see below); Part B proposed. Labels: **[read]** seen in code, **[measured]** measured on a busy build host on 2026-11-20, **[guess]** not verified.
 
 ## Part A. Restart that does not take the console down
 
@@ -23,18 +23,19 @@ flowchart LR
   K --> S[sync, PR feedback,<br/>housekeeping, chat]
 ```
 
-1. **Roles.** `TASKLANE_ROLE=web|worker|all` (default `all`, nothing changes for existing installs). `web` serves the console, API and webhooks and holds no job. It is stateless and restarts in seconds. `worker` claims and runs jobs. Restarting `web` never waits for a run.
-2. **Ordered shutdown.** Bind the listener first, then start workers. On `SIGTERM`: (1) stop claiming, (2) drain workers up to `TASKLANE_DRAIN_SECS`, (3) hand a still-running job back with `queue.defer` (no attempt used) instead of waiting for `dev_timeout`, (4) close HTTP last. `readyz` returns 503 while draining and `healthz` stays 200. Compose gets `stop_grace_period`.
-3. **Leadership for singleton loops.** `pg_try_advisory_lock` on a dedicated connection. Whoever holds it runs sync, PR feedback, housekeeping and the chat poller. The lock is released by Postgres when the connection dies, so a crash never leaves a stale flag. Two workers can then overlap during a handover.
+1. **Roles.** *(built, A3)* `TASKLANE_ROLE=web|worker|all` (default `all`, nothing changes for existing installs). `web` serves the console, API and webhooks and holds no job. It is stateless and restarts in seconds. `worker` claims and runs jobs. Restarting `web` never waits for a run.
+2. **Ordered shutdown.** *(built, A1)* Bind the listener first, then start workers. On `SIGTERM`: (1) stop claiming, (2) drain workers up to `TASKLANE_DRAIN_SECS`, (3) hand a still-running job back with `queue.defer` (no attempt used) instead of waiting for `dev_timeout`, (4) close HTTP last. `readyz` returns 503 while draining and `healthz` stays 200. Compose gets `stop_grace_period`.
+3. **Leadership for singleton loops.** *(built, A2)* `pg_try_advisory_lock` on a dedicated connection. Whoever holds it runs sync, PR feedback, housekeeping and the chat poller. The lock is released by Postgres when the connection dies, so a crash never leaves a stale flag. Two workers can then overlap during a handover.
 4. **Handover.** The new worker starts and takes the lock only after the old one has released it; the old one drains and exits. Job claims were already safe in parallel.
-5. **Instance id.** The lease owner is `tasklane-{pid}` today; it becomes `host-pid-random` so two daemons never share it.
+5. **Instance id.** *(built, A1)* The lease owner is `tasklane-{pid}` today; it becomes `host-pid-random` so two daemons never share it.
 6. **Rule for overlap.** During a handover the old binary may meet a database already migrated by the new one. Migrations are expand-only (add, never drop or rename in the same release).
-7. **Source side effects.** After a lost lease the worker must not push or comment. Each side effect re-checks its fence immediately before acting.
+7. **Source side effects.** *(not built: the fence still protects database writes only)* After a lost lease the worker must not push or comment. Each side effect re-checks its fence immediately before acting.
 
 ### Build order
-A1 bind first, ordered shutdown, `readyz` draining, instance id. A2 advisory-lock leadership. A3 role split and a `restart.sh` that restarts `web` alone. Each is shippable alone; A1 alone cuts the console outage to the time of the bind.
+Status: **A1, A2 and A3 are built** (branch `restart-without-downtime`); not yet running on the live host. A1 bind first, ordered shutdown, `readyz` draining, instance id. A2 advisory-lock leadership. A3 role split and a `restart.sh` that restarts `web` alone. Each is shippable alone; A1 alone cuts the console outage to the time of the bind.
 
 ### Done when
+Status: the tests for these are in `crates/tasklane-server/tests/restart.rs`; the first bullet (a restart of `web` during a real develop run) has not been tried on the live host.
 - Restarting `web` while a develop run is in flight keeps the console answering `/readyz` 200 within 5 s, and the run is not interrupted.
 - A `worker` restart loses no attempt (job deferred, not failed).
 - A test starts two daemons on one database and shows sync, PR feedback and chat each run in only one.
