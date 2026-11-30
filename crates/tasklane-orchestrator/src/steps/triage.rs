@@ -143,6 +143,32 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     .bind(super::develop::cap(&out.plan))
     .execute(&mut *tx)
     .await?;
+    {
+        // how urgent it looks, and what it waits for: plain rules on the labels and the text
+        let labels: Vec<String> = item
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|l| l.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (priority, why_priority) = tasklane_core::priority_score(&labels, &title, alert_floor);
+        let waits: Vec<String> = tasklane_core::depends_on(&format!("{title}\n{body}"))
+            .into_iter()
+            .filter(|n| *n != t.external_ref)
+            .collect();
+        sqlx::query(
+            "UPDATE tickets SET priority = $2, priority_reasons = $3, depends_on = $4 WHERE id = $1",
+        )
+        .bind(t.id)
+        .bind(priority)
+        .bind(json!(why_priority))
+        .bind(json!(waits))
+        .execute(&mut *tx)
+        .await?;
+    }
     if moved.rows_affected() != 1 {
         return Err(Error::WrongState {
             ticket_id: t.id,

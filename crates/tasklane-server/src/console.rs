@@ -51,6 +51,7 @@ pub fn routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/fragments/ticket/{id}", get(tickets::live_fragment))
         .route("/tickets/{id}/decide", post(tickets::decide_form))
         .route("/tickets/{id}/message", post(tickets::send_message))
+        .route("/tickets/{id}/priority", post(tickets::set_priority))
         .route("/tickets/{id}/retry", post(tickets::retry_form))
         .route("/tickets/{id}/duplicate", post(tickets::duplicate_form))
         .route("/services", get(repos::page))

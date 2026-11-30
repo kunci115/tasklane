@@ -92,7 +92,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
                 "profile": o.profile_for(&t).await,
                 "account_owner": o.account_owner(t.id, &super::text_of(&item, "author")).await,
                 "references": o.references_for(&t.service).await,
-                "messages": pending.0,
+                "messages": o.all_messages(t.id).await,
                 "run_key": format!("t{}", t.id),
                 "tools": o.tools_for(&t.service, "reviewer").await,
                 "diff": diff,
@@ -198,7 +198,12 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             .await
         }
         State::Developing => {
-            o.say(&t, &format!("The reviewer asked for changes: {notes}"))
+            o.say(
+                &t,
+                &format!(
+                    "The reviewer asked for changes: {notes}\n\nThe developer works on it again, and CI runs again on what it changes."
+                ),
+            )
                 .await
         }
         _ => {}

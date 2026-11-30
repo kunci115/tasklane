@@ -128,10 +128,20 @@ pub fn describe_event_full(
             String::new(),
         ),
         "ticket.developing" => (
-            format!(
-                "The developer agent started (attempt {})",
-                d.get("attempt").and_then(Value::as_u64).unwrap_or(1)
-            ),
+            {
+                let n = d.get("attempt").and_then(Value::as_u64).unwrap_or(1);
+                let of = d
+                    .get("of")
+                    .and_then(Value::as_u64)
+                    .map(|m| format!(" of {m}"))
+                    .unwrap_or_default();
+                match d.get("because").and_then(Value::as_str) {
+                    Some(why) => format!(
+                        "Back to the developer agent (attempt {n}{of}) because {why}. CI runs again on what it changes"
+                    ),
+                    None => format!("The developer agent started (attempt {n}{of})"),
+                }
+            },
             "info",
             "zap",
             String::new(),
@@ -711,6 +721,7 @@ pub async fn detail(
         d.state.as_str(),
         "merged" | "closed_done" | "closed_rejected" | "closed_stale" | "closed_duplicate"
     ) {
+        b.push_str(&order_card(&st, id, &sess.csrf, &sess.role).await);
         b.push_str(&message_card(&st, id, &d.state, &sess.csrf).await);
     }
     // layout
@@ -1156,6 +1167,133 @@ async fn message_card(st: &AppState, id: i64, state: &str, csrf: &str) -> String
         }
     ));
     h
+}
+
+/// Where the ticket stands in the queue: its priority and why, what it waits for, and the override.
+async fn order_card(st: &AppState, id: i64, csrf: &str, role: &str) -> String {
+    let row: Option<(i16, Option<i16>, Value, Value, Value)> = sqlx::query_as(
+        "SELECT priority, priority_override, priority_reasons, depends_on, blocked_by FROM tickets WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(st.orch.pool())
+    .await
+    .ok()
+    .flatten();
+    let Some((auto, set, why, deps, blocked)) = row else {
+        return String::new();
+    };
+    let names = |v: &Value, key: Option<&str>| -> String {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| match key {
+                        Some(k) => {
+                            let r = x.get("ref").and_then(Value::as_str)?;
+                            let how = x.get(k).and_then(Value::as_str).unwrap_or("");
+                            Some(format!("#{} ({})", esc(r), esc(how)))
+                        }
+                        None => x.as_str().map(|r| format!("#{}", esc(r))),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
+    };
+    let shown = set.unwrap_or(auto);
+    let mut h = format!(
+        "<div class=\"card\" style=\"margin:1rem 0\"><h2>Order in the queue</h2><p>Priority <strong>{shown}</strong> of 100{}. Higher goes first; a ticket that has waited long moves up by itself.</p>",
+        if set.is_some() {
+            format!(" (set by a person; the rules said {auto})")
+        } else {
+            String::new()
+        }
+    );
+    let reasons: Vec<String> = why
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(esc)).collect())
+        .unwrap_or_default();
+    if !reasons.is_empty() {
+        h.push_str(&format!(
+            "<p class=\"small muted\">From: {}</p>",
+            reasons.join(", ")
+        ));
+    }
+    let waits = names(&deps, None);
+    if !waits.is_empty() {
+        h.push_str(&format!(
+            "<p>Waits for {waits}, written in the issue. It starts when they are merged.</p>"
+        ));
+    }
+    let now = names(&blocked, Some("how"));
+    if !now.is_empty() {
+        h.push_str(&format!(
+            "<p><span class=\"pill warn\">Blocked</span> Still waiting for {now}.</p>"
+        ));
+    }
+    if matches!(role, "owner" | "team_approver") {
+        h.push_str(&format!(
+            "<form method=\"post\" action=\"/tickets/{id}/priority\" class=\"row tight\" style=\"align-items:end;gap:.5rem\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><div class=\"field\" style=\"margin:0\"><label for=\"pr{id}\">Set the priority (0 to 100)</label><input id=\"pr{id}\" type=\"number\" name=\"priority\" min=\"0\" max=\"100\" value=\"{}\"></div><button class=\"btn small\">Set</button><button class=\"btn small\" name=\"reset\" value=\"1\" formnovalidate>Back to the rules</button></form>",
+            esc(csrf),
+            shown
+        ));
+    }
+    h.push_str("</div>");
+    h
+}
+
+#[derive(Deserialize)]
+pub struct PriorityIn {
+    csrf: String,
+    #[serde(default)]
+    priority: String,
+    reset: Option<String>,
+}
+
+pub async fn set_priority(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<PriorityIn>,
+) -> Response {
+    let sess = match guard(&st, &headers).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if !csrf_ok(&st, &headers, &f.csrf).await {
+        return forbidden();
+    }
+    if !matches!(sess.role.as_str(), "owner" | "team_approver") {
+        return forbidden();
+    }
+    let value: Option<i16> = if f.reset.as_deref() == Some("1") {
+        None
+    } else {
+        match f.priority.trim().parse::<i16>() {
+            Ok(n) if (0..=100).contains(&n) => Some(n),
+            _ => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "the priority is a whole number from 0 to 100",
+                )
+                    .into_response()
+            }
+        }
+    };
+    let moved = sqlx::query("UPDATE tickets SET priority_override = $2 WHERE id = $1")
+        .bind(id)
+        .bind(value)
+        .execute(st.orch.pool())
+        .await;
+    if !matches!(moved, Ok(ref r) if r.rows_affected() == 1) {
+        return (StatusCode::NOT_FOUND, "no such ticket").into_response();
+    }
+    let _ = sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ($1, 'ticket.priority_set', $2, $3)")
+        .bind(format!("{}:{}", sess.channel, sess.reference))
+        .bind(id)
+        .bind(serde_json::json!({"priority": value}))
+        .execute(st.orch.pool())
+        .await;
+    redirect(&format!("/tickets/{id}"))
 }
 
 #[derive(Deserialize)]

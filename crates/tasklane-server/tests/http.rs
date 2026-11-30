@@ -4433,3 +4433,77 @@ async fn being_asked_about_risk_is_a_per_repository_choice_that_is_off_by_defaul
         "the choice is shown, ticked"
     );
 }
+
+#[tokio::test]
+async fn an_approver_sets_the_priority_of_a_ticket_and_takes_it_back() {
+    let Some(e) = env().await else { return };
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO tickets (service_id, external_ref, state) SELECT id, 'prio-1', 'queued' FROM services WHERE external_id = 'org/repo' RETURNING id",
+    )
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    let url = format!("/tickets/{id}/priority");
+    let read = || async {
+        sqlx::query_scalar::<_, Option<i16>>("SELECT priority_override FROM tickets WHERE id = $1")
+            .bind(id)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap()
+    };
+    for bad in ["101", "-1", "high", ""] {
+        let (st, _, _) = send(
+            &e.app,
+            form(
+                &url,
+                format!("csrf={}&priority={bad}", e.csrf),
+                Some(e.cookie.clone()),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad:?}");
+    }
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &url,
+            format!("csrf={}&priority=85", e.csrf),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert!(st.is_redirection());
+    assert_eq!(read().await, Some(85));
+    let (_, _, page) = send(
+        &e.app,
+        get(&format!("/tickets/{id}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(
+        page.contains("Priority <strong>85</strong> of 100") && page.contains("set by a person"),
+        "the page shows the override"
+    );
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &url,
+            format!("csrf={}&reset=1", e.csrf),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert!(st.is_redirection());
+    assert_eq!(read().await, None);
+    // no token, no change
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &url,
+            "csrf=wrong&priority=10".into(),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(read().await, None);
+}

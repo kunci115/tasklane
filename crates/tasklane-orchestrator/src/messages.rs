@@ -51,6 +51,23 @@ impl Orchestrator {
         (msgs, ids)
     }
 
+    /// Everything people told the agent on this ticket, given or not, oldest first. The reviewer
+    /// reads these: a decision made after the issue was written (and already given to the developer)
+    /// must not be judged against the original text.
+    pub(crate) async fn all_messages(&self, ticket_id: i64) -> Vec<Value> {
+        let mut rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT author, body FROM ticket_messages WHERE ticket_id = $1 ORDER BY id DESC LIMIT 20",
+        )
+        .bind(ticket_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        rows.reverse();
+        rows.into_iter()
+            .map(|(from, body)| json!({"from": from, "body": body}))
+            .collect()
+    }
+
     pub(crate) async fn mark_messages_delivered(&self, ids: &[i64]) {
         if ids.is_empty() {
             return;

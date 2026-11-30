@@ -115,7 +115,8 @@ impl Queue {
                SELECT id FROM jobs
                WHERE status = 'queued' AND run_after <= now()
                  AND (cardinality($3::text[]) = 0 OR kind = ANY($3))
-               ORDER BY priority DESC, run_after, id
+               ORDER BY priority + LEAST(floor(extract(epoch FROM now() - created_at) / 43200), 20)::int DESC,
+                        run_after, id
                FOR UPDATE SKIP LOCKED
                LIMIT 1)
              RETURNING id, ticket_id, kind, fence, attempts, checkpoint",

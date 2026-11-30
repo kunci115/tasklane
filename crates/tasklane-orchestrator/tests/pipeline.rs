@@ -1527,3 +1527,241 @@ async fn a_repository_that_asks_about_risk_or_always_asks_still_waits_in_full_mo
     drive(&w).await;
     assert_eq!(state(&w.pool, t).await, "awaiting_approval");
 }
+
+// ---- order: dependencies and priority ----
+
+async fn plain_ticket(w: &World, reference: &str, state: &str, depends_on: &str) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO tickets (service_id, external_ref, state, depends_on) SELECT id, $1, $2, $3::jsonb FROM services LIMIT 1 RETURNING id",
+    )
+    .bind(reference)
+    .bind(state)
+    .bind(depends_on)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap()
+}
+
+fn waits_for(w: &World, reference: &str, numbers: &str) {
+    std::fs::write(
+        w.state_dir().join(format!("depends_{reference}.json")),
+        numbers,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_ticket_waits_for_the_ticket_its_text_names_and_starts_when_that_is_merged() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    let blocker = plain_ticket(&w, "41", "awaiting_approval", "[]").await;
+    waits_for(&w, "T-waits", "[41]");
+    let t = ticket(&w, "T-waits").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "queued");
+    assert!(
+        !w.state_dir().join("dev_calls.log").exists(),
+        "no development before the other ticket is done"
+    );
+    let waiting: serde_json::Value =
+        sqlx::query_scalar("SELECT blocked_by FROM tickets WHERE id = $1")
+            .bind(t)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(waiting[0]["ref"], "41");
+    assert!(w.read_state("comments.log").contains("#41"));
+    assert!(audit_actions(&w.pool, t)
+        .await
+        .contains(&"ticket.blocked".to_string()));
+
+    // the other ticket is merged: the job is looked at again and the work goes on to the merge
+    sqlx::query("UPDATE tickets SET state = 'merged' WHERE id = $1")
+        .bind(blocker)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET run_after = now() WHERE ticket_id = $1 AND status = 'queued'")
+        .bind(t)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let waiting: serde_json::Value =
+        sqlx::query_scalar("SELECT blocked_by FROM tickets WHERE id = $1")
+            .bind(t)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(waiting, serde_json::json!([]));
+    assert!(audit_actions(&w.pool, t)
+        .await
+        .contains(&"ticket.unblocked".to_string()));
+}
+
+#[tokio::test]
+async fn nothing_waits_for_a_ticket_that_will_not_come_or_that_waits_back() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    // closed without being done, never made a ticket, and one that waits for this very ticket
+    plain_ticket(&w, "42", "closed_rejected", "[]").await;
+    plain_ticket(&w, "44", "awaiting_approval", r#"["T-loose"]"#).await;
+    waits_for(&w, "T-loose", "[42, 43, 44]");
+    let t = ticket(&w, "T-loose").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    assert!(!audit_actions(&w.pool, t)
+        .await
+        .contains(&"ticket.blocked".to_string()));
+}
+
+#[tokio::test]
+async fn a_ticket_that_failed_still_holds_up_the_ones_waiting_for_it() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    plain_ticket(&w, "45", "failed", "[]").await;
+    waits_for(&w, "T-after-failed", "[45]");
+    let t = ticket(&w, "T-after-failed").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "queued");
+    let waiting: serde_json::Value =
+        sqlx::query_scalar("SELECT blocked_by FROM tickets WHERE id = $1")
+            .bind(t)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(waiting[0]["how"]
+        .as_str()
+        .unwrap()
+        .contains("needs a person"));
+}
+
+#[tokio::test]
+async fn urgent_labels_raise_the_priority_and_a_person_can_set_it() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    // careful repository: the tickets stop at approval, so the waiting jobs can be looked at
+    let plain = ticket(&w, "T-plain").await;
+    let urgent = ticket(&w, "T-urgent").await;
+    drive(&w).await;
+    let p = |t: i64| {
+        let pool = w.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i16>("SELECT priority FROM tickets WHERE id = $1")
+                .bind(t)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(p(plain).await, 50);
+    assert_eq!(p(urgent).await, 100, "urgent (+40) and bug (+10)");
+
+    // a job made for a ticket takes its priority, and a person's override moves the waiting ones
+    let job: i64 = w.queue.enqueue(plain, "develop", 0, 0.0).await.unwrap();
+    let job_priority = || async {
+        sqlx::query_scalar::<_, i16>("SELECT priority FROM jobs WHERE id = $1")
+            .bind(job)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(job_priority().await, 50);
+    sqlx::query("UPDATE tickets SET priority_override = 95 WHERE id = $1")
+        .bind(plain)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(job_priority().await, 95);
+    sqlx::query("UPDATE tickets SET priority_override = NULL WHERE id = $1")
+        .bind(plain)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(job_priority().await, 50);
+}
+
+#[tokio::test]
+async fn the_queue_hands_out_the_higher_priority_first_and_an_old_job_catches_up() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    let a = ticket(&w, "T-a").await;
+    let b = ticket(&w, "T-b").await;
+    sqlx::query("DELETE FROM jobs")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let first = w.queue.enqueue(a, "develop", 50, 0.0).await.unwrap();
+    let second = w.queue.enqueue(b, "develop", 90, 0.0).await.unwrap();
+    let got = w
+        .queue
+        .claim("w", 60.0, &["develop"])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.id, second, "the urgent one jumps the queue");
+
+    // two days of waiting is worth +4: it does not beat 90, but a day-old job beats a fresh one of one point more
+    sqlx::query("UPDATE jobs SET created_at = now() - interval '10 days' WHERE id = $1")
+        .bind(first)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let third = w.queue.enqueue(b, "develop", 60, 0.0).await.unwrap();
+    let got = w
+        .queue
+        .claim("w", 60.0, &["develop"])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.id, first, "10 days old: 50 + 20 beats a fresh 60");
+    let got = w
+        .queue
+        .claim("w", 60.0, &["develop"])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.id, third);
+}
+
+#[tokio::test]
+async fn the_reviewer_is_told_what_people_decided_even_after_the_developer_was_given_it() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    let t = ticket(&w, "T-plain").await;
+    w.orch
+        .add_message(t, "console:admin", "Decision: keep the card number random")
+        .await
+        .unwrap();
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let log = w.read_state("profile.log");
+    let reviewer = log
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|l| l["role"] == "reviewer")
+        .expect("the reviewer ran");
+    assert!(
+        reviewer["messages"]
+            .to_string()
+            .contains("keep the card number random"),
+        "the reviewer saw the decision: {reviewer}"
+    );
+}

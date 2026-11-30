@@ -17,6 +17,7 @@ mod attribution;
 pub mod branch;
 mod converse;
 mod ctx;
+mod deps;
 mod duplicates;
 mod feedback;
 pub mod host;

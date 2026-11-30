@@ -49,7 +49,11 @@ def item(ref):
     body = "The button colour is wrong."
     if "risky" in ref:
         body = "Needs a database migration and a password reset flow."
+    for n in read_json("depends_" + ref + ".json", []):
+        body += f"\nBlocked by #{n}"
     out = {"title": f"Fix {ref}", "body": body, "comments": comments, "state": "open", "is_pull_request": False}
+    if "urgent" in ref:
+        out["labels"] = ["urgent", "bug"]
     if "credit" in ref:
         out["author"] = "nabil"
     if "stranger" in ref:

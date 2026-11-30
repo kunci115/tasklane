@@ -65,6 +65,20 @@ pub(crate) fn check_diff(
     }
 }
 
+/// Why the developer is started again on a ticket that already had a run, for the timeline.
+fn why_again(last_error: Option<&str>) -> Option<&'static str> {
+    let e = last_error?;
+    if e.starts_with("Reviewer asked for changes") {
+        Some("the reviewer asked for changes")
+    } else if e.starts_with("CI failed") || e.starts_with("The checks failed") {
+        Some("CI failed")
+    } else if e.starts_with("People asked for changes on the pull request") {
+        Some("people asked for changes on the pull request")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn cap(s: &str) -> String {
     s.chars().take(200_000).collect()
 }
@@ -84,6 +98,10 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             found: t.state,
             wanted: "queued or developing",
         });
+    }
+    // A ticket that waits for other tickets does not start before they are done.
+    if let Some(r) = o.hold_while_blocked(job, &t).await? {
+        return Ok(r);
     }
     // Admission control: only so many development runs at once.
     let (running,): (i64,) = sqlx::query_as(
@@ -136,7 +154,11 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             &mut tx,
             t.id,
             "ticket.developing",
-            json!({"attempt": t.dev_attempts + 1}),
+            json!({
+                "attempt": t.dev_attempts + 1,
+                "of": o.cfg.max_dev_attempts,
+                "because": why_again(t.last_error.as_deref()),
+            }),
         )
         .await?;
         tx.commit().await?;
