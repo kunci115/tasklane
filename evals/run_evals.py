@@ -81,6 +81,8 @@ def check_case(c, where):
     for k in NEEDS.get(role, ()):
         if k not in c:
             raise CaseError("%s: a %s case needs %r" % (where, role, k))
+    if "profile" in c and not isinstance(c["profile"], dict):
+        raise CaseError("%s: profile must be an object (the repository's settings, for example {\"careful\": true})" % where)
     exp = c.get("expect")
     if not isinstance(exp, dict) or not exp:
         raise CaseError("%s: expect must be a non-empty object" % where)
@@ -144,7 +146,7 @@ def judge(role, expect, out):
 
 
 def params_for(c, max_secs):
-    p = {"role": c["role"], "read_only": True, "profile": {}, "ticket": c["ticket"],
+    p = {"role": c["role"], "read_only": True, "profile": c.get("profile") or {}, "ticket": c["ticket"],
          "budget": {"max_secs": max_secs}}
     for k in ("diff", "candidates", "incident", "device", "observations", "actions", "facts"):
         if k in c:

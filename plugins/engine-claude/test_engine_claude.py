@@ -598,6 +598,22 @@ class Docker(unittest.TestCase):
             with self.assertRaises(m.EngineError, msg=str(bad)):
                 m.env_image_of({"env_image": bad}, "dev")
 
+    def test_a_careful_repository_gets_rules_that_ask_instead_of_assuming_and_others_do_not(self):
+        m = self.load()
+        for role, needle in (("triage", "NOT to assume"), ("dev", "only what the ticket asks"), ("reviewer", "what you could not verify")):
+            self.assertIn(needle, m.build_system(role, {"careful": True}), role)
+            self.assertNotIn(needle, m.build_system(role, {}), role)
+            self.assertNotIn(needle, m.build_system(role, {"careful": "yes"}), "only a true flag counts")
+        # roles the flag does not know are untouched
+        self.assertEqual(m.build_system("duplicate", {"careful": True}), m.build_system("duplicate", {}))
+
+    def test_with_tools_the_agent_is_told_to_look_things_up_first_and_to_say_what_it_did_not_find(self):
+        m = self.load()
+        text = m.build_system("triage", {}, has_tools=True)
+        self.assertIn("Before you plan or change anything", text)
+        self.assertIn("did not find", text)
+        self.assertNotIn("Before you plan or change anything", m.build_system("triage", {}))
+
     def test_the_prompt_says_what_is_installed_and_which_command_checks_the_work(self):
         m = self.load()
         text = m.build_system("dev", {"test_command": "python -m pytest -q"}, env_image="tasklane-env/a:0123456789abcdef")

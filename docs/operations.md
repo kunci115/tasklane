@@ -120,6 +120,20 @@ A path is a directory (`payments/`, matched anywhere in the tree), a file name o
 
 On **Repositories**, open a repository's settings to record short notes ("the staging branch is develop", "never touch `generated/`"). Every agent working on that repository is given them with its instructions. Only people write notes: nothing a model or a ticket says is ever stored there. Up to 20 notes of 1000 characters are used, newest first.
 
+## Asking instead of assuming
+
+By default the triage agent is told to make a reasonable assumption when the ticket leaves something open, and to state it in the plan. That is right for most repositories and it keeps tickets moving. It is wrong where the answer depends on **data the agents cannot see**: a repository that turns a finance export into documents, where one example in the issue stands for hundreds of rows. The plan can say "needs confirmation" and the ticket still goes ahead, because only the `questions` field stops a ticket.
+
+Tick **Ask instead of assuming** in a repository's Settings (owner only) and the three agents are told otherwise:
+
+- **Triage** puts anything the work depends on that the ticket, the repository and the team's tools do not settle into `questions`, even when a reasonable assumption exists: how real data looks when only an example is given, which of two fields or files is meant, whether a rule also changes cases the ticket does not mention. The ticket then waits for the reporter (it shows as waiting for an answer, and the question is posted on the issue). The plan states only what was checked.
+- **The developer** changes only what the ticket asks, takes the narrower reading when there are two, and ends with a `REMAINING:` line naming what a person must check against real data. The issue then stays open after the merge, and the ticket page has the button to finish it.
+- **The reviewer** says in its notes what it could not verify.
+
+Every agent in a repository that has a tool on the Knowledge page is also told to use it on the key terms of the ticket before it plans, and to say what it looked up and what it looked for and did not find.
+
+The setting changes what the agents are told. It does not add a check: the model can still assume. Two evaluation cases (`triage-careful-*`) measure it; run them after changing the wording.
+
 ## Which ticket goes first, and tickets that wait for others
 
 **Priority.** Every ticket has a priority from 0 to 100 (normal is 50), worked out at triage by plain rules, never by the model: words like `urgent`, `critical`, `p0`, `blocker`, `outage` or `hotfix` in a label or the title add 40; `high`, `p1`, `important` or `security` add 20; `bug`, `defect` or `regression` add 10; `low`, `p3`, `minor` or `nice to have` take 20 off; a ticket made from a security alert adds 30. Words that push equally hard count once. The ticket page shows the number and where it came from, in **Order in the queue**, where an owner or team approver can set another number or go back to the rules. The job queue always hands out the highest priority first, so an urgent issue that arrives later goes ahead of older ones; a run that has already started is never interrupted. Every 12 hours of waiting counts as one extra point (up to 20), so a low-priority ticket is never left for ever. A change of priority applies to the jobs of that ticket that are still waiting.

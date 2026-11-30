@@ -339,6 +339,7 @@ pub async fn page(
         let browser_v = profile.get("browser").and_then(Value::as_bool) == Some(true);
         let attach_v = profile.get("attachments").and_then(Value::as_bool) != Some(false);
         let careful_v = profile.get("ask_on_risk").and_then(Value::as_bool) == Some(true);
+        let nodoubt_v = profile.get("careful").and_then(Value::as_bool) == Some(true);
         let rules_v = profile
             .get("review_rules")
             .and_then(Value::as_array)
@@ -391,6 +392,7 @@ pub async fn page(
 <div class=\"field\"><label for=\"br{id}\"><input id=\"br{id}\" type=\"checkbox\" name=\"browser\" value=\"on\"{}> Let the developer use a browser</label><div class=\"hint\">Needs the preview above. The developer can then open the app, click, type, read the page, the console messages and the network requests, and take screenshots, only on the preview address inside the sandbox. Works with the Docker sandbox built with Obscura and the egress-limited network (see the operations guide).</div></div>\
 <div class=\"field\"><label for=\"at{id}\"><input id=\"at{id}\" type=\"checkbox\" name=\"attachments\" value=\"on\"{}> Let the agents look at pictures and PDFs in the issue</label><div class=\"hint\">Screenshots and PDF files (up to 5, 5 MB each) shown in the issue or its comments are downloaded by tasklane and opened by the agent. Files from people with no link to the repository are seen by triage only, never by the developer. Turn this off if issues may hold private pictures.</div></div>\
 <div class=\"field\"><label for=\"ar{id}\"><input id=\"ar{id}\" type=\"checkbox\" name=\"ask_on_risk\" value=\"on\"{}> Ask a person about risky tickets, even in full mode</label><div class=\"hint\">Off (the default): full mode runs on its own from issue to merge, and a person is needed only when something fails. On: a risky ticket waits for approval first, meaning a high risk level, an issue from someone who is not a collaborator, a change to a protected path or a very big change, or a reviewer who wants a person to decide.</div></div>
+<div class=\"field\"><label for=\"nd{id}\"><input id=\"nd{id}\" type=\"checkbox\" name=\"careful\" value=\"on\"{}> Ask instead of assuming (for repositories that handle money or data)</label><div class=\"hint\">Off (the default): the agents make a reasonable assumption and state it in the plan. On: triage puts anything the work depends on that nobody settled, such as how real data looks when only an example is given, into questions, and the ticket waits for the reporter; the developer changes only what the ticket asks, takes the narrower reading and says what a person must check against real data; the reviewer says what it could not verify.</div></div>
 <div class=\"field\"><label for=\"rr{id}\">Review rules for this repository</label><textarea id=\"rr{id}\" name=\"review_rules\" rows=\"3\" placeholder=\"Every new table has a migration&#10;New screens are translated to both languages\">{}</textarea><div class=\"hint\">One rule per line (up to 10). The reviewer checks them besides its fixed list: a change that breaks one is sent back to the developer as a <code>repo_rules</code> finding. The fixed list is <code>ticket_mismatch</code>, <code>bug</code>, <code>security</code>, <code>missing_tests</code>, <code>breaks_existing</code>, <code>repo_rules</code> and <code>performance</code>.</div></div>
 <div class=\"field\"><label for=\"rs{id}\">The reviewer may not block on</label><input id=\"rs{id}\" type=\"text\" name=\"review_skip\" maxlength=\"200\" value=\"{}\" placeholder=\"performance, missing_tests\"><div class=\"hint\">Categories, separated by commas, that the reviewer only notes on the issue and never sends back. Empty means all seven can block.</div></div>
 <div class=\"field\"><label for=\"tb{id}\">Branch pull requests go to</label><input id=\"tb{id}\" type=\"text\" name=\"target_branch\" maxlength=\"100\" value=\"{}\" placeholder=\"{}\"><div class=\"hint\">Empty means the default branch. With another branch (for example dev), the issue stays open after the merge and tasklane closes it once the change reaches the default branch.</div></div>\
@@ -439,6 +441,7 @@ pub async fn page(
             if browser_v { " checked" } else { "" },
             if attach_v { " checked" } else { "" },
             if careful_v { " checked" } else { "" },
+            if nodoubt_v { " checked" } else { "" },
             esc(&rules_v),
             esc(&skip_v),
             esc(target_v),
@@ -874,6 +877,8 @@ pub struct ProfileIn {
     #[serde(default)]
     ask_on_risk: Option<String>,
     #[serde(default)]
+    careful: Option<String>,
+    #[serde(default)]
     review_rules: String,
     #[serde(default)]
     review_skip: String,
@@ -1030,7 +1035,7 @@ pub async fn set_profile(
     }
     let _ = sqlx::query("UPDATE services SET agent_profile = agent_profile || $2 WHERE id = $1")
         .bind(id)
-        .bind(json!({"system": system, "test_command": cmd, "preview_command": pcmd, "preview_port": port, "target_branch": target, "branch_pattern": pattern, "promote_workflow": promote, "model": model, "docs": docs, "browser": browser, "attachments": f.attachments.as_deref() == Some("on"), "ask_on_risk": f.ask_on_risk.as_deref() == Some("on"), "review_rules": rules, "review_skip": skip}))
+        .bind(json!({"system": system, "test_command": cmd, "preview_command": pcmd, "preview_port": port, "target_branch": target, "branch_pattern": pattern, "promote_workflow": promote, "model": model, "docs": docs, "browser": browser, "attachments": f.attachments.as_deref() == Some("on"), "ask_on_risk": f.ask_on_risk.as_deref() == Some("on"), "careful": f.careful.as_deref() == Some("on"), "review_rules": rules, "review_skip": skip}))
         .execute(st.orch.pool())
         .await;
     let _ = sqlx::query("INSERT INTO audit_events (actor, action, detail) VALUES ('console:admin', 'service.profile', $1)")
