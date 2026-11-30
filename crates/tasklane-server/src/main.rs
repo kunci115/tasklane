@@ -137,6 +137,7 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
         base_engine: s.engine.clone(),
         public_url: s.public_url.clone(),
         metrics_token: s.metrics_token.clone(),
+        metrics_open: s.metrics_open,
         alert_secret: s.alert_secret.clone(),
         siem_token: s.siem_token.clone(),
     });

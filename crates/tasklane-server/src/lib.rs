@@ -36,6 +36,8 @@ pub struct AppState {
     pub public_url: Option<String>,
     /// `/metrics` is served only when this is set, and only to a caller that sends it as a bearer token.
     pub metrics_token: Option<String>,
+    /// With this on, `/metrics` is served to anybody who can reach the port and the token is not asked for.
+    pub metrics_open: bool,
     /// Alerts are accepted only when this is set, signed with it (HMAC-SHA256 of the body).
     pub alert_secret: Option<String>,
     /// The audit log can be read by a SIEM only when this is set, as a bearer token.

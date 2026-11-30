@@ -123,6 +123,7 @@ async fn env() -> Option<Env> {
         base_engine: spec(),
         public_url: None,
         metrics_token: Some("metrics-token-for-tests-1234".into()),
+        metrics_open: false,
         alert_secret: Some("alert-secret-for-tests-123456".into()),
         siem_token: Some("siem-token-for-tests-1234567".into()),
     });

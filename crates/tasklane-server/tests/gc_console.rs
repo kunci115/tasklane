@@ -163,6 +163,7 @@ async fn env_full(mode: GcMode, ops: bool, steward: bool) -> Option<Env> {
         base_engine: spec(),
         public_url: None,
         metrics_token: Some(METRICS.into()),
+        metrics_open: false,
         alert_secret: None,
         siem_token: None,
     });

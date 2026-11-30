@@ -40,21 +40,39 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
 }
 
-/// Prometheus text metrics. Off unless `TASKLANE_METRICS_TOKEN` is set (16 characters or more);
-/// then the caller sends it as `Authorization: Bearer <token>`.
-async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+/// What `/metrics` answers to a caller, or `None` to let it through. With `TASKLANE_METRICS_OPEN=1`
+/// anybody is let in and no token is asked for. Otherwise the endpoint is off (404) unless
+/// `TASKLANE_METRICS_TOKEN` is set (16 characters or more), and then the caller must send it as
+/// `Authorization: Bearer <token>` (401 when it does not).
+/// Cost: O(1) for the open and the off cases, O(length of the token) for the comparison, which takes
+/// the same time whatever the caller sent.
+fn metrics_gate(open: bool, want: Option<&str>, authorization: Option<&str>) -> Option<StatusCode> {
     use subtle::ConstantTimeEq;
-    let Some(want) = st.metrics_token.as_deref() else {
-        return StatusCode::NOT_FOUND.into_response();
+    if open {
+        return None;
+    }
+    let Some(want) = want else {
+        return Some(StatusCode::NOT_FOUND);
     };
-    let got = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
+    let got = authorization
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
     let same: bool = got.as_bytes().ct_eq(want.as_bytes()).into();
-    if !same {
-        return StatusCode::UNAUTHORIZED.into_response();
+    if same {
+        None
+    } else {
+        Some(StatusCode::UNAUTHORIZED)
+    }
+}
+
+/// Prometheus text metrics, gated by `metrics_gate`: off unless a token or the open setting is on.
+async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let authorization = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if let Some(refusal) = metrics_gate(st.metrics_open, st.metrics_token.as_deref(), authorization)
+    {
+        return refusal.into_response();
     }
     let pool = st.orch.pool();
     let mut out = String::new();
@@ -353,4 +371,49 @@ async fn webhook(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byte
         }
     }
     StatusCode::ACCEPTED.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "metrics-token-for-tests-1234";
+
+    #[test]
+    fn metrics_do_not_exist_without_a_token_and_need_it_with_one() {
+        assert_eq!(metrics_gate(false, None, None), Some(StatusCode::NOT_FOUND));
+        assert_eq!(
+            metrics_gate(false, None, Some("Bearer anything")),
+            Some(StatusCode::NOT_FOUND),
+            "a header does not turn the endpoint on"
+        );
+        assert_eq!(
+            metrics_gate(false, Some(TOKEN), None),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            metrics_gate(
+                false,
+                Some(TOKEN),
+                Some("Bearer wrong-token-of-the-same-size")
+            ),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            metrics_gate(false, Some(TOKEN), Some(TOKEN)),
+            Some(StatusCode::UNAUTHORIZED),
+            "the word Bearer is part of the header"
+        );
+        assert_eq!(
+            metrics_gate(false, Some(TOKEN), Some(&format!("Bearer {TOKEN}"))),
+            None
+        );
+    }
+
+    #[test]
+    fn open_metrics_ask_for_no_token_whatever_was_sent() {
+        assert_eq!(metrics_gate(true, None, None), None);
+        assert_eq!(metrics_gate(true, Some(TOKEN), None), None);
+        assert_eq!(metrics_gate(true, Some(TOKEN), Some("Bearer wrong")), None);
+    }
 }
