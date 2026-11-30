@@ -43,7 +43,7 @@ pub async fn page(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let rows = sqlx::query("SELECT id, channel, ref, role, github_login, credit_coauthor, console_token_hint FROM principals ORDER BY (channel = 'console') DESC, channel, ref").fetch_all(st.orch.pool()).await.unwrap_or_default();
+    let rows = sqlx::query("SELECT id, channel, ref, role, github_login, credit_coauthor, console_token_hint, (SELECT count(*) FROM api_tokens k WHERE k.principal_id = principals.id) AS mcp_tokens FROM principals ORDER BY (channel = 'console') DESC, channel, ref").fetch_all(st.orch.pool()).await.unwrap_or_default();
     let mut b = head(
         "People",
         "Who can approve changes. Being in a chat group never gives that right.",
@@ -58,10 +58,10 @@ pub async fn page(
 <div><span class=\"pill warn\">team approver</span><p class=\"small muted\">Approves up to level 2 (migrations, login and permissions, deploy, CI).</p></div>\
 <div><span class=\"pill\">member</span><p class=\"small muted\">Listed for reference. Cannot approve.</p></div></div></div>",
     );
-    b.push_str("<div class=\"card flush\"><div class=\"scroll\"><table><thead><tr><th>Where</th><th>Identity</th><th>Role</th><th>Credit in GitHub history</th><th>Console sign-in</th><th></th></tr></thead><tbody>");
+    b.push_str("<div class=\"card flush\"><div class=\"scroll\"><table><thead><tr><th>Where</th><th>Identity</th><th>Role</th><th>Credit in GitHub history</th><th>Console sign-in</th><th>AI tools</th><th></th></tr></thead><tbody>");
     if rows.is_empty() {
         b.push_str(&format!(
-            "<tr><td colspan=\"6\">{}</td></tr>",
+            "<tr><td colspan=\"7\">{}</td></tr>",
             empty("users", "Nobody yet")
         ));
     }
@@ -101,8 +101,18 @@ pub async fn page(
                 sess.csrf
             )
         };
+        let mcp: i64 = r.get("mcp_tokens");
+        let mcp_cell = if mcp == 0 {
+            "<span class=\"muted small\">none</span>".to_string()
+        } else {
+            format!(
+                "<span class=\"small\">{mcp} token{}</span> <form method=\"post\" action=\"/people/{id}/mcp-tokens/remove\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn small\" data-confirm=\"Revoke every AI tool token of this person?\">Revoke all</button></form>",
+                if mcp == 1 { "" } else { "s" },
+                sess.csrf
+            )
+        };
         b.push_str(&format!(
-            "<tr><td>{}</td><td>{}{}</td><td><span class=\"pill {pill}\">{}</span></td><td>{credit_form}</td><td>{signin}</td><td style=\"text-align:right\">{}</td></tr>",
+            "<tr><td>{}</td><td>{}{}</td><td><span class=\"pill {pill}\">{}</span></td><td>{credit_form}</td><td>{signin}</td><td>{mcp_cell}</td><td style=\"text-align:right\">{}</td></tr>",
             esc(&channel),
             esc(&reference),
             if builtin {
@@ -320,6 +330,32 @@ pub async fn make_token(
     render(&st, &sess.csrf, "people", "Sign-in token", &b)
         .await
         .into_response()
+}
+
+/// Revoke every AI tool token of a person, as when they leave. Their console sign-in is a different thing and stays
+/// until it is turned off. Cost: O(log T + t) for the t tokens, and one audit row.
+pub async fn remove_mcp_tokens(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<CsrfIn>,
+) -> Response {
+    let sess = match guard(&st, &headers).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if !csrf_ok(&st, &headers, &f.csrf).await {
+        return forbidden();
+    }
+    let n = crate::mcp::token::revoke_all(st.orch.pool(), id).await;
+    if n > 0 {
+        let _ = sqlx::query("INSERT INTO audit_events (actor, action, detail) VALUES ($1, 'mcp.tokens_revoked', $2)")
+            .bind(format!("{}:{}", sess.channel, sess.reference))
+            .bind(json!({"principal_id": id, "tokens": n}))
+            .execute(st.orch.pool())
+            .await;
+    }
+    redirect("/people")
 }
 
 pub async fn remove_token(

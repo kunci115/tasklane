@@ -89,6 +89,17 @@ CREATE TABLE principals (
   UNIQUE (channel, ref)
 );
 
+-- Personal tokens for a developer's own AI tool (15-mcp-for-developers.md). Only the SHA-256 of a token is kept.
+CREATE TABLE api_tokens (
+  id            bigserial PRIMARY KEY,
+  principal_id  bigint NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  token_hash    text NOT NULL UNIQUE,
+  hint          text NOT NULL,                 -- the last four characters
+  label         text NOT NULL DEFAULT '',
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  last_used_at  timestamptz
+);
+
 -- Chat groups registered to a service.
 CREATE TABLE chat_groups (
   id           bigserial PRIMARY KEY,

@@ -8,6 +8,7 @@ pub mod connections;
 pub mod console;
 pub mod doctor;
 pub mod leader;
+pub mod mcp;
 mod ops;
 mod outcomes;
 pub mod reports;

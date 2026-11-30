@@ -721,6 +721,26 @@ async fn the_owners_are_told_once_for_each_round_of_questions_about_a_ticket_mad
 }
 
 #[tokio::test]
+async fn a_question_on_a_ticket_made_through_a_developers_ai_tool_is_told_to_the_owners_too() {
+    let Some(e) = env().await else { return };
+    people(&e, &[("101", "owner")]).await;
+    let id = asked(&e, "20", "mcp:github:alice", None, &["Which environment?"]).await;
+    // a ticket its own author made on GitHub, with the same person's name, is not this message's business
+    asked(&e, "21", "github:alice", None, &["its author has GitHub"]).await;
+    e.bridge.announce_questions().await;
+    assert_eq!(destinations(&e), vec!["101"]);
+    let text = e.last_text();
+    assert!(
+        text.contains("#20")
+            && text.contains("1. Which environment?")
+            && text.contains(&format!("https://tasklane.example/tickets/{id}")),
+        "{text}"
+    );
+    e.bridge.announce_questions().await;
+    assert_eq!(e.sent().len(), 1, "told once");
+}
+
+#[tokio::test]
 async fn with_no_owner_to_tell_the_ticket_counts_as_told() {
     let Some(e) = env().await else { return };
     let id = asked(&e, "9", "console:admin", None, &["Delete for good?"]).await;

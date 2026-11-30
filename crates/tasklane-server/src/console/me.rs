@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::ui::{head, icon, render};
-use super::{csrf_ok, forbidden, guard, redirect, AppState};
+use super::{csrf_ok, forbidden, guard, redirect, AppState, Session};
 use crate::esc;
 
 const CALL: Duration = Duration::from_secs(10);
@@ -82,9 +82,176 @@ pub async fn page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
             icon("plus")
         ));
     }
+    b.push_str(&mcp_card(&st, &sess, &headers).await);
     render(&st, &sess.csrf, "me", "My account", &b)
         .await
         .into_response()
+}
+
+/// The row of the person a session is: the admin token is the built-in `console:admin`. Cost: one statement through
+/// the unique key, O(log P).
+async fn principal_id(st: &AppState, sess: &Session) -> Option<i64> {
+    sqlx::query_scalar("SELECT id FROM principals WHERE channel = $1 AND ref = $2")
+        .bind(&sess.channel)
+        .bind(&sess.reference)
+        .fetch_optional(st.orch.pool())
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The card for the AI tool tokens of the person signed in: what a token can do, the tokens they hold, a form for
+/// a new one, and the address to put in the tool. Cost: two statements, O(log P + t) for t tokens.
+async fn mcp_card(st: &AppState, sess: &Session, headers: &HeaderMap) -> String {
+    let Some(pid) = principal_id(st, sess).await else {
+        return String::new();
+    };
+    let base = crate::mcp::base_url(st, headers);
+    let mut rows = String::new();
+    for t in crate::mcp::token::list(st.orch.pool(), pid).await {
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td><code>…{}</code></td><td>{}</td><td>{}</td><td style=\"text-align:right\"><form method=\"post\" action=\"/me/mcp-token/{}/remove\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn small danger\" data-confirm=\"Revoke this token? The AI tool that uses it stops working.\">{} Revoke</button></form></td></tr>",
+            if t.label.is_empty() { "<span class=\"muted\">no label</span>".to_string() } else { esc(&t.label) },
+            esc(&t.hint),
+            esc(&t.created),
+            t.last_used.as_deref().map(esc).unwrap_or_else(|| "<span class=\"muted\">never</span>".to_string()),
+            t.id,
+            esc(&sess.csrf),
+            icon("trash")
+        ));
+    }
+    let table = if rows.is_empty() {
+        "<p class=\"muted\">You have no token yet.</p>".to_string()
+    } else {
+        format!("<div class=\"scroll\"><table><thead><tr><th>Label</th><th>Token</th><th>Made (UTC)</th><th>Last used (UTC)</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>")
+    };
+    let may_answer = if matches!(sess.role.as_str(), "owner" | "team_approver") {
+        "answer the agent on any ticket"
+    } else {
+        "answer the agent on the tickets you made"
+    };
+    format!(
+        "<div class=\"card\" style=\"margin-top:1rem\"><h2>AI tools (MCP)</h2>\
+<p>Let your own AI tool (Claude Code, Cursor, Codex, Gemini CLI) check where tickets stand and hand work to the orchestrator. A token acts as you, <strong>{}</strong> ({}): through it a tool can read the tickets, make tickets whose plan always waits for a person to approve it, and {}. It cannot approve, merge, release or change a setting.</p>{table}\
+<form method=\"post\" action=\"/me/mcp-token\" autocomplete=\"off\" style=\"margin-top:.8rem\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><div class=\"row\">\
+<div><label for=\"ml\">Label (which machine or tool)</label><input id=\"ml\" type=\"text\" name=\"label\" maxlength=\"40\" placeholder=\"for example: work laptop, Claude Code\" style=\"width:20rem\"></div>\
+<div class=\"row tight\"><button class=\"btn primary\">{} Create a token</button></div></div>\
+<p class=\"hint\">The token is shown once; only a hash is kept, so a lost one is replaced, not recovered. Up to {} tokens each. The address of the server is <code>{}/mcp</code>. Revoke a token the moment a machine is lost or changes hands.</p></form></div>",
+        esc(&format!("{}:{}", sess.channel, sess.reference)),
+        esc(&sess.role.replace('_', " ")),
+        may_answer,
+        esc(&sess.csrf),
+        icon("plus"),
+        crate::mcp::token::MAX_PER_PERSON,
+        esc(&base)
+    )
+}
+
+#[derive(Deserialize)]
+pub struct McpIn {
+    csrf: String,
+    #[serde(default)]
+    label: String,
+}
+
+/// Make an AI tool token for the person signed in. It is shown once, with the commands that put it in a tool, and
+/// only its hash is kept.
+/// Cost: O(1) statements (the person, the insert, one audit row).
+pub async fn make_mcp_token(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(f): Form<McpIn>,
+) -> Response {
+    let sess = match guard(&st, &headers).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if !csrf_ok(&st, &headers, &f.csrf).await {
+        return forbidden();
+    }
+    let Some(pid) = principal_id(&st, &sess).await else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "You are not on the People list.",
+        )
+            .into_response();
+    };
+    let token = match crate::mcp::token::create(st.orch.pool(), pid, &f.label).await {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "You already hold {} tokens. Revoke one you do not use first.",
+                    crate::mcp::token::MAX_PER_PERSON
+                ),
+            )
+                .into_response()
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The token could not be made.",
+            )
+                .into_response()
+        }
+    };
+    let me = format!("{}:{}", sess.channel, sess.reference);
+    let _ = sqlx::query(
+        "INSERT INTO audit_events (actor, action, detail) VALUES ($1, 'mcp.token_created', $2)",
+    )
+    .bind(&me)
+    .bind(json!({"label": crate::mcp::token::clean_label(&f.label)}))
+    .execute(st.orch.pool())
+    .await;
+    let base = crate::mcp::base_url(&st, &headers);
+    let mut b = head(
+        "AI tool token",
+        "",
+        "<a class=\"btn\" href=\"/me\">Back to My account</a>",
+    );
+    b.push_str(&format!(
+        "<div class=\"card\"><p>Copy it now. It is shown <strong>once</strong>; if it is lost, make a new one.</p><p><code style=\"word-break:break-all;font-size:1.05rem\">{token}</code></p>\
+<h2>Claude Code</h2><pre style=\"white-space:pre-wrap;word-break:break-all\">claude mcp add --transport http orchestrator {url}/mcp --header \"Authorization: Bearer {token}\"</pre>\
+<h2>Other tools</h2><p>Any tool that speaks MCP over HTTP takes the same address and the same header. As JSON, the way Cursor and Gemini CLI read it (the key for the address is <code>url</code>, or <code>httpUrl</code> in Gemini CLI):</p>\
+<pre style=\"white-space:pre-wrap;word-break:break-all\">{{\"mcpServers\": {{\"orchestrator\": {{\"url\": \"{url}/mcp\", \"headers\": {{\"Authorization\": \"Bearer {token}\"}}}}}}}}</pre>\
+<p class=\"hint\">The token sits in that tool's own settings file, so keep the file private. It works only on this network. Revoke it here under AI tools if the machine is lost.</p></div>",
+        token = esc(&token),
+        url = esc(&base),
+    ));
+    render(&st, &sess.csrf, "me", "AI tool token", &b)
+        .await
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CsrfIn {
+    csrf: String,
+}
+
+/// Revoke one of the person's own tokens. Cost: O(log T) statements, two.
+pub async fn remove_mcp_token(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    Form(f): Form<CsrfIn>,
+) -> Response {
+    let sess = match guard(&st, &headers).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if !csrf_ok(&st, &headers, &f.csrf).await {
+        return forbidden();
+    }
+    if let Some(pid) = principal_id(&st, &sess).await {
+        if crate::mcp::token::revoke(st.orch.pool(), pid, id).await {
+            let _ = sqlx::query("INSERT INTO audit_events (actor, action, detail) VALUES ($1, 'mcp.token_revoked', '{}')")
+                .bind(format!("{}:{}", sess.channel, sess.reference))
+                .execute(st.orch.pool())
+                .await;
+        }
+    }
+    redirect("/me")
 }
 
 #[derive(Deserialize)]

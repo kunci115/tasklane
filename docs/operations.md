@@ -347,6 +347,30 @@ The app reads where its user's reports stand with the same kind of token: `GET /
 
 The text of a report crosses the network as it is: on plain HTTP it is not hidden. Tell people not to write personal data in it.
 
+## MCP: the developers' own AI tools
+
+A developer can connect the AI tool they already use (Claude Code, Cursor, Codex, Gemini CLI, an editor's assistant) to the orchestrator, to ask where tickets stand and to hand work over without opening the console. The endpoint is `POST /mcp` on the console's address; nothing is set in the environment. The design, the contract and the risks are in `docs/design/15-mcp-for-developers.md`.
+
+**Give somebody access.**
+
+1. Under **People**, add them (a GitHub login, role *member*; a member cannot approve anything) and press **Create a sign-in** for them.
+2. They sign in to the console, open **My account**, and under **AI tools (MCP)** write a label (which machine or tool) and press **Create a token**. The page shows the token once, with the command for Claude Code:
+
+   ```
+   claude mcp add --transport http orchestrator https://tasklane.example.com/mcp --header "Authorization: Bearer tlm_..."
+   ```
+
+   Other tools take the same address and the same `Authorization` header in their own settings file. An owner who wants one for themselves needs nothing first: the admin token has a My account page too.
+3. In the tool, ask it to list the orchestrator's repositories. `claude mcp list` (or `/mcp` in Claude Code) shows whether it connected.
+
+**What a token can do.** It acts as the person, with their role: read the tickets of every repository the console shows (not the hidden or archived ones), make tickets, and answer the agent on the tickets the person made (owners and team approvers on any ticket). It cannot approve, reject, merge, release, stop or retry anything, and it cannot change a setting. **A ticket made this way always waits for a person to approve its plan**, whatever the repository's mode, carries the label `from-mcp`, and counts against 30 tickets a person a day (`DAILY_TICKETS` in `crates/tasklane-server/src/mcp/tools.rs`). When the agent asks a question on such a ticket, the owners get it on Telegram, like a ticket made in the console.
+
+**Take access away.** The person revokes a token on My account (a lost laptop). For somebody who left: People, **Revoke all** in the *AI tools* column, and **Remove** (removing a person removes their tokens). A revoked token stops working on the next call. The audit log has `mcp.token_created`, `mcp.token_revoked`, `mcp.tokens_revoked` and `mcp.ticket_created`.
+
+**When it does not work.** `401`: the token is wrong, revoked or not sent as `Authorization: Bearer`. `403`: the request carried an `Origin` of another address (a browser, or a proxy that rewrites `Host`). `405` on `GET` is normal: the client tried to open a stream and goes on with `POST`. "No repository called x": the repository is hidden, archived or spelled differently; the answer lists the ones that exist. A tool that speaks only stdio can reach the endpoint through a bridge such as `mcp-remote`.
+
+The token crosses the network as it is: plain HTTP on the LAN, like the console. Do not make the console reachable from outside the network before it is behind HTTPS.
+
 ## 6. Chat (Telegram)
 
 Set `TASKLANE_CHAT_CMD="python3 -I /opt/tasklane/plugins/chat-telegram/chat_telegram.py"` and `TASKLANE_CHAT_ENV=TELEGRAM_BOT_TOKEN`, and put the bot token in the environment. Create the bot with BotFather and turn **privacy mode off** (or make it an admin) so it sees commands in groups; see `plugins/chat-telegram/README.md`.

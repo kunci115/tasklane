@@ -1,0 +1,116 @@
+# 15. The orchestrator for the developers' own AI tools (MCP)
+
+A developer works with an AI tool of their own: Claude Code, Cursor, Codex, Gemini CLI, Copilot in an editor. They want to ask it "where does ticket 192 stand?" and say "hand this to the orchestrator", without opening the console. The orchestrator serves the Model Context Protocol (MCP) for that: one address, a personal token, six tools.
+
+Status: built (the endpoint, the tokens, the pages that make them, the tests). Run with the real Claude Code CLI (2.1.314) against a scratch instance on 2026-11-26: it connected over HTTP with the token, listed the tools, made a ticket and read it back. Cursor, Codex, Gemini CLI and the editors were not tried: they take the same address and the same header (section 6).
+
+## 1. Decisions
+
+| Decision | Why |
+|---|---|
+| **An endpoint on the orchestrator (`POST /mcp`), not a program every developer installs.** | One command connects a tool, there is nothing to update on each machine, and the data and the rules (hidden repositories, limits, who may answer) stay in one place. A tool that only speaks stdio can reach it through a bridge such as `mcp-remote`. |
+| **Plain Streamable HTTP: one POST, one JSON answer. No stream, no session.** | Every tool is a quick question or a short write, so there is nothing to stream. A restart of the daemon costs a client nothing, and there is no session to keep or expire. `GET` and `DELETE` answer `405`, which the protocol allows. |
+| **A personal token (`tlm_` and 64 hex characters), not the console sign-in.** | A token lives in the settings file of a tool, where it is copied, pasted in a chat or left on a laptop. It must not open the console. It is also made for one machine, shown once, listed with the day it was last used, and revoked alone. Only its SHA-256 is kept. |
+| **A token acts as one person, with that person's role, and does only what the six tools do.** | Least privilege. The tools read, hand work over and answer the agent. There is no tool that approves, merges, releases, stops, retries, or changes a setting or a tool credential. |
+| **A ticket made through MCP always waits for a person to approve its plan, whatever the repository's mode and the level.** | The tool may have read hostile text on the way (a web page, an issue, a log) and may be told to file work. The approval is the one gate between that and code. It is the same rule the report button for apps has. |
+| **The reporter is `mcp:<channel>:<ref>`.** | A daily limit of its own (30, the console's is 10), a duplicate rule of its own, and a ticket that can be told from one made in the console. The owners are told when the agent asks a question on it (`announce_questions` knows the prefix), because the person's tool may be closed. |
+| **A person answers the agent on the tickets they made; owners and team approvers on any.** | The console's message form is for those two roles. A person who made a ticket has to be able to answer its questions, or it dies as stale after 14 days (ticket 158 did that). |
+| **What a tool says about a ticket is bounded and labelled as data.** | A plan, a question and a title can carry text from people outside the team. Answers carry no diff, no issue body, no log. Long text is cut. The server's `instructions` and the tool descriptions say to read it as data. |
+| **Hidden and archived repositories do not exist here.** | Same as the console: the list in `console/repos.rs` and the repository's own `hidden` flag. |
+| **A failure the model can act on is a result with `isError`, not a protocol error.** | The model reads "there is no repository called x; these exist: ..." and tries again. A database message never reaches it. |
+
+## 2. Flow
+
+```
+the developer's AI tool
+  -> POST /mcp  (Authorization: Bearer tlm_...)
+  -> the Origin is this server's own, or there is none -> the token is a person's -> JSON-RPC -> the tool
+
+create_ticket  -> the issue on the source (label from-mcp, "Reported through MCP, by <who>") + a ticket + a triage job
+               -> triage (read only): a plan and a level; questions -> needs_info
+               -> a person approves: Telegram button or ticket page          <- never through MCP
+               -> develop in the sandbox -> pull request -> CI -> AI review -> merge -> a person releases
+get_ticket / list_tickets   at any time
+reply_to_agent              when the ticket waits for an answer (get_ticket shows the questions)
+```
+
+## 3. The contract
+
+**Endpoint.** `POST /mcp`, body one JSON-RPC message or a batch of at most 20, at most 128 KiB. Protocol versions `2025-06-18`, `2025-03-26` and `2024-11-05`: a client that asks for another gets the newest. A `MCP-Protocol-Version` header that names none of them is a `400`. A request is answered in the same response with `200` and one JSON body; a notification, or an answer a client sends, gets `202` and no body. `GET` and `DELETE` get `405`.
+
+**Who is calling.** `Authorization: Bearer tlm_...` on every request. No token, a token of the wrong shape, an unknown one and a revoked one all get the same `401` with `WWW-Authenticate: Bearer`. A request that carries an `Origin` header must carry this server's own address in it (`Host`): a page in a browser is never an MCP client, and this closes DNS rebinding. That check comes first, before the token is looked at.
+
+**Tools.** Every argument object is closed: an unknown field is an error the model can read.
+
+| Tool | Arguments | What it answers | Writes |
+|---|---|---|---|
+| `list_repositories` | none | `repositories[]`: `repo`, `mode`, `takes_tickets`, `open_tickets` | no |
+| `list_tickets` | `repo`, `status` (`active` default, `waiting`, `finished`, `all`), `mine`, `limit` (1 to 50, 20) | `tickets[]`, newest first: `id`, `repo`, `issue`, `title`, `state`, `status` (plain words), `waiting_for` (`approval`, `answer`, `decision`, `person` or null), `risk_level`, `pull_request`, `released`, `mine`, `updated` | no |
+| `get_ticket` | `id`, or `repo` and `issue` | state in plain words and what happens next, `waiting_for`, `risk` and why, the plan (cut at 4000 characters), `questions` while it waits for an answer, `approvals`, `pull_request` with its link, `branch`, `ci_runs`, `development_attempts`, `last_error` (cut at 600), the last 12 events, links to the ticket page and the issue | no |
+| `create_ticket` | `repo`, `title` (one line, 200), `description` (Markdown, 8000) | `created`, `id`, `repo`, `issue`, `state`, `status`, `next`, links. The same title again in a day returns the first ticket with `created: false` | the issue on the source, a ticket, a triage job, an audit row `mcp.ticket_created` |
+| `reply_to_agent` | `id`, `message` (up to 10000) | `answered` (the ticket waited for an answer: it goes on the issue and back to triage) or `queued` (the agent reads it at its next run) | a message, an audit row (`ticket.answered` or `ticket.message`) |
+| `orchestrator_status` | none | who you are and your role, tickets made today against the limit, `paused`, jobs running and queued, tickets by state, how many wait for a person, how many repositories | no |
+
+`repo` is `owner/name` in any case, or the name alone when one repository has it. A repository that is only watched takes no ticket. The words for the states are one `match` over every state, with a test that fails when a state has none.
+
+**Settings.** None. `TASKLANE_PUBLIC_URL` sets the address in the links (otherwise the address the request came to is used). The daily limit, 30 tickets a person, is `DAILY_TICKETS` in `crates/tasklane-server/src/mcp/tools.rs`.
+
+**Tokens.** Table `api_tokens` (migration `0045`): the person (`principals`, deleting the person deletes the tokens), the hash, the last four characters, a label of up to 40 characters, when it was made and last used (written at most once a minute). A person holds at most 10. My account makes and revokes their own; People shows how many each person holds and revokes them all. Audit rows: `mcp.token_created`, `mcp.token_revoked`, `mcp.tokens_revoked`.
+
+## 4. Cost
+
+| What | Cost |
+|---|---|
+| Every call | O(1) for the `Origin`, then one statement through the unique index on the hash, O(log T) for T tokens; one more write per token per minute at most |
+| `initialize`, `ping`, `tools/list` | O(1) (the tool list is built once) |
+| `list_repositories` | one statement, O(R) for R repositories, each with a count of its open tickets through the unique key on the repository |
+| `list_tickets` | one statement for the repositories when one is named, one for the tickets: O(n log k) for n matching tickets and k <= 50 rows (a sort by update time) |
+| `get_ticket` | one for the ticket and up to three through the ticket's indexes (questions, approvals, the last 12 events): O(log n + k) |
+| `create_ticket` | what a report costs (a count and a duplicate lookup through `tickets_reporter_idx`, one call to the source, one insert), plus one statement for the repositories and one audit row |
+| `reply_to_agent` | one statement, then `answer_question` or `add_message`: O(1) statements and, for an answer, one call to the source that puts it on the issue |
+| `orchestrator_status` | five statements: tickets by state O(n) over the visible repositories (a scan, as `/metrics` does), jobs running and queued O(W + Q), the person's tickets of the day through `tickets_reporter_idx`, repositories O(R) |
+| A token page | O(log P + t) for the person's t tokens, at most 10 |
+| Cleaning the text | O(n), n <= 8000 characters |
+
+## 5. Risks
+
+| Risk | Control | Residual |
+|---|---|---|
+| A token leaks: a settings file is copied, pasted in a chat, or a laptop is lost | Only the hash is kept; shown once; one per machine, with a label and the day it was last used; the person revokes it on My account, an owner revokes every one of a person on People, and taking the person off the list removes theirs | Whoever holds it can read the tickets of every visible repository, make up to 30 a day (each waits for a person) and answer on that person's tickets until it is revoked. On plain HTTP anyone who can read the LAN traffic can take it |
+| The tool reads hostile text and is told to act (prompt injection) | No tool approves, merges, releases, stops or changes anything; a ticket made through MCP always waits for a person; 30 a day; the `instructions` and the tool descriptions say that ticket text is data | A model that obeys text in a ticket and files tickets or sends replies; a person who approves a plan without reading it |
+| A web page the developer visits calls the server from their browser | Every request needs the bearer token, which a page does not have; there is no cookie to ride; an `Origin` that is not this server's own is refused first | None found |
+| A tool shows what the person should not see | Hidden and archived repositories are not here; no diff, no issue body, no log, no secret; text is cut; a database message never leaves the journal | A plan or an error that holds something sensitive is seen by every person with a token, as it is by everyone signed in to the console |
+| A loop makes tickets without end | 30 a day for the person, the same title returns the first ticket, a ticket costs one triage and then waits for an approval | Up to 30 issues on a repository before somebody notices |
+| Somebody answers for another person | `reply_to_agent` works on the tickets the person made; owners and team approvers on any, as the ticket page does | An approver who answers wrongly |
+| A description mentions a person or a team, and GitHub notifies them | None beyond what the console's issue form already allows: the description is the task, so it is not fenced the way an app's report is | A model that was fooled can ping people from a ticket; the daily limit bounds it |
+| SQL or pattern injection through a repository name | Every statement binds its arguments; a name is matched in code, not in a `LIKE` | None found |
+
+## 6. Setting it up
+
+1. An owner adds the person under **People** (a GitHub login, role *member* is enough: a member cannot approve anything) and makes them a sign-in (**Create a sign-in**). An owner who wants a token for themselves needs nothing: the admin token has one too.
+2. The person signs in to the console, opens **My account**, **AI tools (MCP)**, writes a label and presses **Create a token**. The page shows the token once, with the commands.
+3. In Claude Code:
+
+   ```
+   claude mcp add --transport http orchestrator https://tasklane.example.com/mcp --header "Authorization: Bearer tlm_..."
+   ```
+
+   Other tools take the same address and the same header; where they keep it differs (a `mcpServers` object with `url` and `headers` in Cursor, `httpUrl` in Gemini CLI, `bearer_token_env_var` in Codex, `servers` with `type: http` in VS Code). Read the tool's MCP page; none of them was tried against this server.
+4. Ask the tool "list the orchestrator's repositories". `claude mcp list` (or `/mcp` in Claude Code) shows whether it connected.
+
+Revoking: My account, **Revoke**; for somebody who left, People, **Revoke all** and **Remove**. A token stops working at once.
+
+A `401` is a token that is wrong, revoked or missing. A `403` is a request with an `Origin` of another address (a browser, or a proxy that rewrites `Host`). A `405` on `GET` is normal: the client tried to open a stream and carries on with `POST`.
+
+## 7. Left out on purpose
+
+- **Approve, reject, merge, release, stop, retry, promote.** They stay on the buttons their holders already use. A tool that could press them would make the approval a formality the first time a model is fooled.
+- **A stream and messages from the server.** No client uses them for this yet, and they would bring back a session to keep.
+- **OAuth.** The protocol describes it for HTTP servers; a static bearer token that every client lets the user put in a header is what the LAN needs. Single sign-on would replace section 3's "Who is calling" and nothing else.
+- **HTTPS.** Plain HTTP on the LAN, like the console and the report API. The token crosses the network as it is. Put the console behind HTTPS before it is reachable from anywhere else.
+- **Permissions per repository.** Everybody sees every visible repository, as in the console.
+- **A setting for the daily limit.** It is a constant until somebody needs another number.
+
+## 8. Tests
+
+`crates/tasklane-server/tests/mcp.rs` (real Postgres, the fake plug-in): the token (none, malformed, unknown, revoked, removed with the person, only the hash stored, `last_used_at`), the handshake for each protocol version, notifications, batches and every protocol error, the `Origin` rule, the repositories a person may use, a ticket made (the issue, the label, the reporter, the approval flag, the triage job, the audit row, the repeat, another person's same title), every refusal (watched, hidden, archived, unknown, ambiguous, too long, the source failing, the limit), the lists and filters, `get_ticket` in full and the hidden ones not found, the replies (the person's own, another's, an approver, finished, hidden, too long), the status, and the pages that make and revoke tokens (shown once, a member cannot reach People, a wrong CSRF token, the limit of 10, removing a person). Unit tests: every state has words, the filters, the repository lookup, the text cleaning, the origin and bearer rules. `tests/chat.rs`: the owners are told about a question on a ticket made through MCP.

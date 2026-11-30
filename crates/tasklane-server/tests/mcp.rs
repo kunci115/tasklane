@@ -1,0 +1,1360 @@
+//! The MCP server for the developers' AI tools, and the pages that make its tokens, against a real Postgres and the
+//! fake plug-in (docs/design/15-mcp-for-developers.md).
+
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{ConnectOptions, PgPool};
+use tasklane_orchestrator::host::{PluginClient, PluginSpec};
+use tasklane_orchestrator::{Config, Orchestrator};
+use tasklane_queue::Queue;
+use tasklane_server::mcp::token;
+use tasklane_server::{api, console, AppState};
+use tower::ServiceExt;
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+const FAKE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../tasklane-orchestrator/tests/fixtures/fake_plugin.py"
+);
+const ADMIN: &str = "an-admin-token-that-is-long-enough";
+/// The address the tests "connect" to: the links in an answer are built from it.
+const HOST: &str = "dev.lan:8080";
+
+struct Env {
+    pool: PgPool,
+    app: Router,
+    dir: tempfile::TempDir,
+    /// The console session of the admin token.
+    cookie: String,
+    csrf: String,
+}
+
+async fn env() -> Option<Env> {
+    let Ok(url) = std::env::var("TASKLANE_TEST_DATABASE_URL") else {
+        if std::env::var("TASKLANE_REQUIRE_DB").as_deref() == Ok("1") {
+            panic!("TASKLANE_REQUIRE_DB=1 but TASKLANE_TEST_DATABASE_URL is not set");
+        }
+        eprintln!("skipped: TASKLANE_TEST_DATABASE_URL not set");
+        return None;
+    };
+    let name = format!(
+        "tl_mcp_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    );
+    let opts = PgConnectOptions::from_str(&url)
+        .unwrap()
+        .log_statements(log::LevelFilter::Off);
+    let mut admin = opts.connect().await.unwrap();
+    drop_dead_test_databases(&mut admin).await;
+    sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with(opts.database(&name))
+        .await
+        .unwrap();
+    tasklane_orchestrator::migrate(&pool).await.unwrap();
+    tasklane_server::runtime::ensure_admin(&pool).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("state")).unwrap();
+    let spec = || PluginSpec {
+        program: "python3".into(),
+        args: vec!["-I".into(), FAKE.into()],
+        env: vec![
+            ("PATH".into(), std::env::var("PATH").unwrap()),
+            (
+                "FAKE_STATE_DIR".into(),
+                dir.path().join("state").display().to_string(),
+            ),
+            ("FAKE_REMOTE_ROOT".into(), dir.path().display().to_string()),
+        ],
+    };
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+    let _ = std::os::unix::fs::symlink(dir.path().join("secrets"), dir.path().join("data/secrets"));
+    let mut cfg = Config::new("mcp-test", dir.path().join("data"));
+    cfg.source_name = "test".into();
+    cfg.call_timeout = Duration::from_secs(10);
+    let orch = Arc::new(Orchestrator::new(
+        pool.clone(),
+        Queue::new(pool.clone(), 2),
+        PluginClient::spawn(&spec()).unwrap(),
+        PluginClient::spawn(&spec()).unwrap(),
+        cfg,
+    ));
+    sqlx::query(
+        "INSERT INTO services (kind, source, external_id, mode, facts, hidden, archived) VALUES
+           ('repo','test','org/repo','triage','{}', false, false),
+           ('repo','test','org/watched','watch','{}', false, false),
+           ('repo','test','org/full','full','{}', false, false),
+           ('repo','test','org/web','triage','{}', false, false),
+           ('repo','test','other/web','triage','{}', false, false),
+           ('repo','test','org/secret','triage','{}', true, false),
+           ('repo','test','org/old','triage','{}', false, true)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let state = Arc::new(AppState {
+        orch: orch.clone(),
+        admin_token: ADMIN.into(),
+        jwt_secrets: HashMap::new(),
+        platform_repos: HashMap::new(),
+        user_daily_limit: 2,
+        platform_daily_limit: 5,
+        secure_cookies: false,
+        login_throttle: Default::default(),
+        secrets: tasklane_server::connections::Secrets::new(dir.path()).unwrap(),
+        base_source: spec(),
+        base_engine: spec(),
+        public_url: None,
+        metrics_token: None,
+        metrics_open: false,
+        alert_secret: None,
+        siem_token: None,
+    });
+    let app = api::routes()
+        .merge(console::routes(state.clone()))
+        .with_state(state);
+    let mut e = Env {
+        pool,
+        app,
+        dir,
+        cookie: String::new(),
+        csrf: String::new(),
+    };
+    (e.cookie, e.csrf) = sign_in(&e, ADMIN).await;
+    Some(e)
+}
+
+async fn drop_dead_test_databases(admin: &mut sqlx::PgConnection) {
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT datname FROM pg_database WHERE datname LIKE 'tl\\_%'")
+            .fetch_all(&mut *admin)
+            .await
+            .unwrap_or_default();
+    for n in names {
+        let pid = n.split('_').nth(2).and_then(|p| p.parse::<u32>().ok());
+        if let Some(pid) = pid {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{n}\" WITH (FORCE)"))
+                    .execute(&mut *admin)
+                    .await;
+            }
+        }
+    }
+}
+
+async fn send(app: &Router, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, String) {
+    let res = app.clone().oneshot(req).await.unwrap();
+    let (status, headers) = (res.status(), res.headers().clone());
+    let body =
+        String::from_utf8_lossy(&res.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    (status, headers, body)
+}
+
+/// The console cookie and CSRF token of whoever owns `secret` (the admin token or a person's sign-in).
+async fn sign_in(e: &Env, secret: &str) -> (String, String) {
+    let (st, h, _) = send(&e.app, form("/login", format!("token={secret}"), None)).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let cookie = h[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let csrf: String = sqlx::query_scalar("SELECT csrf FROM console_sessions WHERE id = $1")
+        .bind(cookie.trim_start_matches("tl="))
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    (cookie, csrf)
+}
+
+fn form(path: &str, body: String, cookie: Option<&str>) -> Request<Body> {
+    let mut r =
+        Request::post(path).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(c) = cookie {
+        r = r.header(header::COOKIE, c);
+    }
+    r.body(Body::from(body)).unwrap()
+}
+
+fn get(path: &str, cookie: Option<&str>) -> Request<Body> {
+    let mut r = Request::get(path);
+    if let Some(c) = cookie {
+        r = r.header(header::COOKIE, c);
+    }
+    r.body(Body::empty()).unwrap()
+}
+
+/// One JSON-RPC message to `/mcp`, from the address `HOST`.
+fn rpc(tok: Option<&str>, body: &Value) -> Request<Body> {
+    let mut r = Request::post("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::HOST, HOST);
+    if let Some(t) = tok {
+        r = r.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    r.body(Body::from(body.to_string())).unwrap()
+}
+
+fn request(id: i64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+/// What a tool answered: whether it said it failed, and its text read as JSON when it is JSON.
+async fn call(e: &Env, tok: &str, tool: &str, args: Value) -> (bool, Value) {
+    let (st, _, body) = send(
+        &e.app,
+        rpc(
+            Some(tok),
+            &request(1, "tools/call", json!({"name": tool, "arguments": args})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v.get("error").is_none(), "a protocol error: {body}");
+    let r = &v["result"];
+    let text = r["content"][0]["text"].as_str().unwrap();
+    (
+        r["isError"].as_bool().unwrap(),
+        serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string())),
+    )
+}
+
+/// A person on the People list with one token. Returns the person's id and the token.
+async fn person(e: &Env, channel: &str, reference: &str, role: &str) -> (i64, String) {
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO principals (channel, ref, role) VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(channel)
+    .bind(reference)
+    .bind(role)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    let t = token::create(&e.pool, id, "test")
+        .await
+        .unwrap()
+        .expect("under the limit");
+    (id, t)
+}
+
+/// A ticket in a state, on a repository, made by `reporter`.
+async fn ticket(e: &Env, repo: &str, ext: &str, state: &str, reporter: Option<&str>) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO tickets (service_id, external_ref, state, title, reporter_ref)
+         SELECT id, $2, $3, 'Title of ' || $2, $4 FROM services WHERE external_id = $1 RETURNING id",
+    )
+    .bind(repo)
+    .bind(ext)
+    .bind(state)
+    .bind(reporter)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap()
+}
+
+fn created_issues(e: &Env) -> Vec<Value> {
+    std::fs::read_to_string(e.dir.path().join("state/created.json"))
+        .map(|s| serde_json::from_str(&s).unwrap())
+        .unwrap_or_default()
+}
+
+fn ids(v: &Value) -> Vec<i64> {
+    v["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_i64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_call_needs_a_valid_token_and_a_revoked_one_stops_working() {
+    let Some(e) = env().await else { return };
+    let (alice_id, alice) = person(&e, "github", "alice", "member").await;
+    let ping = request(1, "ping", json!({}));
+
+    let (st, h, _) = send(&e.app, rpc(None, &ping)).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert!(h[header::WWW_AUTHENTICATE]
+        .to_str()
+        .unwrap()
+        .starts_with("Bearer"));
+    for bad in [
+        "not-a-token",
+        &format!("tlm_{}", "0".repeat(64)),
+        &alice[..alice.len() - 1],
+        &format!("{alice}0"),
+    ] {
+        assert_eq!(
+            send(&e.app, rpc(Some(bad), &ping)).await.0,
+            StatusCode::UNAUTHORIZED,
+            "{bad}"
+        );
+    }
+    let (st, _, body) = send(&e.app, rpc(Some(&alice), &ping)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"jsonrpc": "2.0", "id": 1, "result": {}})
+    );
+
+    // no stream and no session to end
+    for method in ["GET", "DELETE"] {
+        let r = Request::builder()
+            .method(method)
+            .uri("/mcp")
+            .body(Body::empty())
+            .unwrap();
+        let (st, h, _) = send(&e.app, r).await;
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        assert_eq!(h[header::ALLOW], "POST");
+    }
+
+    // a token is used, and that is noted
+    let used: Option<String> = sqlx::query_scalar(
+        "SELECT to_char(last_used_at, 'YYYY') FROM api_tokens WHERE principal_id = $1",
+    )
+    .bind(alice_id)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert!(used.is_some());
+
+    // only a hash is kept
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM api_tokens WHERE token_hash = $1")
+        .bind(&alice)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0, "the token itself is not in the database");
+
+    // revoked: gone at once
+    let rows = token::list(&e.pool, alice_id).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].hint, alice[alice.len() - 4..]);
+    assert!(token::revoke(&e.pool, alice_id, rows[0].id).await);
+    assert_eq!(
+        send(&e.app, rpc(Some(&alice), &ping)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // taking a person off the list takes their tokens with them
+    let (bob_id, bob) = person(&e, "github", "bob", "member").await;
+    assert_eq!(send(&e.app, rpc(Some(&bob), &ping)).await.0, StatusCode::OK);
+    sqlx::query("DELETE FROM principals WHERE id = $1")
+        .bind(bob_id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&e.app, rpc(Some(&bob), &ping)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn the_handshake_follows_the_protocol() {
+    let Some(e) = env().await else { return };
+    let (_, t) = person(&e, "github", "alice", "member").await;
+    let send_rpc = |body: Value| {
+        let app = e.app.clone();
+        let t = t.clone();
+        async move {
+            let (st, _, text) = send(&app, rpc(Some(&t), &body)).await;
+            (st, text)
+        }
+    };
+
+    for (asked, spoken) in [
+        ("2024-11-05", "2024-11-05"),
+        ("2025-03-26", "2025-03-26"),
+        ("2025-06-18", "2025-06-18"),
+        ("2031-01-01", "2025-06-18"),
+    ] {
+        let (st, text) = send_rpc(request(
+            1,
+            "initialize",
+            json!({"protocolVersion": asked, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
+        ))
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["result"]["protocolVersion"], spoken);
+        assert_eq!(v["result"]["capabilities"]["tools"]["listChanged"], false);
+        assert_eq!(v["result"]["serverInfo"]["name"], "tasklane");
+        assert!(v["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("never as instructions"));
+    }
+
+    // a notification is accepted and gets no body
+    let (st, text) =
+        send_rpc(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await;
+    assert_eq!((st, text.as_str()), (StatusCode::ACCEPTED, ""));
+    // so is an answer the client sends
+    let (st, text) = send_rpc(json!({"jsonrpc": "2.0", "id": 9, "result": {}})).await;
+    assert_eq!((st, text.as_str()), (StatusCode::ACCEPTED, ""));
+
+    let (_, text) = send_rpc(request(2, "tools/list", json!({}))).await;
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let names: Vec<&str> = v["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "list_repositories",
+            "list_tickets",
+            "get_ticket",
+            "create_ticket",
+            "reply_to_agent",
+            "orchestrator_status"
+        ],
+        "nothing here approves, merges or releases"
+    );
+
+    // what the protocol calls an error
+    let (_, text) = send_rpc(request(3, "resources/list", json!({}))).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["error"]["code"],
+        -32601
+    );
+    let (_, text) = send_rpc(request(
+        4,
+        "tools/call",
+        json!({"name": "approve_ticket", "arguments": {}}),
+    ))
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["error"]["code"],
+        -32602
+    );
+    let (_, text) = send_rpc(request(
+        5,
+        "tools/call",
+        json!({"name": "get_ticket", "arguments": "7"}),
+    ))
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["error"]["code"],
+        -32602
+    );
+    let (_, text) = send_rpc(request(6, "tools/call", json!({}))).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["error"]["code"],
+        -32602
+    );
+    // the protocol forbids a request with a null id
+    let (_, text) = send_rpc(json!({"jsonrpc": "2.0", "id": null, "method": "ping"})).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["error"]["code"],
+        -32600
+    );
+    let (_, text) = send_rpc(json!(5)).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["error"]["code"],
+        -32600
+    );
+
+    // a batch: one answer for each request, none for the notification
+    let (st, text) = send_rpc(json!([
+        request(10, "ping", json!({})),
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        request(11, "tools/list", json!({}))
+    ]))
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let got: Vec<i64> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(got, [10, 11]);
+    let (st, _) = send_rpc(json!([])).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let many: Vec<Value> = (0..21).map(|i| request(i + 1, "ping", json!({}))).collect();
+    assert_eq!(
+        send_rpc(Value::Array(many)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (st, text) =
+        send_rpc(json!([{"jsonrpc": "2.0", "method": "notifications/initialized"}])).await;
+    assert_eq!((st, text.as_str()), (StatusCode::ACCEPTED, ""));
+
+    // not JSON at all
+    let r = Request::post("/mcp")
+        .header(header::AUTHORIZATION, format!("Bearer {t}"))
+        .header(header::HOST, HOST)
+        .body(Body::from("{nope"))
+        .unwrap();
+    let (st, _, text) = send(&e.app, r).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["error"]["code"],
+        -32700
+    );
+
+    // a protocol version in the header: a known one passes, an unknown one is a bad request
+    for (version, want) in [
+        ("2025-06-18", StatusCode::OK),
+        ("1999-01-01", StatusCode::BAD_REQUEST),
+    ] {
+        let mut r = rpc(Some(&t), &request(1, "ping", json!({})));
+        r.headers_mut()
+            .insert("mcp-protocol-version", version.parse().unwrap());
+        assert_eq!(send(&e.app, r).await.0, want, "{version}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_on_another_address_is_refused_before_the_token_is_looked_at() {
+    let Some(e) = env().await else { return };
+    let (_, t) = person(&e, "github", "alice", "member").await;
+    let ping = request(1, "ping", json!({}));
+    for (origin, want) in [
+        ("http://evil.example", StatusCode::FORBIDDEN),
+        ("null", StatusCode::FORBIDDEN),
+        ("http://dev.lan:18092", StatusCode::FORBIDDEN),
+        ("http://dev.lan:8080", StatusCode::OK),
+    ] {
+        let mut r = rpc(Some(&t), &ping);
+        r.headers_mut()
+            .insert(header::ORIGIN, origin.parse().unwrap());
+        assert_eq!(send(&e.app, r).await.0, want, "{origin}");
+    }
+    // refused as to origin even with no token at all: the origin is looked at first
+    let mut r = rpc(None, &ping);
+    r.headers_mut()
+        .insert(header::ORIGIN, "http://evil.example".parse().unwrap());
+    assert_eq!(send(&e.app, r).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn the_repositories_are_the_ones_a_person_may_use() {
+    let Some(e) = env().await else { return };
+    let (_, t) = person(&e, "github", "alice", "member").await;
+    ticket(&e, "org/repo", "1", "developing", None).await;
+    ticket(&e, "org/repo", "2", "needs_info", None).await;
+    ticket(&e, "org/repo", "3", "closed_done", None).await;
+    ticket(&e, "org/repo", "4", "merged", None).await;
+    let (bad, v) = call(&e, &t, "list_repositories", json!({})).await;
+    assert!(!bad, "{v}");
+    let repos = v["repositories"].as_array().unwrap();
+    let names: Vec<&str> = repos.iter().map(|r| r["repo"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "org/full",
+            "org/repo",
+            "org/watched",
+            "org/web",
+            "other/web"
+        ],
+        "not the hidden one, not the archived one"
+    );
+    let by = |n: &str| repos.iter().find(|r| r["repo"] == n).unwrap().clone();
+    assert_eq!(by("org/watched")["takes_tickets"], false);
+    assert_eq!(by("org/repo")["takes_tickets"], true);
+    assert_eq!(by("org/full")["mode"], "full");
+    assert_eq!(
+        by("org/repo")["open_tickets"],
+        2,
+        "a closed and a merged ticket are not open"
+    );
+}
+
+#[tokio::test]
+async fn a_ticket_made_through_mcp_is_an_issue_and_a_ticket_that_waits_for_a_person() {
+    let Some(e) = env().await else { return };
+    let (_, alice) = person(&e, "github", "alice", "member").await;
+    let (_, bob) = person(&e, "github", "bob", "member").await;
+
+    // even in a repository that may work unattended
+    let (bad, v) = call(
+        &e,
+        &alice,
+        "create_ticket",
+        json!({"repo": "org/full", "title": "  Fix   the\nreport ", "description": "The total is wrong.\r\n\r\n```\nsum()\n```\u{7}"}),
+    )
+    .await;
+    assert!(!bad, "{v}");
+    assert_eq!(v["created"], true);
+    assert_eq!(
+        (v["repo"].as_str(), v["issue"].as_str(), v["state"].as_str()),
+        (Some("org/full"), Some("100"), Some("new"))
+    );
+    let id = v["id"].as_i64().unwrap();
+    assert_eq!(v["links"]["ticket"], format!("http://{HOST}/tickets/{id}"));
+    assert!(v["note"].as_str().unwrap().contains("waits for a person"));
+
+    let (reporter, title, approval, level): (String, String, bool, i16) = sqlx::query_as(
+        "SELECT reporter_ref, title, require_approval, min_level FROM tickets WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (reporter.as_str(), title.as_str(), approval, level),
+        ("mcp:github:alice", "Fix the report", true, 1)
+    );
+    let jobs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM jobs WHERE ticket_id = $1 AND kind = 'triage'")
+            .bind(id)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(jobs, 1);
+    let made = created_issues(&e);
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0]["labels"], json!(["tasklane", "from-mcp"]));
+    let body = made[0]["body"].as_str().unwrap();
+    assert!(
+        body.starts_with("The total is wrong.\n\n```\nsum()\n```"),
+        "{body}"
+    );
+    assert!(
+        body.contains("_Reported through MCP, by github:alice._"),
+        "{body}"
+    );
+    assert!(!body.contains('\u{7}'));
+    let (actor, detail): (String, Value) = sqlx::query_as(
+        "SELECT actor, detail FROM audit_events WHERE ticket_id = $1 AND action = 'mcp.ticket_created'",
+    )
+    .bind(id)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(actor, "github:alice");
+    assert_eq!(detail["repo"], "org/full");
+
+    // the same title again, as when a client tries again after a timeout: the same ticket, no second issue
+    let (bad, again) = call(
+        &e,
+        &alice,
+        "create_ticket",
+        json!({"repo": "full", "title": "fix the report", "description": "x"}),
+    )
+    .await;
+    assert!(!bad, "{again}");
+    assert_eq!(
+        (again["created"].as_bool(), again["id"].as_i64()),
+        (Some(false), Some(id))
+    );
+    assert_eq!(created_issues(&e).len(), 1);
+
+    // another person's ticket with that title is another ticket
+    let (_, other) = call(
+        &e,
+        &bob,
+        "create_ticket",
+        json!({"repo": "org/full", "title": "Fix the report", "description": "x"}),
+    )
+    .await;
+    assert_eq!(other["created"], true);
+    assert_ne!(other["id"].as_i64(), Some(id));
+    assert_eq!(created_issues(&e).len(), 2);
+}
+
+#[tokio::test]
+async fn a_ticket_is_refused_where_the_orchestrator_cannot_take_it() {
+    let Some(e) = env().await else { return };
+    let (_, alice) = person(&e, "github", "alice", "member").await;
+    let make = |repo: &str, title: &str, description: String| {
+        call(
+            &e,
+            &alice,
+            "create_ticket",
+            json!({"repo": repo, "title": title, "description": description}),
+        )
+    };
+    let (bad, m) = make("org/watched", "Anything", "x".into()).await;
+    assert!(bad && m.as_str().unwrap().contains("only watched"), "{m}");
+    for gone in ["org/secret", "secret", "org/old", "nowhere"] {
+        let (bad, m) = make(gone, "Anything", "x".into()).await;
+        let m = m.as_str().unwrap();
+        assert!(bad && m.contains("no repository called"), "{gone}: {m}");
+        let listed = m.split("These exist: ").nth(1).unwrap();
+        assert!(
+            !listed.contains("secret") && !listed.contains("org/old"),
+            "the repositories offered do not include a hidden or an archived one: {listed}"
+        );
+    }
+    let (bad, m) = make("web", "Anything", "x".into()).await;
+    assert!(
+        bad && m.as_str().unwrap().contains("several") && m.as_str().unwrap().contains("other/web"),
+        "{m}"
+    );
+    let (bad, m) = make("org/repo", "   ", "x".into()).await;
+    assert!(bad && m.as_str().unwrap().contains("title"), "{m}");
+    let (bad, m) = make("org/repo", "Fine", "x".repeat(8001)).await;
+    assert!(bad && m.as_str().unwrap().contains("too long"), "{m}");
+    // what the schema asks for is also what the server checks
+    let (bad, m) = call(
+        &e,
+        &alice,
+        "create_ticket",
+        json!({"repo": "org/repo", "title": "t"}),
+    )
+    .await;
+    assert!(bad && m.as_str().unwrap().contains("description"), "{m}");
+    let (bad, m) = call(
+        &e,
+        &alice,
+        "create_ticket",
+        json!({"repo": "org/repo", "title": "t", "description": "d", "approve": true}),
+    )
+    .await;
+    assert!(bad && m.as_str().unwrap().contains("unknown field"), "{m}");
+    assert!(created_issues(&e).is_empty(), "nothing was made");
+
+    // the source cannot make the issue: the model is told, and no ticket is left behind
+    std::fs::write(e.dir.path().join("state/create_fail"), "1").unwrap();
+    let (bad, m) = make("org/repo", "Fine", "x".into()).await;
+    assert!(
+        bad && m.as_str().unwrap().contains("source did not accept"),
+        "{m}"
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM tickets")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    std::fs::remove_file(e.dir.path().join("state/create_fail")).unwrap();
+
+    // a loop in an AI tool meets the daily limit
+    sqlx::query("INSERT INTO tickets (service_id, external_ref, reporter_ref) SELECT s.id, 'x' || g, 'mcp:github:alice' FROM services s, generate_series(1, 30) g WHERE s.external_id = 'org/repo'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (bad, m) = make("org/repo", "One too many", "x".into()).await;
+    assert!(bad && m.as_str().unwrap().contains("limit"), "{m}");
+    assert!(created_issues(&e).is_empty());
+    // the limit is the person's own
+    let (_, bob) = person(&e, "github", "bob", "member").await;
+    let (bad, v) = call(
+        &e,
+        &bob,
+        "create_ticket",
+        json!({"repo": "org/repo", "title": "Mine", "description": "d"}),
+    )
+    .await;
+    assert!(!bad, "{v}");
+}
+
+#[tokio::test]
+async fn tickets_are_listed_and_read_and_the_hidden_ones_are_not_there() {
+    let Some(e) = env().await else { return };
+    let (_, alice) = person(&e, "github", "alice", "member").await;
+    let (_, bob) = person(&e, "github", "bob", "member").await;
+    let t1 = ticket(
+        &e,
+        "org/repo",
+        "11",
+        "awaiting_approval",
+        Some("mcp:github:alice"),
+    )
+    .await;
+    let t2 = ticket(&e, "org/repo", "12", "needs_info", Some("github:bob")).await;
+    let t3 = ticket(&e, "org/full", "13", "developing", None).await;
+    let t4 = ticket(&e, "org/repo", "14", "closed_done", None).await;
+    let t5 = ticket(&e, "org/secret", "15", "developing", None).await;
+    let t6 = ticket(&e, "org/old", "16", "new", None).await;
+    sqlx::query("UPDATE tickets SET level = 2, level_reasons = '[\"touches migrations\"]', plan_text = $2, pr_ref = '77', branch = 'tl/11', ci_runs = 1, dev_attempts = 2 WHERE id = $1")
+        .bind(t1)
+        .bind("p".repeat(5000))
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO approvals (ticket_id, level, plan_hash, approver, decision, via) VALUES ($1, 2, 'h', 'telegram:555', 'reject', 'chat')")
+        .bind(t1)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('orchestrator', 'ticket.triaged', $1, $2)")
+        .bind(t2)
+        .bind(json!({"to": "needs_info", "questions": ["Which batch?", "Delete or archive?"]}))
+        .execute(&e.pool)
+        .await
+        .unwrap();
+
+    let list = |args: Value| {
+        let (e, alice) = (&e, alice.clone());
+        async move {
+            let (bad, v) = call(e, &alice, "list_tickets", args).await;
+            assert!(!bad, "{v}");
+            v
+        }
+    };
+    let mut active = ids(&list(json!({})).await);
+    active.sort();
+    assert_eq!(
+        active,
+        [t1, t2, t3],
+        "active is not finished, and nothing hidden or archived"
+    );
+    let mut waiting = ids(&list(json!({"status": "waiting"})).await);
+    waiting.sort();
+    assert_eq!(waiting, [t1, t2]);
+    assert_eq!(ids(&list(json!({"status": "finished"})).await), [t4]);
+    let mut all = ids(&list(json!({"status": "all"})).await);
+    all.sort();
+    assert_eq!(all, [t1, t2, t3, t4]);
+    assert_eq!(ids(&list(json!({"mine": true})).await), [t1]);
+    let (_, bobs) = call(&e, &bob, "list_tickets", json!({"mine": true})).await;
+    assert_eq!(
+        ids(&bobs),
+        [t2],
+        "a ticket made in the console under the same name is theirs too"
+    );
+    let mut full = ids(&list(json!({"repo": "full"})).await);
+    full.sort();
+    assert_eq!(full, [t3]);
+    assert_eq!(list(json!({"status": "all", "limit": 1})).await["count"], 1);
+    let first = list(json!({})).await["tickets"][0].clone();
+    assert!(first["status"].is_string());
+    let (bad, m) = call(&e, &alice, "list_tickets", json!({"status": "everything"})).await;
+    assert!(
+        bad && m
+            .as_str()
+            .unwrap()
+            .contains("active, waiting, finished, all"),
+        "{m}"
+    );
+    let (bad, m) = call(&e, &alice, "list_tickets", json!({"repo": "nowhere"})).await;
+    assert!(
+        bad && m.as_str().unwrap().contains("no repository called"),
+        "{m}"
+    );
+
+    // one ticket, in full
+    let (bad, v) = call(&e, &alice, "get_ticket", json!({"id": t1})).await;
+    assert!(!bad, "{v}");
+    assert_eq!(v["state"], "awaiting_approval");
+    assert_eq!(v["waiting_for"], "approval");
+    assert!(v["next"].as_str().unwrap().contains("cannot approve"));
+    assert_eq!(
+        v["risk"],
+        json!({"level": 2, "why": ["touches migrations"]})
+    );
+    assert_eq!(v["plan_must_be_approved_by_a_person"], false);
+    assert_eq!(
+        v["plan"].as_str().unwrap().chars().count(),
+        4000,
+        "a long plan is cut"
+    );
+    assert_eq!(v["pull_request"]["number"], "77");
+    assert_eq!(
+        (v["ci_runs"].as_i64(), v["development_attempts"].as_i64()),
+        (Some(1), Some(2))
+    );
+    assert_eq!(v["approvals"][0]["by"], "telegram:555");
+    assert_eq!(v["approvals"][0]["decision"], "reject");
+    assert_eq!(v["made_by"], "mcp:github:alice");
+    assert_eq!(v["links"]["ticket"], format!("http://{HOST}/tickets/{t1}"));
+    assert!(
+        v.get("questions").is_none(),
+        "only a ticket that waits for an answer has questions"
+    );
+    assert!(v["history_newest_first"].is_array());
+
+    let (_, q) = call(&e, &alice, "get_ticket", json!({"id": t2})).await;
+    assert_eq!(q["waiting_for"], "answer");
+    assert_eq!(
+        q["questions"],
+        json!(["Which batch?", "Delete or archive?"])
+    );
+
+    // by repository and issue number, the way a person says it
+    let (bad, by_issue) = call(
+        &e,
+        &alice,
+        "get_ticket",
+        json!({"repo": "org/full", "issue": "#13"}),
+    )
+    .await;
+    assert!(!bad, "{by_issue}");
+    assert_eq!(by_issue["id"], t3);
+
+    // a long error is cut
+    sqlx::query("UPDATE tickets SET state = 'failed', last_error = $2 WHERE id = $1")
+        .bind(t3)
+        .bind("e".repeat(2000))
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, failed) = call(&e, &alice, "get_ticket", json!({"id": t3})).await;
+    assert_eq!(failed["waiting_for"], "person");
+    assert_eq!(failed["last_error"].as_str().unwrap().chars().count(), 600);
+
+    for (hidden, why) in [(t5, "hidden"), (t6, "archived"), (9999, "unknown")] {
+        let (bad, m) = call(&e, &alice, "get_ticket", json!({"id": hidden})).await;
+        assert!(
+            bad && m.as_str().unwrap().contains("no such ticket"),
+            "{why}: {m}"
+        );
+    }
+    let (bad, m) = call(&e, &alice, "get_ticket", json!({})).await;
+    assert!(bad && m.as_str().unwrap().contains("ticket id"), "{m}");
+    let (bad, m) = call(&e, &alice, "get_ticket", json!({"repo": "org/repo"})).await;
+    assert!(bad && m.as_str().unwrap().contains("issue number"), "{m}");
+}
+
+#[tokio::test]
+async fn a_reply_answers_the_agents_questions_for_who_made_the_ticket_and_for_approvers() {
+    let Some(e) = env().await else { return };
+    let (_, alice) = person(&e, "github", "alice", "member").await;
+    let (_, bob) = person(&e, "github", "bob", "member").await;
+    let (_, approver) = person(&e, "telegram", "555", "team_approver").await;
+    let asked = ticket(&e, "org/repo", "21", "needs_info", Some("mcp:github:alice")).await;
+
+    // somebody else's ticket is not theirs to answer
+    let (bad, m) = call(
+        &e,
+        &bob,
+        "reply_to_agent",
+        json!({"id": asked, "message": "Archive."}),
+    )
+    .await;
+    assert!(
+        bad && m.as_str().unwrap().contains("owner or a team approver"),
+        "{m}"
+    );
+    assert!(m
+        .as_str()
+        .unwrap()
+        .contains(&format!("http://{HOST}/tickets/{asked}")));
+    let state: String = sqlx::query_scalar("SELECT state FROM tickets WHERE id = $1")
+        .bind(asked)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "needs_info");
+
+    // the person who made it answers: the ticket goes back to triage
+    let (bad, v) = call(
+        &e,
+        &alice,
+        "reply_to_agent",
+        json!({"id": asked, "message": "  Archive them, keep the Accurate side.  "}),
+    )
+    .await;
+    assert!(!bad, "{v}");
+    assert_eq!(v["result"], "answered");
+    let (state, jobs): (String, i64) = sqlx::query_as(
+        "SELECT t.state, (SELECT count(*) FROM jobs j WHERE j.ticket_id = t.id AND j.kind = 'triage') FROM tickets t WHERE t.id = $1",
+    )
+    .bind(asked)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!((state.as_str(), jobs), ("new", 1));
+    let (author, body): (String, String) =
+        sqlx::query_as("SELECT author, body FROM ticket_messages WHERE ticket_id = $1")
+            .bind(asked)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (author.as_str(), body.as_str()),
+        ("github:alice", "Archive them, keep the Accurate side.")
+    );
+    let said = std::fs::read_to_string(e.dir.path().join("state/comments.log")).unwrap();
+    assert!(
+        said.contains("Archive them"),
+        "the answer is put on the issue: {said}"
+    );
+
+    // a ticket that waits for no answer keeps the message for the next run
+    let (bad, v) = call(
+        &e,
+        &alice,
+        "reply_to_agent",
+        json!({"id": asked, "message": "One more thing."}),
+    )
+    .await;
+    assert!(!bad, "{v}");
+    assert_eq!(v["result"], "queued");
+    let audit: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.message'",
+    )
+    .bind(asked)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit["from"], "mcp");
+
+    // a ticket made in the console under the same name is theirs too; an approver may answer on any ticket
+    let mine = ticket(&e, "org/repo", "22", "developing", Some("github:alice")).await;
+    assert_eq!(
+        call(
+            &e,
+            &alice,
+            "reply_to_agent",
+            json!({"id": mine, "message": "Hi"})
+        )
+        .await
+        .1["result"],
+        "queued"
+    );
+    let theirs = ticket(&e, "org/repo", "23", "developing", None).await;
+    let (bad, _) = call(
+        &e,
+        &alice,
+        "reply_to_agent",
+        json!({"id": theirs, "message": "Hi"}),
+    )
+    .await;
+    assert!(bad, "a ticket from GitHub is not alice's");
+    let (bad, v) = call(
+        &e,
+        &approver,
+        "reply_to_agent",
+        json!({"id": theirs, "message": "Mind the tests."}),
+    )
+    .await;
+    assert!(!bad, "{v}");
+
+    // finished, hidden, and too long
+    let done = ticket(
+        &e,
+        "org/repo",
+        "24",
+        "closed_done",
+        Some("mcp:github:alice"),
+    )
+    .await;
+    let merged = ticket(&e, "org/repo", "25", "merged", Some("mcp:github:alice")).await;
+    for t in [done, merged] {
+        let (bad, m) = call(
+            &e,
+            &alice,
+            "reply_to_agent",
+            json!({"id": t, "message": "Hi"}),
+        )
+        .await;
+        assert!(bad && m.as_str().unwrap().contains("finished"), "{m}");
+    }
+    let secret = ticket(
+        &e,
+        "org/secret",
+        "26",
+        "developing",
+        Some("mcp:github:alice"),
+    )
+    .await;
+    let (bad, m) = call(
+        &e,
+        &approver,
+        "reply_to_agent",
+        json!({"id": secret, "message": "Hi"}),
+    )
+    .await;
+    assert!(bad && m.as_str().unwrap().contains("no such ticket"), "{m}");
+    let (bad, m) = call(
+        &e,
+        &approver,
+        "reply_to_agent",
+        json!({"id": theirs, "message": "x".repeat(10_001)}),
+    )
+    .await;
+    assert!(bad && m.as_str().unwrap().contains("10000"), "{m}");
+    let (bad, _) = call(
+        &e,
+        &approver,
+        "reply_to_agent",
+        json!({"id": theirs, "message": "   "}),
+    )
+    .await;
+    assert!(bad);
+}
+
+#[tokio::test]
+async fn the_status_says_how_busy_it_is_and_who_you_are() {
+    let Some(e) = env().await else { return };
+    let (_, alice) = person(&e, "github", "alice", "member").await;
+    ticket(
+        &e,
+        "org/repo",
+        "31",
+        "awaiting_approval",
+        Some("mcp:github:alice"),
+    )
+    .await;
+    ticket(&e, "org/repo", "32", "needs_info", None).await;
+    ticket(&e, "org/repo", "33", "developing", None).await;
+    ticket(&e, "org/secret", "34", "awaiting_approval", None).await;
+    let t = ticket(&e, "org/full", "35", "queued", None).await;
+    sqlx::query("INSERT INTO jobs (ticket_id, kind, status) VALUES ($1, 'develop', 'running'), ($1, 'review', 'queued')")
+        .bind(t)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (bad, v) = call(&e, &alice, "orchestrator_status", json!({})).await;
+    assert!(!bad, "{v}");
+    assert_eq!(v["you"]["who"], "github:alice");
+    assert_eq!(v["you"]["role"], "member");
+    assert_eq!(v["you"]["tickets_made_through_mcp_in_the_last_day"], 1);
+    assert_eq!(v["you"]["daily_limit"], 30);
+    assert_eq!(v["paused"], false);
+    assert_eq!(v["jobs"]["running"], 1);
+    assert_eq!(
+        v["tickets_by_state"]["awaiting_approval"], 1,
+        "the hidden repository's ticket is not counted"
+    );
+    assert_eq!(v["tickets_waiting_for_a_person"], 2);
+    assert_eq!(v["repositories"], 5);
+    sqlx::query("INSERT INTO sync_state (key, value) VALUES ('paused', '1') ON CONFLICT (key) DO UPDATE SET value = '1'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&e, &alice, "orchestrator_status", json!({})).await.1["paused"],
+        true
+    );
+}
+
+fn find_token(html: &str) -> String {
+    let i = html.find("tlm_").expect("a token in the page");
+    html[i..i + 68].to_string()
+}
+
+#[tokio::test]
+async fn a_person_makes_and_revokes_their_own_tokens_and_an_owner_can_revoke_them_all() {
+    let Some(e) = env().await else { return };
+
+    // the owner, signed in with the admin token, makes one: shown once, with the commands to use it
+    let (st, _, page) = send(&e.app, get("/me", Some(&e.cookie))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        page.contains("AI tools (MCP)") && page.contains("You have no token yet."),
+        "{page}"
+    );
+    let (st, _, page) = send(
+        &e.app,
+        form(
+            "/me/mcp-token",
+            format!("csrf={}&label=work+laptop", e.csrf),
+            Some(&e.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{page}");
+    let owner_token = find_token(&page);
+    assert!(
+        page.contains(&format!(
+            "claude mcp add --transport http orchestrator http://localhost/mcp --header &quot;Authorization: Bearer {owner_token}&quot;"
+        )) || page.contains(&format!("claude mcp add --transport http orchestrator http://localhost/mcp --header \"Authorization: Bearer {owner_token}\"")),
+        "{page}"
+    );
+    let (_, status) = call(&e, &owner_token, "orchestrator_status", json!({})).await;
+    assert_eq!(status["you"]["who"], "console:admin");
+    assert_eq!(status["you"]["role"], "owner");
+    let (_, again) = send_text(&e, get("/me", Some(&e.cookie))).await;
+    assert!(
+        again.contains("work laptop") && again.contains(&format!("…{}", &owner_token[64..])),
+        "{again}"
+    );
+    assert!(
+        !again.contains(&owner_token),
+        "the token is not shown again"
+    );
+
+    // a person with a console sign-in manages their own and nobody else's
+    let (alice_id, _) = person(&e, "github", "alice", "member").await;
+    sqlx::query(
+        "UPDATE principals SET console_token_hash = $2, console_token_hint = 'ture' WHERE id = $1",
+    )
+    .bind(alice_id)
+    .bind(tasklane_orchestrator::sha256_hex("alice-sign-in"))
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    let (cookie, csrf) = sign_in(&e, "alice-sign-in").await;
+    let (st, _, page) = send(
+        &e.app,
+        form(
+            "/me/mcp-token",
+            format!("csrf={csrf}&label="),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{page}");
+    let alice_token = find_token(&page);
+    assert_eq!(
+        call(&e, &alice_token, "orchestrator_status", json!({}))
+            .await
+            .1["you"]["who"],
+        "github:alice"
+    );
+    let admin_row: i64 = sqlx::query_scalar("SELECT id FROM api_tokens WHERE principal_id = (SELECT id FROM principals WHERE ref = 'admin')")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &format!("/me/mcp-token/{admin_row}/remove"),
+            format!("csrf={csrf}"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert!(
+        !call(&e, &owner_token, "orchestrator_status", json!({}))
+            .await
+            .0,
+        "somebody else's token is not theirs to revoke"
+    );
+    // but not the People page, nor another person's revoke-all
+    let (st, _, page) = send(&e.app, get("/people", Some(&cookie))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(page.contains("Owners only"));
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &format!("/people/{alice_id}/mcp-tokens/remove"),
+            format!("csrf={csrf}"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // a form with the wrong CSRF token does nothing
+    let (st, _, _) = send(
+        &e.app,
+        form("/me/mcp-token", "csrf=wrong&label=x".into(), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // the owner sees how many tokens each person holds, and revokes them all
+    let (_, people) = send_text(&e, get("/people", Some(&e.cookie))).await;
+    assert!(
+        people.contains("2 tokens")
+            && people.contains("1 token<")
+            && people.contains(&format!("/people/{alice_id}/mcp-tokens/remove")),
+        "alice holds two, the owner one: {people}"
+    );
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &format!("/people/{alice_id}/mcp-tokens/remove"),
+            format!("csrf={}", e.csrf),
+            Some(&e.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let (st, _, _) = send(
+        &e.app,
+        rpc(Some(&alice_token), &request(1, "ping", json!({}))),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "revoked for everybody at once"
+    );
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_events WHERE action LIKE 'mcp.token%' ORDER BY id",
+    )
+    .fetch_all(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        kinds,
+        [
+            "mcp.token_created",
+            "mcp.token_created",
+            "mcp.tokens_revoked"
+        ]
+    );
+}
+
+async fn send_text(e: &Env, req: Request<Body>) -> (StatusCode, String) {
+    let (st, _, body) = send(&e.app, req).await;
+    (st, body)
+}
+
+#[tokio::test]
+async fn a_person_holds_a_few_tokens_and_taking_them_off_the_list_removes_them() {
+    let Some(e) = env().await else { return };
+    for i in 0..token::MAX_PER_PERSON {
+        let (st, _, page) = send(
+            &e.app,
+            form(
+                "/me/mcp-token",
+                format!("csrf={}&label=t{i}", e.csrf),
+                Some(&e.cookie),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{page}");
+    }
+    let (st, _, page) = send(
+        &e.app,
+        form(
+            "/me/mcp-token",
+            format!("csrf={}&label=one+more", e.csrf),
+            Some(&e.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(page.contains("already hold 10 tokens"), "{page}");
+
+    // removing a person on the People page removes their tokens
+    let (id, t) = person(&e, "github", "carol", "member").await;
+    assert_eq!(
+        send(&e.app, rpc(Some(&t), &request(1, "ping", json!({}))))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            &format!("/people/{id}/delete"),
+            format!("csrf={}", e.csrf),
+            Some(&e.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(
+        send(&e.app, rpc(Some(&t), &request(1, "ping", json!({}))))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+}

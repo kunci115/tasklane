@@ -910,9 +910,10 @@ impl ChatBridge {
         .collect()
     }
 
-    /// Tell the owners that a ticket made in the console is waiting for an answer, once each time the agent asks.
-    /// A ticket reported from a chat group is told to that group (`announce_outcomes`) and one made on GitHub has
-    /// its author's own notifications, but nobody heard about one made in the console (the Ask page, New ticket):
+    /// Tell the owners that a ticket made in the console, or through a developer's AI tool (`mcp:`), is waiting for an
+    /// answer, once each time the agent asks. A ticket reported from a chat group is told to that group
+    /// (`announce_outcomes`) and one made on GitHub has its author's own notifications, but nobody heard about one
+    /// made in the console (the Ask page, New ticket) or through MCP, where the person's tool may not be open:
     /// the questions sat in the timeline and in a comment on the issue until the ticket was closed as stale. The
     /// message carries the questions and the link to the ticket. The round is the id of the triage event that
     /// asked, kept in `notified_state`, so a second round of questions is told again and the same one never twice.
@@ -929,7 +930,8 @@ impl ChatBridge {
              JOIN LATERAL (SELECT id, detail FROM audit_events
                             WHERE ticket_id = t.id AND action = 'ticket.triaged'
                             ORDER BY id DESC LIMIT 1) e ON true
-             WHERE t.state = 'needs_info' AND t.notify_ref IS NULL AND t.reporter_ref LIKE 'console:%'
+             WHERE t.state = 'needs_info' AND t.notify_ref IS NULL
+               AND (t.reporter_ref LIKE 'console:%' OR t.reporter_ref LIKE 'mcp:%')
                AND t.notified_state IS DISTINCT FROM 'needs_info:' || e.id::text
              ORDER BY t.id LIMIT 20",
         )

@@ -153,8 +153,14 @@ pub fn routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/me/account", post(me::add_account))
         .route("/me/admin-token", post(me::change_admin_token))
         .route("/me/account/remove", post(me::remove_account))
+        .route("/me/mcp-token", post(me::make_mcp_token))
+        .route("/me/mcp-token/{id}/remove", post(me::remove_mcp_token))
         .route("/people/{id}/token", post(people::make_token))
         .route("/people/{id}/token/remove", post(people::remove_token))
+        .route(
+            "/people/{id}/mcp-tokens/remove",
+            post(people::remove_mcp_tokens),
+        )
         .layer(axum::middleware::from_fn_with_state(st, gate))
 }
 
@@ -186,6 +192,10 @@ fn allowed_for_member(method: &axum::http::Method, path: &str) -> bool {
                 ["tickets", _, "decide" | "retry" | "duplicate" | "message"]
             )
             | (false, ["me", "account"] | ["me", "account", "remove"])
+            | (
+                false,
+                ["me", "mcp-token"] | ["me", "mcp-token", _, "remove"]
+            )
     )
 }
 
@@ -679,5 +689,17 @@ mod member_rules {
         assert!(!allowed_for_member(&Method::POST, "/ask/12/other"));
         assert!(!allowed_for_member(&Method::GET, "/knowledge"));
         assert!(!allowed_for_member(&Method::POST, "/services/1/profile"));
+    }
+
+    #[test]
+    fn a_member_manages_their_own_ai_tool_tokens_and_nobody_elses() {
+        assert!(allowed_for_member(&Method::POST, "/me/mcp-token"));
+        assert!(allowed_for_member(&Method::POST, "/me/mcp-token/7/remove"));
+        assert!(!allowed_for_member(&Method::GET, "/me/mcp-token"));
+        assert!(!allowed_for_member(&Method::POST, "/me/mcp-token/7/other"));
+        assert!(!allowed_for_member(
+            &Method::POST,
+            "/people/3/mcp-tokens/remove"
+        ));
     }
 }

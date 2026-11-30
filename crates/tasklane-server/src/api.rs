@@ -1,4 +1,4 @@
-//! JSON endpoints: health, the report button, and source webhooks.
+//! JSON endpoints: health, the report button, source webhooks, and the MCP server for the developers' AI tools.
 
 use std::sync::Arc;
 
@@ -36,6 +36,13 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route(
             "/api/v1/webhook/source",
             post(webhook).layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
+        .route(
+            "/mcp",
+            post(crate::mcp::endpoint)
+                .layer(DefaultBodyLimit::max(128 * 1024))
+                .get(crate::mcp::not_allowed)
+                .delete(crate::mcp::not_allowed),
         )
 }
 
