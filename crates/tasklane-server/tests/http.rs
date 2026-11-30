@@ -7258,3 +7258,82 @@ async fn the_ticket_page_says_where_the_change_goes_and_whether_it_was_released(
         "{p}"
     );
 }
+
+#[tokio::test]
+async fn the_chat_groups_page_offers_no_hidden_repository_and_refuses_to_register_one() {
+    let Some(e) = env().await else { return };
+    // one hidden by the setting, one hidden with the button, and one that is shown
+    sqlx::query("INSERT INTO services (kind, source, external_id, mode) VALUES ('repo','test','acme/hidden','full')")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE services SET hidden = true WHERE external_id = 'org/watched'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (st, _, page) = send(&e.app, get("/chat", Some(e.cookie.clone()))).await;
+    assert_eq!(st, StatusCode::OK);
+    for hidden in ["acme/hidden", "org/watched"] {
+        assert!(
+            !page.contains(hidden),
+            "{hidden} must not be offered for a chat group"
+        );
+    }
+    assert!(
+        page.contains(">org/repo<"),
+        "a repository that is shown is offered"
+    );
+
+    let id_of = |name: &'static str| {
+        let pool = e.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM services WHERE external_id = $1")
+                .bind(name)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    // a request made by hand for a hidden one is refused, and nothing is registered
+    for hidden in ["acme/hidden", "org/watched"] {
+        let (st, _, _) = send(
+            &e.app,
+            form(
+                "/chat/groups",
+                format!(
+                    "csrf={}&group_ref=-100&service_id={}&daily_cap=5",
+                    e.csrf,
+                    id_of(hidden).await
+                ),
+                Some(e.cookie.clone()),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{hidden}");
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_groups")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    // one that is shown is registered
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            "/chat/groups",
+            format!(
+                "csrf={}&group_ref=-100&service_id={}&daily_cap=5",
+                e.csrf,
+                id_of("org/repo").await
+            ),
+            Some(e.cookie.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_groups")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}

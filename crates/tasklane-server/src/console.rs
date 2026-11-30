@@ -563,6 +563,9 @@ async fn toggle(st: Arc<AppState>, headers: HeaderMap, f: CsrfOnly, paused: bool
     redirect("/")
 }
 
+/// The Chat groups page: the groups that are registered, and a form to register one. The repositories the form offers are
+/// the ones the rest of the console shows: not archived, not hidden with the button, not on the list kept in the code
+/// (`repos::hidden_repos`). Cost: two statements, O(G + S) for the G groups and S repositories.
 async fn chat_page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let sess = match guard(&st, &headers).await {
         Ok(s) => s,
@@ -570,11 +573,14 @@ async fn chat_page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     };
     let pool = st.orch.pool();
     let groups = sqlx::query("SELECT g.id, g.channel, g.group_ref, g.daily_cap, s.external_id FROM chat_groups g JOIN services s ON s.id = g.service_id ORDER BY g.id").fetch_all(pool).await.unwrap_or_default();
-    let services =
-        sqlx::query("SELECT id, external_id FROM services WHERE NOT archived ORDER BY external_id")
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default();
+    let services = sqlx::query(
+        "SELECT id, external_id FROM services
+         WHERE NOT archived AND NOT (hidden OR external_id = ANY($1)) ORDER BY external_id",
+    )
+    .bind(repos::hidden_repos())
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
     let mut b = head(
         "Chat groups",
         "Let people ask questions and open tickets from a chat, with approvals as buttons.",
@@ -628,6 +634,8 @@ struct GroupIn {
     daily_cap: i32,
 }
 
+/// Register a chat group for a repository. A repository the console hides is refused, as the form does not offer it: a
+/// request made by hand gets the same answer as an unknown one. Cost: three statements, O(log S).
 async fn add_group(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -643,6 +651,18 @@ async fn add_group(
             "Check the group id and the daily number.",
         )
             .into_response();
+    }
+    let shown: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM services WHERE id = $1 AND NOT archived AND NOT (hidden OR external_id = ANY($2))",
+    )
+    .bind(f.service_id)
+    .bind(repos::hidden_repos())
+    .fetch_optional(st.orch.pool())
+    .await
+    .ok()
+    .flatten();
+    if shown.is_none() {
+        return (StatusCode::UNPROCESSABLE_ENTITY, "Unknown repository.").into_response();
     }
     let r = sqlx::query("INSERT INTO chat_groups (channel, group_ref, service_id, daily_cap) VALUES ('telegram', $1, $2, $3) ON CONFLICT (channel, group_ref) DO UPDATE SET service_id = $2, daily_cap = $3")
         .bind(group_ref)
