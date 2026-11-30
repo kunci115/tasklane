@@ -648,7 +648,7 @@ mod tests {
             },
             vol("lane7_db-data", 30, 5_000), // named, matches the pattern
             vol("lane8_db-data", 1, 5_000),  // matches but young
-            vol("app-pgdata", 90, 9_000), // named, no pattern: report only
+            vol("app-pgdata", 90, 9_000),    // named, no pattern: report only
             vol("keepme_db-data", 90, 1_000), // matches pattern but protected
         ];
         let mut pol = Policy::default();

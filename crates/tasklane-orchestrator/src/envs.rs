@@ -167,13 +167,22 @@ pub struct Recipe {
 pub fn recipe_files() -> Vec<&'static str> {
     let mut v = vec!["requirements.txt"];
     v.extend(crate::envs_php::FILES);
+    v.extend(crate::envs_node::FILES);
     v
 }
 
-/// The recipe for a repository, or the plain reason there is none. `names` are the entries at the root.
-/// Cost: O(n) in the dependency files (one pass each, see `check_requirements` and `envs_php::detect`) plus O(F)
-/// membership tests over the F root entries, a constant number of them.
+/// The recipe for a repository, or the plain reason there is none. `names` are the entries at the root. Python or PHP
+/// decide the first part; a Node project (at the root or in `frontend/`) is added to it, or stands alone.
+/// Cost: O(n) in the dependency files (one pass each, see `check_requirements`, `envs_php::detect` and
+/// `envs_node::detect`) plus O(F) membership tests over the F root entries, a constant number of them.
 pub fn detect(names: &[String], files: &BTreeMap<String, String>) -> Result<Recipe, String> {
+    crate::envs_node::combine(
+        detect_main(names, files),
+        crate::envs_node::detect(names, files),
+    )
+}
+
+fn detect_main(names: &[String], files: &BTreeMap<String, String>) -> Result<Recipe, String> {
     let has = |n: &str| names.iter().any(|x| x == n);
     if let Some(req) = files.get("requirements.txt") {
         check_requirements(req)?;
@@ -201,17 +210,16 @@ pub fn detect(names: &[String], files: &BTreeMap<String, String>) -> Result<Reci
     for (file, what) in [
         ("pyproject.toml", "a pyproject.toml project"),
         ("Pipfile", "a Pipfile project"),
-        ("package.json", "a Node project"),
         ("Cargo.toml", "a Rust project"),
         ("go.mod", "a Go project"),
     ] {
         if has(file) {
             return Err(format!(
-                "this is {what}; only Python with a requirements.txt and PHP with a composer.json are supported so far"
+                "this is {what}; only Python with a requirements.txt, PHP with a composer.json and Node with a package-lock.json are supported so far"
             ));
         }
     }
-    Err("no dependency file found; only Python with a requirements.txt and PHP with a composer.json are supported so far".into())
+    Err("no dependency file found; only Python with a requirements.txt, PHP with a composer.json and Node with a package-lock.json are supported so far".into())
 }
 
 /// A requirements file the build can use: only names from the package index. Cost: O(n) in its size, one pass over
@@ -461,6 +469,9 @@ async fn build(
     let name = format!("tasklane-envbuild-{nonce}");
     let written = (|| -> std::io::Result<()> {
         for (n, t) in &recipe.files {
+            if let Some(parent) = Path::new(n).parent() {
+                std::fs::create_dir_all(dir.join(parent))?; // `frontend/package.json` goes in `frontend/`
+            }
             std::fs::write(dir.join(n), t)?;
         }
         std::fs::write(dir.join("build.sh"), &recipe.script)
@@ -803,7 +814,6 @@ mod tests {
     fn other_kinds_of_repository_say_what_they_are() {
         let none = BTreeMap::new();
         for (file, word) in [
-            ("package.json", "Node"),
             ("Cargo.toml", "Rust"),
             ("go.mod", "Go"),
             ("pyproject.toml", "pyproject"),

@@ -31,7 +31,12 @@ if [ "$1" = image ] && [ "$2" = inspect ]; then
   esac
 fi
 case "$1" in
-  run) if [ -f "{state}/build_fails" ]; then echo "ERROR: no matching distribution found for fastapi" >&2; exit 1; fi; exit 0;;
+  run) mount=""; prev=""
+       for a in "$@"; do if [ "$prev" = "-v" ]; then mount="${{a%%:*}}"; fi; prev="$a"; done
+       if [ -n "$mount" ] && [ -d "$mount" ]; then
+         (cd "$mount" && find . -type f | sort) > "{state}/deps.listing"; cp "$mount/build.sh" "{state}/build.sh" 2>/dev/null
+       fi
+       if [ -f "{state}/build_fails" ]; then echo "ERROR: no matching distribution found for fastapi" >&2; exit 1; fi; exit 0;;
   commit) for last; do :; done; echo "$last" >> "{state}/images"; exit 0;;
   *) exit 0;;
 esac
@@ -62,6 +67,14 @@ esac
         } else {
             let _ = std::fs::remove_file(p);
         }
+    }
+    /// The files the builder was given, one path per line (`./frontend/package.json`).
+    fn deps_listing(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("deps.listing")).unwrap_or_default()
+    }
+    /// The script the builder ran.
+    fn build_script(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("build.sh")).unwrap_or_default()
     }
     fn forget_images(&self) {
         let _ = std::fs::remove_file(self.dir.path().join("images"));
@@ -94,6 +107,26 @@ fn push_deps(w: &World, requirements: &str) {
         ),
     );
 }
+
+/// A new commit on the remote's `main`: Python with tests, and a React front end in `frontend/` with its lock file
+/// (`lock` is the text of the lock file).
+fn push_python_with_frontend(w: &World, lock: &str) {
+    let dir = w.dir.path();
+    let _ = std::fs::remove_dir_all(dir.join("frontwork"));
+    std::fs::write(dir.join("front.lock"), lock).unwrap();
+    sh(
+        dir,
+        &format!(
+            "git clone -q {r} frontwork && cd frontwork && git config user.email a@b.c && git config user.name t && \
+             printf 'fastapi\\n' > requirements.txt && mkdir -p tests frontend && echo x > tests/test_a.py && \
+             echo '{{\"name\":\"frontend\",\"scripts\":{{\"build\":\"vite build\",\"lint\":\"oxlint\"}}}}' > frontend/package.json && \
+             cp ../front.lock frontend/package-lock.json && git add . && git commit -q -m front && git push -q origin main",
+            r = w.remote().display()
+        ),
+    );
+}
+
+const GOOD_LOCK: &str = r#"{"lockfileVersion":3,"packages":{"":{"name":"frontend"},"node_modules/react":{"resolved":"https://registry.npmjs.org/react/-/react-19.0.0.tgz"}}}"#;
 
 /// A new commit on the remote's `main` that makes it a PHP project: a manifest, a lock file that needs the gd
 /// extension, a PHPStan configuration, and a CI definition that pins the PHPStan version.
@@ -430,6 +463,182 @@ async fn a_php_repository_gets_an_environment_whose_vendor_is_copied_into_the_ch
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .filter(|v| v["role"] != "dev")
         .all(|v| v["env_links"].is_null() || v["env_links"] == serde_json::json!([])));
+}
+
+#[tokio::test]
+async fn a_python_repository_with_a_front_end_gets_one_environment_whose_node_modules_is_copied_in_and_never_committed(
+) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    push_python_with_frontend(&w, GOOD_LOCK);
+    turn_on(&w).await;
+    w.orch.envs_tick().await;
+    let (env_state, image, test_command, error) = row(&w).await;
+    assert_eq!(env_state, "ready", "{error:?}");
+    let image = image.unwrap();
+    assert_eq!(
+        test_command.as_deref(),
+        Some("/opt/env/bin/env-check"),
+        "one command for both checks"
+    );
+    let (language, links): (String, serde_json::Value) =
+        sqlx::query_as("SELECT language, links FROM repo_envs")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(language, "python+node");
+    assert_eq!(
+        links,
+        serde_json::json!([{"src": "/opt/env/frontend/node_modules", "dst": "frontend/node_modules"}])
+    );
+    // the builder got the Python file and the front end's files in their own directory, and one script for both
+    let listing = d.deps_listing();
+    for f in [
+        "./requirements.txt",
+        "./frontend/package.json",
+        "./frontend/package-lock.json",
+        "./build.sh",
+    ] {
+        assert!(listing.lines().any(|l| l == f), "{f} in {listing}");
+    }
+    let script = d.build_script();
+    assert!(
+        script.contains("python3 -m venv /opt/venv"),
+        "the Python part comes first"
+    );
+    assert!(
+        script.contains("npm ci --ignore-scripts"),
+        "no package code runs during the build"
+    );
+    assert!(
+        script.contains("/opt/env/bin/env-check")
+            && script.contains("python -m pytest -q || fail=1")
+    );
+    assert!(script.find("python3 -m venv").unwrap() < script.find("npm ci").unwrap());
+    let commit = &d.lines("commit")[0];
+    assert!(
+        commit.contains("--change ENV PATH=/opt/venv/bin"),
+        "the Python environment is kept: {commit}"
+    );
+    assert!(
+        commit.contains("--change USER agent") && commit.ends_with(&image),
+        "{commit}"
+    );
+
+    // a developer run is told to copy node_modules in, and what is copied is kept out of the change
+    let t = ticket(&w, "T-plain").await;
+    let _ = drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let dev: Vec<serde_json::Value> = w
+        .read_state("profile.log")
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &serde_json::Value| v["role"] == "dev")
+        .collect();
+    assert!(!dev.is_empty());
+    assert_eq!(dev[0]["env_image"], image);
+    assert_eq!(
+        dev[0]["env_links"],
+        serde_json::json!([{"src": "/opt/env/frontend/node_modules", "dst": "frontend/node_modules"}])
+    );
+    assert_eq!(dev[0]["test_command"], "/opt/env/bin/env-check");
+    let mirrors = w.dir.path().join("data/mirrors");
+    let excluded = std::fs::read_dir(&mirrors)
+        .unwrap()
+        .filter_map(|e| std::fs::read_to_string(e.unwrap().path().join("info/exclude")).ok())
+        .any(|t| t.lines().any(|l| l == "/frontend/node_modules/"));
+    assert!(
+        excluded,
+        "the checkout never stages the copied node_modules"
+    );
+}
+
+#[tokio::test]
+async fn a_node_project_that_takes_a_package_from_somewhere_the_build_cannot_reach_says_so_and_python_still_gets_its_environment(
+) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    let git_lock = r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/evil":{"resolved":"git+ssh://git@github.com/x/evil.git"}}}"#;
+    push_python_with_frontend(&w, git_lock);
+    turn_on(&w).await;
+    w.orch.envs_tick().await;
+    // the part that cannot be built is left out; what can be built is not lost
+    let (env_state, _, test_command, error) = row(&w).await;
+    assert_eq!(env_state, "ready", "{error:?}");
+    assert_eq!(test_command.as_deref(), Some("python -m pytest -q"));
+    assert!(!d.build_script().contains("npm ci"), "{}", d.build_script());
+    let language: String = sqlx::query_scalar("SELECT language FROM repo_envs")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(language, "python");
+}
+
+#[tokio::test]
+async fn a_node_repository_on_its_own_gets_the_node_check_and_a_missing_lock_file_is_said_in_words()
+{
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let d = FakeDocker::new();
+    let w = world(pool, config(&d)).await;
+    let dir = w.dir.path();
+    let push = |manifest: &str, lock: Option<&str>| {
+        let _ = std::fs::remove_dir_all(dir.join("nodework"));
+        let lock_step = lock
+            .map(|l| {
+                std::fs::write(dir.join("node.lock"), l).unwrap();
+                "cp ../node.lock package-lock.json && ".to_string()
+            })
+            .unwrap_or_default();
+        sh(
+            dir,
+            &format!(
+                "git clone -q {r} nodework && cd nodework && git config user.email a@b.c && git config user.name t && \
+                 echo '{m}' > package.json && {lock_step}git add . && git commit -q -m node && git push -q origin main",
+                r = w.remote().display(),
+                m = manifest
+            ),
+        );
+    };
+    push(r#"{"name":"web","scripts":{"test":"vitest run"}}"#, None);
+    turn_on(&w).await;
+    w.orch.envs_tick().await;
+    let (env_state, _, _, error) = row(&w).await;
+    assert_eq!(env_state, "unsupported");
+    assert!(error.unwrap().contains("no package-lock.json"));
+    assert!(d.lines("run").is_empty());
+    push(
+        r#"{"name":"web","scripts":{"test":"vitest run"}}"#,
+        Some(GOOD_LOCK),
+    );
+    look_again(&w).await;
+    w.orch.envs_tick().await;
+    let (env_state, _, test_command, error) = row(&w).await;
+    assert_eq!(env_state, "ready", "{error:?}");
+    assert_eq!(test_command.as_deref(), Some("/opt/env/bin/node-check"));
+    let (language, links): (String, serde_json::Value) =
+        sqlx::query_as("SELECT language, links FROM repo_envs")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(language, "node");
+    assert_eq!(
+        links,
+        serde_json::json!([{"src": "/opt/env/node/node_modules", "dst": "node_modules"}])
+    );
+    let script = d.build_script();
+    assert!(script.starts_with("set -eu\nproxy=\"$1\""), "{script}");
+    assert!(
+        !script.contains("python3"),
+        "nothing of Python is installed for a Node repository"
+    );
 }
 
 #[tokio::test]
