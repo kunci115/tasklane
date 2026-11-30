@@ -402,6 +402,20 @@ async fn somebody_who_writes_to_the_bot_in_private_is_told_their_id_once_and_a_r
         !e.dir.path().join("state/ask_calls.log").exists(),
         "a private chat does not run questions"
     );
+    // what a person types in their private chat is meant for the bot, a plain "hi" too; a group's chatter is still ignored
+    e.bridge
+        .handle_event(&json!({"kind": "message", "group": "777", "user": "777", "text": "halo"}))
+        .await;
+    assert!(
+        e.last_text().contains("Your Telegram id is 777"),
+        "{}",
+        e.last_text()
+    );
+    let before = e.sent().len();
+    e.bridge
+        .handle_event(&json!({"kind": "message", "group": "-100", "user": "777", "text": "halo"}))
+        .await;
+    assert_eq!(e.sent().len(), before, "chatter in a group is not answered");
     // a registered person is told what the chat is for, each time, and a member that they cannot approve
     people(
         &e,
@@ -414,9 +428,18 @@ async fn somebody_who_writes_to_the_bot_in_private_is_told_their_id_once_and_a_r
     .await;
     e.bridge.handle_event(&cmd("888", "888", "start", "")).await;
     assert!(
-        e.last_text().contains("registered as owner") && e.last_text().contains("every repository"),
+        e.last_text().contains("registered as owner")
+            && e.last_text().contains("every repository")
+            && e.last_text().contains("Your Telegram id is 888"),
         "{}",
         e.last_text()
+    );
+    e.bridge
+        .handle_event(&json!({"kind": "message", "group": "888", "user": "888", "text": "hi"}))
+        .await;
+    assert!(
+        e.last_text().contains("registered as owner"),
+        "a plain message from an approver is answered too"
     );
     e.bridge.handle_event(&cmd("889", "889", "start", "")).await;
     assert!(e.last_text().contains("registered as team approver"));

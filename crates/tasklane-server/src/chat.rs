@@ -71,12 +71,16 @@ impl ChatBridge {
     pub async fn handle_event(&self, ev: &Value) {
         let kind = field(ev, "kind");
         let group = field(ev, "group");
+        // Telegram's id of a private chat is the person's own id: that chat is their inbox, not a group. Whatever
+        // is written there is meant for the bot, so even a plain message is answered (in a group it is chatter).
+        if !group.is_empty()
+            && group == field(ev, "user")
+            && matches!(kind, "command" | "message" | "button")
+        {
+            return self.private_chat(ev).await;
+        }
         if group.is_empty() || !matches!(kind, "command" | "button" | "joined") {
             return; // plain messages are not for us
-        }
-        // Telegram's id of a private chat is the person's own id: that chat is their inbox, not a group
-        if group == field(ev, "user") {
-            return self.private_chat(ev).await;
         }
         let known = match self.group(group).await {
             Ok(g) => g,
@@ -125,7 +129,7 @@ impl ChatBridge {
         let user = field(ev, "user");
         match field(ev, "kind") {
             "button" => self.button(user, ev).await,
-            "command" => {
+            "command" | "message" => {
                 let role: Option<String> = sqlx::query_scalar(
                     "SELECT role FROM principals WHERE channel = $1 AND ref = $2",
                 )
@@ -136,10 +140,10 @@ impl ChatBridge {
                 .unwrap_or(None);
                 match role.as_deref() {
                     Some(r @ ("owner" | "team_approver")) => {
-                        self.say(user, &format!("You are registered as {}. Approval requests for every repository arrive in this chat as buttons: press Approve or Reject. /ask and /task work in a group registered for a repository, not here.", r.replace('_', " ")), None).await;
+                        self.say(user, &format!("Your Telegram id is {user}. You are registered as {}. Approval requests for every repository arrive in this chat as buttons: press Approve or Reject. /ask and /task work in a group registered for a repository, not here.", r.replace('_', " ")), None).await;
                     }
                     Some(_) => {
-                        self.say(user, "You are listed as a member, which cannot approve. An owner can change your role on the People page.", None).await;
+                        self.say(user, &format!("Your Telegram id is {user}. You are listed as a member, which cannot approve. An owner can change your role on the People page."), None).await;
                     }
                     None if self.first_hint(user).await => {
                         self.say(user, &format!("Your Telegram id is {user}. To approve tickets from here, an administrator adds it on the People page of the console, as an approver or an owner. Then approval requests arrive in this chat."), None).await;

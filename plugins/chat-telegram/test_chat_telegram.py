@@ -133,6 +133,17 @@ class Telegram(unittest.TestCase):
         self.assertEqual(b["kind"], "message")  # addressed to another bot
         self.assertEqual((c["kind"], c["command"], c["args"]), ("command", "ask", ""))
 
+    def test_start_help_and_id_are_commands_and_other_words_with_a_slash_are_not(self):
+        self.srv.updates = [msg(1, "/start"), msg(2, "/help@tl_bot"), msg(3, "/id"), msg(4, "/identity"),
+                            msg(5, "/start@other_bot"), msg(6, "/start payload")]
+        a, b, c, d, e, f = self.events()
+        self.assertEqual((a["kind"], a["command"], a["args"]), ("command", "start", ""))
+        self.assertEqual((b["kind"], b["command"]), ("command", "help"))
+        self.assertEqual((c["kind"], c["command"]), ("command", "id"))
+        self.assertEqual(d["kind"], "message")  # not the command /id
+        self.assertEqual(e["kind"], "message")  # addressed to another bot
+        self.assertEqual((f["command"], f["args"]), ("start", "payload"))
+
     def test_callback_query_and_answer(self):
         self.srv.updates = [{"update_id": 5, "callback_query": {
             "id": "cbq1", "from": {"id": 42, "first_name": "Bob"}, "data": "approve:12",

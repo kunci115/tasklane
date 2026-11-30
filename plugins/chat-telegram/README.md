@@ -31,12 +31,12 @@ Every event has `kind`, `group` (chat id), `user` (numeric user id, string), plu
 | kind | When | Extra fields |
 |---|---|---|
 | `message` | plain text | `text` |
-| `command` | text starts with `/ask` or `/task` (also `/ask@thisbot`) | `text`, `command`, `args` |
+| `command` | text starts with `/ask`, `/task`, `/start`, `/help` or `/id` (also `/ask@thisbot`) | `text`, `command`, `args` |
 | `button` | inline button pressed (the spinner is stopped with `answerCallbackQuery`) | `data` |
 | `joined` | user added (service message or `chat_member`), or the bot itself added (`my_chat_member`, `user` = bot id) | |
 | `left` | user left or removed, or the bot removed | |
 
-Commands addressed to another bot (`/ask@other_bot`) are delivered as plain messages.
+Commands addressed to another bot (`/ask@other_bot`) are delivered as plain messages, and so is any other word that starts with a slash (`/identity`).
 
 ## Errors
 
