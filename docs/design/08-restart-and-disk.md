@@ -123,7 +123,7 @@ One standing, read-only agent role (`steward`) answers for everything that runs 
 - **Does not act.** It opens issues and comments; execution stays with the executor and the approval path.
 
 ### Build order
-D1 ops repository setting, plan-to-issue and result-to-issue with the L1/L2/L3 rule and plan-hash approval. D2 executor runs only an approved hash. D3 steward role (engine role with a schema, evaluation cases under `evals/`). D4 daily report. Until D1 and D2 ship, `TASKLANE_GC=on` deletes only what the owner reviewed in the first plan, and anything new is `dry` by hand.
+D1 ops repository setting, plan-to-issue and result-to-issue with the L1/L2/L3 rule and plan-hash approval. D2 executor runs only an approved hash. D3 steward role (engine role with a schema, evaluation cases under `evals/`). D4 daily report. Until D1 and D2 ship, `TASKLANE_GC=on` (switched on by the owner on 2026-11-20 after reading the first plan) deletes by policy on its own, every hour and when free space drops under a watermark, and records each pass in `gc_runs`; D1 and D2 put the approval in front of it.
 
 ### Done when
 - A plan with a volume cannot execute until a person with the right role approves that exact plan; a test changes the plan after approval and sees it refused.
