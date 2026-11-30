@@ -257,6 +257,18 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         }
         _ => {}
     }
+    // An approval that follows a round of changes says so on the ticket, with what had been asked,
+    // so a person reading it can tell whether that was answered rather than find a merge.
+    if verdict == "approve" && round > 0 && !previous.is_empty() {
+        o.say(
+            &t,
+            &format!(
+                "The reviewer approved after {round} round(s) of changes. It had asked for:\n{}",
+                lines_of(&previous)
+            ),
+        )
+        .await;
+    }
     if verdict == "approve" && !left.is_empty() {
         o.say(
             &t,

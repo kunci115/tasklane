@@ -4,7 +4,8 @@
 //! fixed list of [`CATEGORIES`] can send the work back to the developer; everything else (style,
 //! names, another design, more scope, "ask the author first") is kept as a note and never holds the
 //! change back. Each round of "changes" is counted, and the last round cannot send the work back
-//! unless the problem is a bug or a security problem, so the loop always ends.
+//! unless the problem is a bug, a security problem or a change that does not deliver the ticket,
+//! so the loop always ends, and ends with a person for the cases that matter.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,8 +20,11 @@ pub const CATEGORIES: [&str; 7] = [
     "performance",     // a path worse than linear on data that grows
 ];
 
-/// Problems that can still stop a change in the last round.
-const HARD: [&str; 2] = ["bug", "security"];
+/// Problems that can still stop a change in the last round, and that count in every round
+/// whichever file the reviewer names. A change that does not deliver the ticket is one of them:
+/// it is the failure a reviewer words differently each time, so matching it by file would let it
+/// fall to a note after the first round, and merging it anyway ends with a feature nobody can use.
+const HARD: [&str; 3] = ["bug", "security", "ticket_mismatch"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
@@ -156,7 +160,22 @@ mod tests {
     }
 
     #[test]
-    fn the_last_round_never_sends_the_work_back_for_anything_but_a_bug_or_a_security_problem() {
+    fn a_change_that_does_not_deliver_the_ticket_counts_in_every_round_and_stops_at_the_last() {
+        // the reviewer words it differently each round, so the file never matches the first one
+        let asked = [f("ticket_mismatch", "blocker", "a.py")];
+        let again = [f("ticket_mismatch", "blocker", "docs.md")];
+        assert!(matches!(
+            decide("changes", &again, 1, 2, &asked),
+            Outcome::Changes { ref blockers, .. } if blockers.len() == 1
+        ));
+        assert!(matches!(
+            decide("changes", &again, 2, 2, &asked),
+            Outcome::Stop { ref blockers } if blockers.len() == 1
+        ));
+    }
+
+    #[test]
+    fn the_last_round_never_sends_the_work_back_for_anything_but_a_hard_problem() {
         let findings = [
             f("missing_tests", "blocker", "a.py"),
             f("repo_rules", "blocker", ""),
