@@ -410,7 +410,7 @@ ENV_IMAGE = re.compile(r"^tasklane-env/[a-z0-9][a-z0-9._-]{0,80}:[a-f0-9]{12,64}
 
 
 def env_image_of(params, role):
-    """The prepared environment image the daemon chose for this repository, for the developer only.
+    """The prepared environment image the daemon chose for this repository, for the developer only. Cost: O(|name|).
     The name must be one the daemon builds (tasklane-env/<repo>:<hash>): the repository, a ticket or a
     profile cannot make the sandbox start any other image."""
     img = params.get("env_image")
@@ -1292,18 +1292,40 @@ def account_action(p):
     return {"ok": True}
 
 
+def tool_grant(p):
+    """The grant a console request describes (Test and the host lookup use the same rules as a run)."""
+    return {"name": "test", "base_url": p.get("base_url"), "header_name": p.get("header_name"),
+            "header_value": p.get("header_value"), "auth_kind": p.get("auth_kind") or "header",
+            "auth_config": p.get("auth_config") or {}, "allow_paths": p.get("allow_paths") or [],
+            "secret": p.get("secret")}
+
+
 def tool_test(p):
     """Try one tool the way the agent would (the console's Test button): one GET below the base address."""
-    g = {"name": "test", "base_url": p.get("base_url"), "header_name": p.get("header_name"),
-         "header_value": p.get("header_value")}
+    g = tool_grant(p)
     if not broker_mod.valid_grant(g):
-        raise EngineError("permanent", "the base address must be http(s) without a user name or password")
+        raise EngineError("permanent", "the base address must be https (or loopback) without a user name or password, and the tool must have its credentials")
     try:
-        path = broker_mod.check_path(p.get("path"))
-        text, cut = broker_mod.get_text(g["base_url"].rstrip("/") + path, g["header_name"], g["header_value"], 20_000)
+        path = broker_mod.check_path(p.get("path"), g)
+        url = g["base_url"].rstrip("/") + path
+        if g["auth_kind"] == "header":
+            text, cut = broker_mod.get_text(url, g["header_name"], g["header_value"], 20_000)
+        else:
+            text, cut = broker_mod.fetch_signed(g, url, 20_000)
     except broker_mod.ToolError as e:
         raise EngineError("permanent", str(e))
     return {"text": scrub(text), "cut": cut}
+
+
+def tool_discover(p):
+    """Which Data Usaha an Accurate API token belongs to. Needs the token and the signature secret."""
+    token, secret = p.get("token"), p.get("secret")
+    if not (isinstance(token, str) and token and isinstance(secret, str) and secret):
+        raise EngineError("permanent", "the API token and the signature secret are both needed")
+    try:
+        return broker_mod.accurate_discover(token, secret)
+    except broker_mod.ToolError as e:
+        raise EngineError("permanent", str(e))
 
 
 REFERENCE_MAX = 200_000
@@ -1426,6 +1448,11 @@ def handle(req):
             if not isinstance(params, dict):
                 raise EngineError("permanent", "params must be an object")
             res = tool_test(params)
+        elif op == "tool_discover":
+            params = req.get("params")
+            if not isinstance(params, dict):
+                raise EngineError("permanent", "params must be an object")
+            res = tool_discover(params)
         elif op == "reference":
             params = req.get("params")
             if not isinstance(params, dict):
@@ -1455,7 +1482,7 @@ def handle(req):
 
 # Only these wait their turn: one at a time, in arrival order, on one worker. Everything else is quick
 # and is answered at once, so the console's "describe" gets its answer while an agent is working.
-HEAVY_OPS = ("run", "check", "accounts", "account", "tool_test", "reference", "sweep")
+HEAVY_OPS = ("run", "check", "accounts", "account", "tool_test", "tool_discover", "reference", "sweep")
 
 
 def concurrency(env=None):

@@ -3917,6 +3917,225 @@ async fn tools_for_the_agents_are_granted_per_repository_and_role_and_their_cred
 }
 
 #[tokio::test]
+async fn an_accurate_tool_is_added_with_its_database_found_from_the_token_and_its_secrets_stay_secret(
+) {
+    let Some(e) = env().await else { return };
+    let post = |path: &str, body: String| form(path, body, Some(e.cookie.clone()));
+    let add = |extra: &str| {
+        post(
+            "/knowledge/tools",
+            format!("csrf={}&auth_kind=accurate&{extra}", e.csrf),
+        )
+    };
+    let repo: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let creds = format!(
+        "name=accurate_read&service_id={repo}&acc_token=aat.good123&acc_secret=sigsecret456"
+    );
+    let base = format!("{creds}&role_triage=on");
+    // it belongs to one repository, needs both secrets, no spaces in them, https, and sane module names
+    for (bad, why) in [
+        ("name=accurate_read&acc_token=aat.good123&acc_secret=sigsecret456&role_triage=on".to_string(), "no repository"),
+        (format!("name=accurate_read&service_id={repo}&acc_token=aat.good123&role_triage=on"), "no secret"),
+        (format!("name=accurate_read&service_id={repo}&acc_token=aat+good123&acc_secret=sigsecret456&role_triage=on"), "a space in the token"),
+        (format!("{base}&url=http%3A%2F%2Fzeus.accurate.id%2Faccurate%2Fapi"), "plain http"),
+        (format!("{base}&modules=Other_Payment"), "a bad module name"),
+        (format!("{base}&modules=other-payment%0A..%2Fsave"), "a path in a module"),
+        (format!("name=accurate_read&service_id={repo}&acc_token=aat.bad&acc_secret=whatever&role_triage=on"), "Accurate refuses the token"),
+        (creds.clone(), "no agent"),
+    ] {
+        let (st, _, msg) = send(&e.app, add(&bad)).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{why}: {msg}");
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_tools")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "nothing was stored by a refused request");
+    let (_, _, msg) = send(&e.app, add(&format!("name=accurate_read&service_id={repo}&acc_token=aat.bad&acc_secret=whatever&role_triage=on"))).await;
+    assert!(msg.contains("did not accept that token"), "{msg}");
+
+    let (st, _, _) = send(
+        &e.app,
+        add(&format!("{base}&modules=other-payment%0Avendor%0Aother-payment&max_page=20&role_reviewer=on&role_dev=on&max_calls=12")),
+    )
+    .await;
+    assert!(st.is_redirection());
+    let (id, kind, url, description, has_secret, header, allow, config): (i64, String, String, String, bool, Option<String>, Vec<String>, serde_json::Value) =
+        sqlx::query_as("SELECT id, auth_kind, base_url, description, has_secret, header_name, allow_paths, auth_config FROM agent_tools WHERE name = 'accurate_read'")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(kind, "accurate");
+    assert_eq!(
+        url, "https://zeus.example.accurate.id/accurate/api",
+        "the database was found from the token"
+    );
+    assert_eq!(description, "Accurate: Clone Test (read only)");
+    assert!(has_secret && header.is_none());
+    assert_eq!(
+        allow,
+        vec![
+            "/other-payment/list.do",
+            "/other-payment/detail.do",
+            "/vendor/list.do",
+            "/vendor/detail.do"
+        ],
+        "modules once each, as list and detail paths only"
+    );
+    assert_eq!(config, serde_json::json!({"max_page_size": 20}));
+    let roles: Vec<String> =
+        sqlx::query_scalar("SELECT unnest(roles) FROM agent_tools WHERE id = $1 ORDER BY 1")
+            .bind(id)
+            .fetch_all(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(roles, vec!["dev", "reviewer", "triage"]);
+
+    // the secrets are in one file on the host, and nowhere else
+    let file =
+        std::fs::read_to_string(e.dir.path().join("secrets").join(format!("tool_{id}"))).unwrap();
+    let kept: serde_json::Value = serde_json::from_str(file.trim()).unwrap();
+    assert_eq!(
+        kept,
+        serde_json::json!({"token": "aat.good123", "secret": "sigsecret456"})
+    );
+    let in_rows: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM agent_tools WHERE row_to_json(agent_tools)::text LIKE '%sigsecret456%' OR row_to_json(agent_tools)::text LIKE '%aat.good123%') + (SELECT count(*) FROM audit_events WHERE detail::text LIKE '%sigsecret456%' OR detail::text LIKE '%aat.good123%')")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(in_rows, 0, "no secret in the database");
+    let (_, _, page) = send(&e.app, get("/knowledge", Some(e.cookie.clone()))).await;
+    for shown in [
+        "accurate_read",
+        "Accurate token, read only",
+        "reads only 4 path pattern",
+        "sp.pageSize=3",
+        "Add Accurate Online, read only",
+    ] {
+        assert!(page.contains(shown), "{shown}");
+    }
+    assert!(
+        !page.contains("sigsecret456") && !page.contains("aat.good123"),
+        "the secrets are never shown again"
+    );
+    let audit: String =
+        sqlx::query_scalar("SELECT detail::text FROM audit_events WHERE action = 'tool.added'")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert!(audit.contains("\"kind\": \"accurate\""), "{audit}");
+
+    // trying it goes through the engine with the signed grant
+    let (_, _, tried) = send(
+        &e.app,
+        post(
+            &format!("/knowledge/tools/{id}/test"),
+            format!("csrf={}&path=%2Fvendor%2Flist.do", e.csrf),
+        ),
+    )
+    .await;
+    assert!(tried.contains("Tool answer for /vendor/list.do"), "{tried}");
+    let log = std::fs::read_to_string(e.dir.path().join("state/tool_test.log")).unwrap();
+    assert!(
+        log.contains("\"kind\": \"accurate\"") && log.contains("[\"secret\", \"token\"]"),
+        "{log}"
+    );
+    send(
+        &e.app,
+        post(
+            &format!("/knowledge/tools/{id}/delete"),
+            format!("csrf={}", e.csrf),
+        ),
+    )
+    .await;
+    assert!(!e
+        .dir
+        .path()
+        .join("secrets")
+        .join(format!("tool_{id}"))
+        .exists());
+}
+
+#[tokio::test]
+async fn a_tool_with_a_user_and_a_password_keeps_both_on_the_server_and_belongs_to_one_repository()
+{
+    let Some(e) = env().await else { return };
+    let post = |path: &str, body: String| form(path, body, Some(e.cookie.clone()));
+    let add = |extra: &str| {
+        post(
+            "/knowledge/tools",
+            format!("csrf={}&auth_kind=basic&{extra}", e.csrf),
+        )
+    };
+    let repo: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let base = format!(
+        "name=tracker&url=https%3A%2F%2Ftracker.example.com%2Fapi&service_id={repo}&role_triage=on"
+    );
+    for (bad, why) in [
+        ("name=tracker&url=https%3A%2F%2Ftracker.example.com%2Fapi&basic_user=ann&basic_password=hunter2pw&role_triage=on".to_string(), "no repository"),
+        (format!("{base}&basic_user=ann&basic_password="), "no password"),
+        (format!("{base}&basic_user=a%3Ab&basic_password=hunter2pw"), "a colon in the user"),
+        (format!("name=tracker&url=http%3A%2F%2Ftracker.example.com%2Fapi&service_id={repo}&basic_user=ann&basic_password=hunter2pw&role_triage=on"), "plain http"),
+        (format!("{base}&basic_user=ann&basic_password=hunter2pw&paths=relative"), "a path without a slash"),
+        (format!("{base}&basic_user=ann&basic_password=hunter2pw&paths=%2Fa%2F..%2Fb"), "a path that climbs"),
+    ] {
+        let (st, _, msg) = send(&e.app, add(&bad)).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{why}: {msg}");
+    }
+    let (st, _, _) = send(
+        &e.app,
+        add(&format!(
+            "{base}&basic_user=ann&basic_password=hunter2pw&paths=%2Fissues%2F*%0A%2Fprojects"
+        )),
+    )
+    .await;
+    assert!(st.is_redirection());
+    let (id, kind, allow): (i64, String, Vec<String>) =
+        sqlx::query_as("SELECT id, auth_kind, allow_paths FROM agent_tools WHERE name = 'tracker'")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(kind, "basic");
+    assert_eq!(allow, vec!["/issues/*", "/projects"]);
+    let kept: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(e.dir.path().join("secrets").join(format!("tool_{id}")))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(
+        kept,
+        serde_json::json!({"user": "ann", "password": "hunter2pw"})
+    );
+    let (_, _, page) = send(&e.app, get("/knowledge", Some(e.cookie.clone()))).await;
+    assert!(page.contains("+ user and password") && !page.contains("hunter2pw"));
+}
+
+#[tokio::test]
+async fn any_tool_may_be_limited_to_the_paths_an_agent_may_read() {
+    let Some(e) = env().await else { return };
+    let post = |path: &str, body: String| form(path, body, Some(e.cookie.clone()));
+    let (st, _, _) = send(
+        &e.app,
+        post("/knowledge/tools", format!("csrf={}&name=wiki&url=https%3A%2F%2Fwiki.example.com&role_triage=on&paths=%2Fdocs%2F*%0A%2Fhome", e.csrf)),
+    )
+    .await;
+    assert!(st.is_redirection());
+    let allow: Vec<String> =
+        sqlx::query_scalar("SELECT allow_paths FROM agent_tools WHERE name = 'wiki'")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(allow, vec!["/docs/*", "/home"]);
+}
+
+#[tokio::test]
 async fn reference_documents_are_added_read_and_removed_and_their_credential_stays_secret() {
     let Some(e) = env().await else { return };
     let post = |path: &str, body: String| form(path, body, Some(e.cookie.clone()));

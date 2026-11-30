@@ -465,6 +465,20 @@ Not included (planned for a managed edition): single sign-on, groups and finer r
 
 The **Knowledge** page holds short notes that every agent is given (for example "answer in Indonesian"). Notes about one repository, the documents the agents should read first (paths such as `CONTRIBUTING.md` or `docs/architecture.md`) and the agent instructions are edited on that repository's card under Repositories; the Knowledge page lists them all. Only people write these; nothing a model or a ticket says is stored there. The same page lists **documents the agents can read**: an address (an internal wiki page, an API description, a runbook) and, if it needs one, a header such as `Authorization`. tasklane fetches the page (text only, no redirects, size-limited, refreshed every ten minutes) and gives it to the agents as background; the agent itself has no network and never sees the header value. Point only at pages your own people write: what a page says is passed on as untrusted text. Below it, **tools** let an agent look something up while it works (a GET below an address you give, with a credential header if needed): choose the repository, the agents that may use it (the developer only if it really needs it) and a call limit, and use **Try** to see what the agent would get. The sandbox needs nothing extra (the image has node; the agent talks to a broker on the host through a socket, not the network). Do not put secrets in them: an agent can repeat what it is told. Uploads and an external wiki are not supported yet.
 
+## Tools that need a credential (a different "`.env`" for each repository)
+
+The sandbox the agents work in has no secret and no network, so a repository's own `.env` is never placed in it. To let the agents of one repository check something in another system, add a **tool** on the **Knowledge** page. There are three forms:
+
+- **A plain address, or one fixed header.** As before. Optionally limit it to the paths an agent may read (one pattern per line, `*` is one path segment).
+- **A user and a password** (HTTP basic authentication). The tool belongs to one repository.
+- **Accurate Online, read only.** Give the repository, the API token and the signature secret (the `api_token` and `signature_secret` of that repository's `.env`), and press **Add and check the token**. tasklane asks Accurate which database the token belongs to, fills in the address, and refuses a wrong token at once. Choose the modules the agents may read (a default list of finance modules is filled in) and the largest page (50).
+
+Each tool belongs to **one repository**, so two repositories can each have an Accurate tool with a different token or a different database. A tool of the same name in the repository replaces a global one. The credential is stored on the server (a file with mode 600, like the GitHub App key), shown to nobody, and is never given to the agent: the broker on the host adds it, and removes it from anything that comes back. **Try** shows what the agent would get.
+
+What an Accurate tool can do is limited by construction: only `/<module>/list.do` and `/<module>/detail.do` of the modules you listed, a page of at most 50 rows, never a request that saves, changes or deletes, whatever the token may do. Requests to one token are spaced (4 a second) across every run, and a busy answer is waited out. Still, **use a token made for an Accurate user who may only view, and a clone of the database before the real one**: the documents that are read become part of what the model sees, and can appear in a pull request or comment.
+
+If Accurate moves a database to another host, remove the tool and add it again. If a token is revoked in Accurate, the tool answers with an error until you replace it. Design: `docs/design/07-agent-tools.md`.
+
 ## Starting a new project
 
 Press **Plan it with the AI first** instead of creating straight away: the AI asks what it needs, then proposes a list of tickets (the first sets up the skeleton and the test command). Edit or untick them, and confirm to create the repository and those tickets. Each ticket is then triaged and waits for your approval like any other.

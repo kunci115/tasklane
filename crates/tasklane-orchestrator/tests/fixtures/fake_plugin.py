@@ -80,7 +80,9 @@ def _run(params):
                             "env_image": params.get("env_image"), "test_command": (params.get("profile") or {}).get("test_command"),
                             "owner": params.get("account_owner"), "messages": params.get("messages"), "run_key": params.get("run_key"),
                             "references": [r["name"] for r in params.get("references") or []], "attachments": params.get("attachments"),
-                            "tools": [{"name": t["name"], "header": t.get("header_value")} for t in params.get("tools") or []]}) + "\n")
+                            "tools": [{"name": t["name"], "header": t.get("header_value"), "kind": t.get("auth_kind"),
+                                       "secret_keys": sorted((t.get("secret") or {}).keys()), "allow": t.get("allow_paths"),
+                                       "config": t.get("auth_config")} for t in params.get("tools") or []]}) + "\n")
     ref = params["ticket"]["ref"]
     if role == "planner":
         t = params["ticket"]
@@ -341,9 +343,17 @@ def handle(op, params):
         if "fail" in params["url"]:
             raise ValueError("the address answered 500")
         return {"text": "Doc from " + params["url"], "bytes": 10, "cut": False}
+    if op == "tool_discover":
+        with open(os.path.join(STATE, "tool_discover.log"), "a") as f:
+            f.write(json.dumps({"token": params.get("token"), "secret": params.get("secret")}) + "\n")
+        if params.get("token") == "aat.bad":
+            raise ValueError("Accurate answered 401: check the API token and the signature secret")
+        return {"host": "https://zeus.example.accurate.id", "alias": "Clone Test", "id": 7}
     if op == "tool_test":
         with open(os.path.join(STATE, "tool_test.log"), "a") as f:
-            f.write(json.dumps({"base": params["base_url"], "path": params["path"], "value": params.get("header_value")}) + "\n")
+            f.write(json.dumps({"base": params["base_url"], "path": params["path"], "value": params.get("header_value"),
+                                "kind": params.get("auth_kind"), "secret_keys": sorted((params.get("secret") or {}).keys()),
+                                "allow": params.get("allow_paths")}) + "\n")
         if "bad" in params["path"]:
             raise ValueError("the address answered 500")
         return {"text": "Tool answer for " + params["path"], "cut": False}

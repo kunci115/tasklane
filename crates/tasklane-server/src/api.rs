@@ -115,13 +115,15 @@ async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respons
 async fn outcome_metrics(pool: &sqlx::PgPool) -> String {
     let mut out = String::new();
     let (merged, first_try, failed, rounds): (i64, i64, i64, i64) = sqlx::query_as(
+        // One pass over the events of the merged tickets (O(E) for E such events), not two lookups per ticket: with
+        // only a time index the per-ticket form read the whole log once for each merged ticket, O(tickets x events).
         "WITH m AS (SELECT DISTINCT ticket_id FROM audit_events WHERE action = 'ticket.merged'),
               per AS (
-                SELECT m.ticket_id,
-                  (SELECT count(*) FROM audit_events a WHERE a.ticket_id = m.ticket_id AND a.action = 'ticket.developing') AS attempts,
-                  EXISTS (SELECT 1 FROM audit_events a WHERE a.ticket_id = m.ticket_id AND
-                          (a.action = 'ticket.ci_red' OR (a.action = 'ticket.reviewed' AND a.detail->>'verdict' = 'changes'))) AS redone
-                FROM m)
+                SELECT a.ticket_id,
+                  count(*) FILTER (WHERE a.action = 'ticket.developing') AS attempts,
+                  bool_or(a.action = 'ticket.ci_red' OR (a.action = 'ticket.reviewed' AND a.detail->>'verdict' = 'changes')) AS redone
+                FROM audit_events a JOIN m ON m.ticket_id = a.ticket_id
+                GROUP BY a.ticket_id)
          SELECT (SELECT count(*) FROM m),
                 (SELECT count(*) FROM per WHERE attempts <= 1 AND NOT redone),
                 (SELECT count(DISTINCT ticket_id) FROM audit_events WHERE action = 'ticket.failed'),

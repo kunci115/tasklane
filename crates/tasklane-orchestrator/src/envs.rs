@@ -152,6 +152,8 @@ pub struct Recipe {
 pub const RECIPE_FILES: &[&str] = &["requirements.txt"];
 
 /// The recipe for a repository, or the plain reason there is none. `names` are the entries at the root.
+/// Cost: O(n) in the dependency file (one pass, see `check_requirements`) plus O(F) membership tests over the F root
+/// entries, a constant number of them.
 pub fn detect(names: &[String], files: &BTreeMap<String, String>) -> Result<Recipe, String> {
     let has = |n: &str| names.iter().any(|x| x == n);
     if let Some(req) = files.get("requirements.txt") {
@@ -185,7 +187,8 @@ pub fn detect(names: &[String], files: &BTreeMap<String, String>) -> Result<Reci
     Err("no dependency file found; only Python with a requirements.txt is supported so far".into())
 }
 
-/// A requirements file the build can use: only names from the package index. Anything that points at an
+/// A requirements file the build can use: only names from the package index. Cost: O(n) in its size, one pass over
+/// the lines, bounded at 200 000 bytes before it is read. Anything that points at an
 /// address, a path, another file or another index cannot work behind the allowlist proxy, so it is
 /// refused now with a clear reason instead of failing in the middle of a build.
 pub fn check_requirements(text: &str) -> Result<(), String> {
@@ -219,7 +222,8 @@ pub fn check_requirements(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The tag suffix: the same recipe, base image and files always give the same one.
+/// The tag suffix: the same recipe, base image and files always give the same one. Cost: O(total bytes of the files),
+/// one SHA-256 pass.
 pub fn dep_hash(recipe: &Recipe, base_id: &str) -> String {
     let mut h = Sha256::new();
     h.update(format!(
@@ -234,7 +238,8 @@ pub fn dep_hash(recipe: &Recipe, base_id: &str) -> String {
     format!("{:x}", h.finalize())[..16].to_string()
 }
 
-/// `tasklane-env/<owner>-<repo>:<hash>`; the engine accepts only names of this shape.
+/// `tasklane-env/<owner>-<repo>:<hash>`; the engine accepts only names of this shape. Cost: O(|service|), at most 80
+/// characters kept.
 pub fn image_name(service: &str, hash: &str) -> String {
     let slug: String = service
         .to_ascii_lowercase()
@@ -438,6 +443,7 @@ pub struct EnvRun {
 
 impl Orchestrator {
     /// The ready environment of a repository, if there is one and its image is still on this host.
+    /// Cost: one indexed query and one `docker image inspect`: O(1) per developer run.
     /// An image that was removed (by the cleaner or a person) sends the repository back to the queue and
     /// this run goes on in the global image.
     pub async fn env_for_run(&self, service: &str) -> Option<EnvRun> {
@@ -474,6 +480,8 @@ impl Orchestrator {
         })
     }
 
+    /// Cost per tick: one UPDATE and one SELECT over the R repositories that have an environment (R is the number of
+    /// repositories someone turned it on for, a handful), then at most one build; O(R) when quiet.
     /// One look at the repositories that need an environment: builds one at a time, so a quiet loop costs
     /// nothing and several daemons cannot build the same one twice (a row is claimed with an update).
     pub async fn envs_tick(&self) {

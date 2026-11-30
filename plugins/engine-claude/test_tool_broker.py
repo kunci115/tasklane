@@ -43,6 +43,49 @@ class Docs(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class FakeAccurate(http.server.BaseHTTPRequestHandler):
+    """Checks the way Accurate does: the bearer token, a timestamp, and the signature of that timestamp."""
+    seen = []
+    token = "aat.testtoken123"
+    secret = "sigsecret456"
+    busy = 0  # answer 429 this many times first
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        FakeAccurate.seen.append({"method": "POST", "path": self.path})
+        if not self._signed():
+            return self._send(401, {"s": False, "d": ["bad signature"]})
+        self._send(200, {"s": True, "d": {"database": {"id": 55, "alias": "Clone Test", "host": "https://zeus.accurate.id"}}})
+
+    def _signed(self):
+        import base64, hashlib, hmac, re
+        ts = self.headers.get("X-Api-Timestamp") or ""
+        want = base64.b64encode(hmac.new(FakeAccurate.secret.encode(), ts.encode(), hashlib.sha256).digest()).decode()
+        return (self.headers.get("Authorization") == "Bearer " + FakeAccurate.token
+                and re.fullmatch(r"\d\d/\d\d/\d{4} \d\d:\d\d:\d\d", ts) is not None
+                and self.headers.get("X-Api-Signature") == want)
+
+    def do_GET(self):
+        FakeAccurate.seen.append({"method": "GET", "path": self.path})
+        if FakeAccurate.busy > 0:
+            FakeAccurate.busy -= 1
+            return self._send(429, {"s": False, "d": ["too many requests"]})
+        if not self._signed():
+            return self._send(401, {"s": False, "d": ["bad signature"]})
+        # a careless system that echoes the credentials back
+        self._send(200, {"s": True, "d": [{"id": 1, "number": "OP.1"}], "echo": FakeAccurate.token + " " + FakeAccurate.secret})
+
+
 class Base(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -68,6 +111,230 @@ class Base(unittest.TestCase):
         data = s.makefile().readline()
         s.close()
         return json.loads(data)
+
+
+class Proofs(Base):
+    """Tools that prove themselves to the system they read: a user and password, or Accurate's signed token."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.acc = http.server.HTTPServer(("127.0.0.1", 0), FakeAccurate)
+        cls.acc_base = "http://127.0.0.1:%d/accurate/api" % cls.acc.server_port
+        threading.Thread(target=cls.acc.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.acc.shutdown()
+        super().tearDownClass()
+
+    def accurate(self, **kw):
+        g = {"id": 9, "name": "accurate_read", "description": "", "base_url": self.acc_base, "auth_kind": "accurate",
+             "secret": {"token": FakeAccurate.token, "secret": FakeAccurate.secret}, "allow_paths": [], "max_calls": 30}
+        g.update(kw)
+        return [g]
+
+    def setUp(self):
+        FakeAccurate.seen.clear()
+        FakeAccurate.busy = 0
+        self._interval = tb.ACCURATE_INTERVAL
+        tb.ACCURATE_INTERVAL = 0.0  # the pacing has its own test
+
+    def tearDown(self):
+        tb.ACCURATE_INTERVAL = self._interval
+
+    def test_allowed_paths_limit_what_any_tool_may_read(self):
+        with tb.Broker(self.grants(allow_paths=["/tables", "/orders/*"], max_calls=20)) as b:
+            for ok in ("/tables?x=1", "/orders/12", "/orders/12?full=1"):
+                self.assertTrue(self.call(b, "schema", ok)["ok"], ok)
+            for bad in ("/orders/12/items", "/other", "/tablesx", "/orders"):
+                r = self.call(b, "schema", bad)
+                self.assertFalse(r["ok"], bad)
+                self.assertIn("not one this tool may read", r["error"])
+
+    def test_the_path_matcher_is_correct_and_cannot_be_made_slow_by_many_stars(self):
+        import time
+        cases = [("/a/*", "/a/b", True), ("/a/*", "/a/b/c", False), ("/a/*", "/a/", True), ("/*/list.do", "/vendor/list.do", True),
+                 ("/*/list.do", "/vendor/detail.do", False), ("/a*c", "/abc", True), ("/a*c", "/ac", True), ("/a*c", "/abd", False),
+                 ("/a*b*c", "/aXXbYYc", True), ("/a*b*c", "/aXXbYY", False), ("/x", "/x?y=1", True), ("/x", "/xy", False),
+                 ("/*", "/", True), ("/*/*", "/a/b", True), ("/*/*", "/a", False), ("/docs/*", "/docs/a?q=/b", True),
+                 ("/a**b", "/aXb", True), ("/ab*", "/ab", True), ("/*b", "/aab", True), ("/*b", "/aba", False)]
+        for pat, path, want in cases:
+            self.assertEqual(tb.glob_match(pat, path), want, (pat, path))
+        # many stars against a long path that almost matches: a backtracking regex would take minutes
+        started = time.monotonic()
+        self.assertFalse(tb.glob_match("/" + "a*" * 60 + "b", "/" + "a" * 480))
+        self.assertTrue(tb.glob_match("/" + "*a" * 60, "/" + "a" * 480))
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_accurate_is_signed_on_every_request_and_the_secrets_never_come_back(self):
+        with tb.Broker(self.accurate()) as b:
+            r = self.call(b, "accurate_read", "/other-payment/list.do?fields=id,number&sp.pageSize=20")
+            self.assertTrue(r["ok"], r)
+            self.assertIn("OP.1", r["text"])
+            self.assertEqual(FakeAccurate.seen[-1]["path"], "/accurate/api/other-payment/list.do?fields=id,number&sp.pageSize=20")
+            out = json.dumps(r)
+            self.assertNotIn(FakeAccurate.token, out)
+            self.assertNotIn(FakeAccurate.secret, out)
+            self.assertIn("[redacted]", r["text"])
+            self.assertTrue(self.call(b, "accurate_read", "/journal-voucher/detail.do?id=5")["ok"])
+            self.assertEqual(len(FakeAccurate.seen), 2)
+            # the page of a date filter: slashes and brackets in the query are plain characters
+            self.assertTrue(self.call(b, "accurate_read",
+                "/sales-invoice/list.do?filter.transDate.op=BETWEEN&filter.transDate.val[0]=01/08/2026&filter.transDate.val[1]=31/08/2026&sp.sort=transDate%7Casc")["ok"])
+
+    def test_accurate_can_only_be_read_never_changed_whatever_the_allowed_paths_say(self):
+        wide = ["/*/*", "/other-payment/save.do", "/other-payment/delete.do"]
+        for allow in ([], wide):
+            with tb.Broker(self.accurate(allow_paths=allow)) as b:
+                for bad in ("/other-payment/save.do", "/other-payment/delete.do?id=1", "/other-payment/bulk-save.do",
+                            "/purchase-invoice/create-down-payment.do", "/other-payment/list.do/../save.do",
+                            "/other-payment", "/list.do", "/api-token.do", "/other-payment/detail.do/extra"):
+                    r = self.call(b, "accurate_read", bad)
+                    self.assertFalse(r["ok"], bad)
+            self.assertEqual([x for x in FakeAccurate.seen if x["method"] == "GET"], [], "nothing reached Accurate")
+
+    def test_accurate_modules_come_from_the_allowed_paths_or_a_default_list(self):
+        with tb.Broker(self.accurate(allow_paths=["/other-payment/list.do", "/other-payment/detail.do"])) as b:
+            self.assertTrue(self.call(b, "accurate_read", "/other-payment/list.do?sp.pageSize=5")["ok"])
+            r = self.call(b, "accurate_read", "/vendor/list.do")
+            self.assertFalse(r["ok"])
+            self.assertIn("not one this tool may read", r["error"])
+            self.assertIn("other-payment", b.tool_list()[0]["description"])
+        with tb.Broker(self.accurate()) as b:
+            self.assertTrue(self.call(b, "accurate_read", "/vendor/list.do")["ok"])
+            self.assertFalse(self.call(b, "accurate_read", "/secret-module/list.do")["ok"], "not a default module")
+
+    def test_the_page_size_is_capped(self):
+        with tb.Broker(self.accurate()) as b:
+            for bad in ("sp.pageSize=500", "sp.pageSize=51", "sp.pageSize=0", "sp.pageSize=abc", "sp.pageSize=", "sp.pageSize=5&sp.pageSize=500"):
+                r = self.call(b, "accurate_read", "/vendor/list.do?" + bad)
+                self.assertFalse(r["ok"], bad)
+                self.assertIn("sp.pageSize", r["error"])
+            self.assertTrue(self.call(b, "accurate_read", "/vendor/list.do?sp.pageSize=50")["ok"])
+        with tb.Broker(self.accurate(auth_config={"max_page_size": 10})) as b:
+            self.assertFalse(self.call(b, "accurate_read", "/vendor/list.do?sp.pageSize=11")["ok"])
+            self.assertTrue(self.call(b, "accurate_read", "/vendor/list.do?sp.pageSize=10")["ok"])
+
+    def test_a_wrong_signature_secret_is_reported_and_a_busy_answer_is_waited_out(self):
+        with tb.Broker(self.accurate(secret={"token": FakeAccurate.token, "secret": "not-the-secret"})) as b:
+            r = self.call(b, "accurate_read", "/vendor/list.do")
+            self.assertFalse(r["ok"])
+            self.assertIn("401", r["error"])
+        slept = []
+        real = tb.time.sleep
+        tb.time.sleep = lambda n: slept.append(n)
+        try:
+            FakeAccurate.busy = 2
+            with tb.Broker(self.accurate()) as b:
+                self.assertTrue(self.call(b, "accurate_read", "/vendor/list.do")["ok"])
+            self.assertEqual(slept, [2, 4], "two busy answers, waited 2 then 4 seconds")
+            FakeAccurate.busy = 10
+            with tb.Broker(self.accurate()) as b:
+                r = self.call(b, "accurate_read", "/vendor/list.do")
+            self.assertFalse(r["ok"])
+            self.assertIn("429", r["error"])
+        finally:
+            tb.time.sleep = real
+
+    def test_calls_to_one_credential_are_paced_across_brokers(self):
+        tb.ACCURATE_INTERVAL = 0.3
+        import time
+        with tb.Broker(self.accurate()) as a, tb.Broker(self.accurate()) as b:
+            self.call(a, "accurate_read", "/vendor/list.do")
+            start = time.monotonic()
+            self.call(b, "accurate_read", "/vendor/list.do")
+            self.call(a, "accurate_read", "/vendor/list.do")
+            self.assertGreaterEqual(time.monotonic() - start, 0.55, "two more calls, 0.3 s apart")
+
+    def test_a_user_and_password_are_sent_as_basic_authentication_and_never_returned(self):
+        class Echo(http.server.BaseHTTPRequestHandler):
+            seen = []
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                Echo.seen.append(self.headers.get("Authorization"))
+                body = ("who=" + (self.headers.get("Authorization") or "") + " pw=hunter2pw").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Echo)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            g = {"id": 3, "name": "jira", "base_url": "http://127.0.0.1:%d/api" % srv.server_port, "auth_kind": "basic",
+                 "secret": {"user": "ann", "password": "hunter2pw"}, "max_calls": 5}
+            with tb.Broker([g]) as b:
+                r = self.call(b, "jira", "/issue/1")
+                self.assertTrue(r["ok"], r)
+                import base64
+                self.assertEqual(Echo.seen, ["Basic " + base64.b64encode(b"ann:hunter2pw").decode()])
+                self.assertNotIn("hunter2pw", json.dumps(r))
+                self.assertIn("[redacted]", r["text"])
+        finally:
+            srv.shutdown()
+
+    def test_credentials_are_never_sent_in_clear_over_the_network_and_incomplete_grants_are_dropped(self):
+        ok = self.accurate()[0]
+        self.assertTrue(tb.valid_grant(ok))
+        for bad in ({"base_url": "http://zeus.accurate.id/accurate/api"}, {"secret": {"token": "x"}}, {"secret": None},
+                    {"secret": {"token": "", "secret": "y"}}, {"auth_kind": "oauth"}, {"allow_paths": ["relative"]}, {"allow_paths": "/x"}):
+            self.assertFalse(tb.valid_grant(dict(ok, **bad)), bad)
+        self.assertTrue(tb.valid_grant(dict(ok, base_url="https://zeus.accurate.id/accurate/api")))
+        basic = {"id": 1, "name": "t", "base_url": "http://internal.example/api", "auth_kind": "basic", "secret": {"user": "a", "password": "b"}}
+        self.assertFalse(tb.valid_grant(basic), "a password over plain http to another host")
+        self.assertTrue(tb.valid_grant(dict(basic, base_url="https://internal.example/api")))
+
+    def test_the_data_usaha_of_a_token_is_found_and_a_wrong_secret_is_refused(self):
+        real = tb.ACCURATE_ACCOUNT
+        tb.ACCURATE_ACCOUNT = "http://127.0.0.1:%d" % self.acc.server_port
+        try:
+            out = tb.accurate_discover(FakeAccurate.token, FakeAccurate.secret)
+            self.assertEqual(out, {"host": "https://zeus.accurate.id", "alias": "Clone Test", "id": 55})
+            self.assertEqual(FakeAccurate.seen[-1], {"method": "POST", "path": "/api/api-token.do"})
+            with self.assertRaises(tb.ToolError) as e:
+                tb.accurate_discover(FakeAccurate.token, "wrong")
+            self.assertIn("401", str(e.exception))
+        finally:
+            tb.ACCURATE_ACCOUNT = real
+
+    def test_the_consoles_test_button_and_the_host_lookup_follow_the_same_rules_as_a_run(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("engine_claude_for_tools", HERE / "engine_claude.py")
+        eng = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(eng)
+        grant = {"base_url": self.acc_base, "auth_kind": "accurate", "allow_paths": [],
+                 "secret": {"token": FakeAccurate.token, "secret": FakeAccurate.secret}}
+        out = eng.tool_test(dict(grant, path="/vendor/list.do?sp.pageSize=3"))
+        self.assertIn("OP.1", out["text"])
+        self.assertNotIn(FakeAccurate.secret, out["text"])
+        self.assertNotIn(FakeAccurate.token, out["text"])
+        for bad in ("/vendor/save.do", "/vendor/list.do?sp.pageSize=999", "/not-a-module/list.do"):
+            with self.assertRaises(eng.EngineError, msg=bad):
+                eng.tool_test(dict(grant, path=bad))
+        with self.assertRaises(eng.EngineError):
+            eng.tool_test(dict(grant, secret=None, path="/vendor/list.do"))
+        real = tb.ACCURATE_ACCOUNT
+        tb.ACCURATE_ACCOUNT = "http://127.0.0.1:%d" % self.acc.server_port
+        try:
+            self.assertEqual(eng.tool_discover({"token": FakeAccurate.token, "secret": FakeAccurate.secret})["host"],
+                             "https://zeus.accurate.id")
+            for bad in ({"token": "", "secret": "x"}, {"token": "x"}, {"token": FakeAccurate.token, "secret": "wrong"}):
+                with self.assertRaises(eng.EngineError, msg=str(bad)):
+                    eng.tool_discover(bad)
+        finally:
+            tb.ACCURATE_ACCOUNT = real
+
+    def test_the_signature_is_the_one_accurates_documentation_describes(self):
+        import base64, hashlib, hmac
+        now = tb.datetime.datetime(2026, 11, 24, 14, 5, 9, tzinfo=tb.WIB)
+        h = tb.accurate_headers({"token": "aat.t", "secret": "k"}, now)
+        self.assertEqual(h["X-Api-Timestamp"], "24/11/2026 14:05:09")
+        self.assertEqual(h["X-Api-Signature"], base64.b64encode(hmac.new(b"k", b"24/11/2026 14:05:09", hashlib.sha256).digest()).decode())
+        self.assertEqual(h["Authorization"], "Bearer aat.t")
 
 
 class Rules(Base):

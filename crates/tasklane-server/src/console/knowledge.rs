@@ -13,6 +13,20 @@ use super::ui::{empty, head, icon, render};
 use super::{csrf_ok, forbidden, guard, redirect, AppState};
 use crate::esc;
 
+/// The Accurate modules an agent may read unless the owner names others (what a finance import touches).
+const ACCURATE_DEFAULT_MODULES: [&str; 10] = [
+    "other-payment",
+    "purchase-payment",
+    "purchase-invoice",
+    "journal-voucher",
+    "sales-invoice",
+    "sales-receipt",
+    "glaccount",
+    "vendor",
+    "customer",
+    "item",
+];
+
 pub async fn page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let sess = match guard(&st, &headers).await {
         Ok(s) => s,
@@ -434,7 +448,8 @@ pub async fn source_action(
 
 async fn tools_html(st: &AppState, csrf: &str) -> String {
     let rows = sqlx::query(
-        "SELECT t.id, t.name, t.description, t.base_url, t.header_name, t.has_secret, t.roles, t.enabled, t.max_calls, t.calls_total, s.external_id
+        "SELECT t.id, t.name, t.description, t.base_url, t.header_name, t.has_secret, t.roles, t.enabled, t.max_calls, t.calls_total, s.external_id,
+                t.auth_kind, t.allow_paths
          FROM agent_tools t LEFT JOIN services s ON s.id = t.service_id ORDER BY t.id",
     )
     .fetch_all(st.orch.pool())
@@ -459,6 +474,8 @@ async fn tools_html(st: &AppState, csrf: &str) -> String {
         let enabled: bool = r.get("enabled");
         let roles: Vec<String> = r.get("roles");
         let scope: Option<String> = r.get("external_id");
+        let kind: String = r.get("auth_kind");
+        let allow: Vec<String> = r.get("allow_paths");
         let btn = |action: &str, text: &str, extra: &str| {
             format!(
                 "<form method=\"post\" action=\"/knowledge/tools/{id}/{action}\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn small {extra}\">{text}</button></form> ",
@@ -466,7 +483,7 @@ async fn tools_html(st: &AppState, csrf: &str) -> String {
             )
         };
         h.push_str(&format!(
-            "<tr><td><code>{}</code>{}{}</td><td class=\"mono small\" style=\"word-break:break-all\">{}{}</td><td>{}</td><td>{}</td><td>{} calls</td><td style=\"text-align:right;white-space:nowrap\"><form method=\"post\" action=\"/knowledge/tools/{id}/test\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"text\" name=\"path\" value=\"/\" maxlength=\"300\" style=\"width:9rem\" aria-label=\"Path to try\"><button class=\"btn small\">Try</button></form> {}{}</td></tr>",
+            "<tr><td><code>{}</code>{}{}</td><td class=\"mono small\" style=\"word-break:break-all\">{}{}</td><td>{}</td><td>{}</td><td>{} calls</td><td style=\"text-align:right;white-space:nowrap\"><form method=\"post\" action=\"/knowledge/tools/{id}/test\" style=\"display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"text\" name=\"path\" value=\"{}\" maxlength=\"300\" style=\"width:9rem\" aria-label=\"Path to try\"><button class=\"btn small\">Try</button></form> {}{}</td></tr>",
             esc(&r.get::<String, _>("name")),
             if enabled { "" } else { " <span class=\"pill\">off</span>" },
             {
@@ -474,15 +491,24 @@ async fn tools_html(st: &AppState, csrf: &str) -> String {
                 if d.is_empty() { String::new() } else { format!("<br><span class=\"muted small\">{}</span>", esc(&d)) }
             },
             esc(&r.get::<String, _>("base_url")),
-            if r.get::<bool, _>("has_secret") {
-                format!(" <span class=\"muted small\">+ header {}</span>", esc(&r.get::<Option<String>, _>("header_name").unwrap_or_default()))
-            } else {
-                String::new()
+            {
+                let proof = match kind.as_str() {
+                    "accurate" => " <span class=\"muted small\">+ Accurate token, read only</span>".to_string(),
+                    "basic" => " <span class=\"muted small\">+ user and password</span>".to_string(),
+                    _ if r.get::<bool, _>("has_secret") => format!(" <span class=\"muted small\">+ header {}</span>", esc(&r.get::<Option<String>, _>("header_name").unwrap_or_default())),
+                    _ => String::new(),
+                };
+                if allow.is_empty() {
+                    proof
+                } else {
+                    format!("{proof}<br><span class=\"muted small\" title=\"{}\">reads only {} path pattern(s)</span>", esc(&allow.join("\n")), allow.len())
+                }
             },
             scope.map(|s| esc(&s)).unwrap_or_else(|| "every repository".into()),
             esc(&roles.join(", ")),
             r.get::<i64, _>("calls_total"),
             esc(csrf),
+            if kind == "accurate" { "/other-payment/list.do?fields=id,number&sp.pageSize=3" } else { "/" },
             btn("toggle", if enabled { "Turn off" } else { "Turn on" }, ""),
             btn("delete", "Remove", "danger"),
         ));
@@ -495,21 +521,55 @@ async fn tools_html(st: &AppState, csrf: &str) -> String {
         .map(|(id, n)| format!("<option value=\"{id}\">{}</option>", esc(n)))
         .collect();
     h.push_str(&format!(
-        "<form method=\"post\" action=\"/knowledge/tools\" autocomplete=\"off\" style=\"margin-top:.8rem\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><div class=\"row\">\
+        "<details style=\"margin-top:.8rem\" open><summary class=\"btn small\">Add a tool: a plain address, or one fixed header</summary><form method=\"post\" action=\"/knowledge/tools\" autocomplete=\"off\" style=\"margin-top:.8rem\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"auth_kind\" value=\"header\"><div class=\"row\">\
 <div><label for=\"tn\">Tool name</label><input id=\"tn\" type=\"text\" name=\"name\" required maxlength=\"31\" pattern=\"[a-z][a-z0-9_]*\" placeholder=\"db_schema\"></div>\
 <div><label for=\"tu\">Base address</label><input id=\"tu\" type=\"url\" name=\"url\" required maxlength=\"500\" placeholder=\"https://internal.example.com/api\" style=\"width:22rem\"></div>\
 <div><label for=\"tf\">For</label><select id=\"tf\" name=\"service_id\"><option value=\"\">Every repository</option>{options}</select></div></div>\
 <div class=\"row\"><div><label for=\"td\">What it is (the agent reads this)</label><input id=\"td\" type=\"text\" name=\"description\" maxlength=\"200\" placeholder=\"Tables and columns of the orders database\" style=\"width:26rem\"></div>\
 <div><label for=\"th\">Header name (optional)</label><input id=\"th\" type=\"text\" name=\"header_name\" maxlength=\"40\" placeholder=\"Authorization\"></div>\
 <div><label for=\"tv\">Header value (optional)</label><input id=\"tv\" type=\"password\" name=\"header_value\" maxlength=\"2000\" autocomplete=\"off\" style=\"width:16rem\"></div></div>\
+<div class=\"row\"><div><label for=\"tp\">Only these paths (optional, one per line; * is one segment)</label><textarea id=\"tp\" name=\"paths\" rows=\"2\" maxlength=\"2000\" placeholder=\"/v1/orders/*&#10;/v1/schema\" style=\"width:26rem\"></textarea></div></div>\
 <div class=\"row\"><fieldset style=\"border:0;padding:0\"><legend class=\"small muted\">Agents that may use it</legend>\
 <label class=\"small\"><input type=\"checkbox\" name=\"role_triage\" value=\"on\" checked> triage</label> \
 <label class=\"small\"><input type=\"checkbox\" name=\"role_reviewer\" value=\"on\" checked> reviewer</label> \
 <label class=\"small\"><input type=\"checkbox\" name=\"role_dev\" value=\"on\"> developer</label></fieldset>\
 <div><label for=\"tm\">Calls per run</label><input id=\"tm\" type=\"number\" name=\"max_calls\" min=\"1\" max=\"100\" value=\"20\" style=\"width:5rem\"></div>\
-<div class=\"row tight\"><button class=\"btn primary\">{} Add</button></div></div></form></div>",
+<div class=\"row tight\"><button class=\"btn primary\">{} Add</button></div></div></form></details>\
+<details style=\"margin-top:.8rem\"><summary class=\"btn small\">Add a tool that needs a user and a password</summary><form method=\"post\" action=\"/knowledge/tools\" autocomplete=\"off\" style=\"margin-top:.8rem\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"auth_kind\" value=\"basic\"><p class=\"hint\">For an internal service that asks for HTTP basic authentication. It belongs to one repository, because the credential belongs to it. The user and password are kept on the server, shown to nobody, and never reach the agent.</p><div class=\"row\">\
+<div><label for=\"bn\">Tool name</label><input id=\"bn\" type=\"text\" name=\"name\" required maxlength=\"31\" pattern=\"[a-z][a-z0-9_]*\" placeholder=\"tracker\"></div>\
+<div><label for=\"bu\">Base address (https)</label><input id=\"bu\" type=\"url\" name=\"url\" required maxlength=\"500\" placeholder=\"https://tracker.example.com/api\" style=\"width:22rem\"></div>\
+<div><label for=\"bf\">Repository</label><select id=\"bf\" name=\"service_id\" required><option value=\"\">Choose</option>{options}</select></div></div>\
+<div class=\"row\"><div><label for=\"bx\">User</label><input id=\"bx\" type=\"text\" name=\"basic_user\" required maxlength=\"200\" autocomplete=\"off\"></div>\
+<div><label for=\"bp\">Password</label><input id=\"bp\" type=\"password\" name=\"basic_password\" required maxlength=\"500\" autocomplete=\"off\" style=\"width:16rem\"></div>\
+<div><label for=\"bd\">What it is (the agent reads this)</label><input id=\"bd\" type=\"text\" name=\"description\" maxlength=\"200\" style=\"width:20rem\"></div></div>\
+<div class=\"row\"><div><label for=\"bq\">Only these paths (optional, one per line)</label><textarea id=\"bq\" name=\"paths\" rows=\"2\" maxlength=\"2000\" style=\"width:26rem\"></textarea></div></div>\
+<div class=\"row\"><fieldset style=\"border:0;padding:0\"><legend class=\"small muted\">Agents that may use it</legend>\
+<label class=\"small\"><input type=\"checkbox\" name=\"role_triage\" value=\"on\" checked> triage</label> \
+<label class=\"small\"><input type=\"checkbox\" name=\"role_reviewer\" value=\"on\" checked> reviewer</label> \
+<label class=\"small\"><input type=\"checkbox\" name=\"role_dev\" value=\"on\"> developer</label></fieldset>\
+<div><label for=\"bm\">Calls per run</label><input id=\"bm\" type=\"number\" name=\"max_calls\" min=\"1\" max=\"100\" value=\"20\" style=\"width:5rem\"></div>\
+<div class=\"row tight\"><button class=\"btn primary\">{} Add</button></div></div></form></details>\
+<details style=\"margin-top:.8rem\"><summary class=\"btn small\">Add Accurate Online, read only</summary><form method=\"post\" action=\"/knowledge/tools\" autocomplete=\"off\" style=\"margin-top:.8rem\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"auth_kind\" value=\"accurate\"><p class=\"hint\">Lets the agents of one repository look at documents in one Accurate database, for example to see how a document that was imported really looks. tasklane signs every request with the API token and the signature secret; both are kept on the server, shown to nobody, and never reach the agent. Only <code>list.do</code> and <code>detail.do</code> of the modules below can be read: nothing can be saved, changed or deleted, whatever the token is allowed to do. <strong>Use a token made for a user who may only view, and a clone of the database before the real one.</strong> The documents that are read become part of what the model sees. One tool is one database: add another for another database or another repository.</p><div class=\"row\">\
+<div><label for=\"an\">Tool name</label><input id=\"an\" type=\"text\" name=\"name\" required maxlength=\"31\" pattern=\"[a-z][a-z0-9_]*\" value=\"accurate_read\"></div>\
+<div><label for=\"af\">Repository</label><select id=\"af\" name=\"service_id\" required><option value=\"\">Choose</option>{options}</select></div>\
+<div><label for=\"ax\">Calls per run</label><input id=\"ax\" type=\"number\" name=\"max_calls\" min=\"1\" max=\"100\" value=\"30\" style=\"width:5rem\"></div>\
+<div><label for=\"ap\">Largest page</label><input id=\"ap\" type=\"number\" name=\"max_page\" min=\"1\" max=\"100\" value=\"50\" style=\"width:5rem\"></div></div>\
+<div class=\"row\"><div><label for=\"at\">API token</label><input id=\"at\" type=\"password\" name=\"acc_token\" required maxlength=\"500\" autocomplete=\"off\" placeholder=\"aat.&hellip;\" style=\"width:20rem\"></div>\
+<div><label for=\"as\">Signature secret</label><input id=\"as\" type=\"password\" name=\"acc_secret\" required maxlength=\"500\" autocomplete=\"off\" style=\"width:20rem\"></div></div>\
+<div class=\"row\"><div><label for=\"am\">Modules the agents may read (one per line)</label><textarea id=\"am\" name=\"modules\" rows=\"5\" maxlength=\"1000\" style=\"width:20rem\">{modules}</textarea></div>\
+<div><label for=\"au\">Address of the database (leave empty: found from the token)</label><input id=\"au\" type=\"url\" name=\"url\" maxlength=\"500\" placeholder=\"https://zeus.accurate.id/accurate/api\" style=\"width:22rem\"></div></div>\
+<div class=\"row\"><fieldset style=\"border:0;padding:0\"><legend class=\"small muted\">Agents that may use it</legend>\
+<label class=\"small\"><input type=\"checkbox\" name=\"role_triage\" value=\"on\" checked> triage</label> \
+<label class=\"small\"><input type=\"checkbox\" name=\"role_reviewer\" value=\"on\" checked> reviewer</label> \
+<label class=\"small\"><input type=\"checkbox\" name=\"role_dev\" value=\"on\" checked> developer</label></fieldset>\
+<div class=\"row tight\"><button class=\"btn primary\">{} Add and check the token</button></div></div></form></details></div>",
         esc(csrf),
-        icon("plus")
+        icon("plus"),
+        esc(csrf),
+        icon("plus"),
+        esc(csrf),
+        icon("plus"),
+        modules = ACCURATE_DEFAULT_MODULES.join("&#10;"),
     ));
     h
 }
@@ -518,6 +578,7 @@ async fn tools_html(st: &AppState, csrf: &str) -> String {
 pub struct ToolIn {
     csrf: String,
     name: String,
+    #[serde(default)]
     url: String,
     description: Option<String>,
     service_id: Option<String>,
@@ -527,6 +588,91 @@ pub struct ToolIn {
     role_reviewer: Option<String>,
     role_dev: Option<String>,
     max_calls: Option<i32>,
+    /// `header` (the default), `basic` or `accurate`.
+    auth_kind: Option<String>,
+    basic_user: Option<String>,
+    basic_password: Option<String>,
+    acc_token: Option<String>,
+    acc_secret: Option<String>,
+    /// Accurate: the modules that may be read, one per line.
+    modules: Option<String>,
+    /// The other kinds: the paths that may be read, one per line (`*` is one segment).
+    paths: Option<String>,
+    max_page: Option<i32>,
+}
+
+/// A credential value: one line, no spaces, no control characters. Cost: O(|v|), one pass.
+fn credential_ok(v: &str, max: usize) -> bool {
+    !v.is_empty() && v.len() <= max && !v.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// The paths an agent may read, from a textarea: one per line, each starting with `/`.
+/// Cost: O(n) in the text, one pass over its lines. The text is bounded first (8000 bytes) and the list stops at 40
+/// distinct patterns, and a repeated line is found through a set in O(1) instead of a scan of the list (which
+/// would make a long list of repeats O(n * P)).
+fn parse_paths(text: &str) -> Result<Vec<String>, &'static str> {
+    if text.len() > 8000 {
+        return Err("That is too much text for path patterns.");
+    }
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut out: Vec<String> = vec![];
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let ok = line.starts_with('/')
+            && !line.starts_with("//")
+            && line.len() <= 200
+            && !line.split('/').any(|seg| seg == "..")
+            && line
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._~!$&'()*+,;=:@%/-".contains(&b));
+        if !ok {
+            return Err(
+                "A path pattern starts with / and uses plain URL characters and * (one segment).",
+            );
+        }
+        if seen.insert(line) {
+            if out.len() >= 40 {
+                return Err("That is too many path patterns (40 at most).");
+            }
+            out.push(line.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Accurate modules, one per line (or separated by commas), as the paths that may be read.
+/// Cost: O(n log M) for n bytes of text and at most M = 40 modules kept in a sorted set that is bounded as it grows
+/// (the text is bounded first, 4000 bytes), so a long list of repeats costs O(n), not a sort of everything.
+fn accurate_paths(text: &str) -> Result<Vec<String>, &'static str> {
+    if text.len() > 4000 {
+        return Err("That is too much text for a list of modules.");
+    }
+    let mut mods: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for m in text
+        .split(['\n', ','])
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty())
+    {
+        if m.len() > 40
+            || !m
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(
+                "A module is lower-case letters, digits and dashes, for example other-payment.",
+            );
+        }
+        mods.insert(m);
+        if mods.len() > 40 {
+            return Err("That is too many modules (40 at most).");
+        }
+    }
+    if mods.is_empty() {
+        mods.extend(ACCURATE_DEFAULT_MODULES.iter().map(|m| m.to_string()));
+    }
+    Ok(mods
+        .iter()
+        .flat_map(|m| [format!("/{m}/list.do"), format!("/{m}/detail.do")])
+        .collect())
 }
 
 pub async fn add_tool(
@@ -550,18 +696,111 @@ pub async fn add_tool(
             "The tool name is lower-case letters, digits and underscores, starting with a letter.",
         );
     }
-    let url = f.url.trim();
+    let kind = f.auth_kind.as_deref().unwrap_or("header");
+    if !matches!(kind, "header" | "basic" | "accurate") {
+        return no("Unknown kind of tool.");
+    }
+    let credentialed = kind != "header";
+    let service: Option<i64> = match f.service_id.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => match s.parse() {
+            Ok(v) => Some(v),
+            Err(_) => return no("Unknown repository."),
+        },
+        None => None,
+    };
+    if credentialed && service.is_none() {
+        return no(
+            "A tool with a user, a password or a token belongs to one repository: choose it.",
+        );
+    }
+    // what is kept in the secret file: the header value as it is, or JSON for the kinds with more than one value
+    let (secret_text, hname): (Option<String>, Option<String>) = match kind {
+        "basic" => {
+            let user = f.basic_user.as_deref().map(str::trim).unwrap_or("");
+            let password = f.basic_password.as_deref().unwrap_or("");
+            if !credential_ok(user, 200) || user.contains(':') || !credential_ok(password, 500) {
+                return no("Give the user (no colon, no spaces) and the password (no spaces).");
+            }
+            (
+                Some(serde_json::json!({"user": user, "password": password}).to_string()),
+                None,
+            )
+        }
+        "accurate" => {
+            let token = f.acc_token.as_deref().map(str::trim).unwrap_or("");
+            let secret = f.acc_secret.as_deref().map(str::trim).unwrap_or("");
+            if !credential_ok(token, 500) || !credential_ok(secret, 500) {
+                return no("Give the API token and the signature secret (no spaces).");
+            }
+            (
+                Some(serde_json::json!({"token": token, "secret": secret}).to_string()),
+                None,
+            )
+        }
+        _ => {
+            let hname = f
+                .header_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let hvalue = f
+                .header_value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if hname.is_some() != hvalue.is_some() {
+                return no("Give the header name and its value, or neither.");
+            }
+            if hname.is_some_and(|n| {
+                !(n.len() <= 40
+                    && n.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            }) {
+                return no("The header name is letters, digits and dashes.");
+            }
+            if hvalue.is_some_and(|v| v.len() > 2000 || v.contains(['\r', '\n', '\0'])) {
+                return no("The header value is one line of at most 2000 characters.");
+            }
+            (hvalue.map(str::to_string), hname.map(str::to_string))
+        }
+    };
+    let mut url = f.url.trim().to_string();
+    let mut found_alias = String::new();
+    if kind == "accurate" && url.is_empty() {
+        // the database that holds this token's data, asked of Accurate: it also proves the token and the secret
+        let parsed: serde_json::Value =
+            serde_json::from_str(secret_text.as_deref().unwrap_or("{}")).unwrap_or_default();
+        let token = parsed["token"].as_str().unwrap_or("");
+        let secret = parsed["secret"].as_str().unwrap_or("");
+        match st.orch.discover_accurate(token, secret).await {
+            Ok((host, alias)) => {
+                url = format!("{host}/accurate/api");
+                found_alias = alias;
+            }
+            Err(e) => {
+                return (
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("Accurate did not accept that token: {e}"),
+                )
+                    .into_response()
+            }
+        }
+    }
     let url_ok = url.len() <= 500
-        && (url.starts_with("http://") || url.starts_with("https://"))
+        && (url.starts_with("https://") || (!credentialed && url.starts_with("http://")))
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
         && !url
             .split('/')
             .nth(2)
             .is_some_and(|a| a.is_empty() || a.contains('@'));
     if !url_ok {
-        return no("The address must be an http(s) address without a user name or password.");
+        return no(if credentialed {
+            "The address must be an https address without a user name or password."
+        } else {
+            "The address must be an http(s) address without a user name or password."
+        });
     }
-    let description: String = f
+    let mut description: String = f
         .description
         .as_deref()
         .unwrap_or("")
@@ -572,29 +811,26 @@ pub async fn add_tool(
     if description.chars().any(|c| c.is_control()) {
         return no("The description is one line.");
     }
-    let hname = f
-        .header_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let hvalue = f
-        .header_value
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if hname.is_some() != hvalue.is_some() {
-        return no("Give the header name and its value, or neither.");
+    if kind == "accurate" && description.is_empty() && !found_alias.is_empty() {
+        description = format!(
+            "Accurate: {} (read only)",
+            found_alias.chars().take(80).collect::<String>()
+        );
     }
-    if hname.is_some_and(|n| {
-        !(n.len() <= 40
-            && n.starts_with(|c: char| c.is_ascii_alphabetic())
-            && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-    }) {
-        return no("The header name is letters, digits and dashes.");
-    }
-    if hvalue.is_some_and(|v| v.len() > 2000 || v.contains(['\r', '\n', '\0'])) {
-        return no("The header value is one line of at most 2000 characters.");
-    }
+    let allowed = if kind == "accurate" {
+        accurate_paths(f.modules.as_deref().unwrap_or(""))
+    } else {
+        parse_paths(f.paths.as_deref().unwrap_or(""))
+    };
+    let allow: Vec<String> = match allowed {
+        Ok(v) => v,
+        Err(m) => return no(m),
+    };
+    let config = if kind == "accurate" {
+        serde_json::json!({"max_page_size": f.max_page.unwrap_or(50).clamp(1, 100)})
+    } else {
+        serde_json::json!({})
+    };
     let mut roles: Vec<&str> = vec![];
     if f.role_triage.is_some() {
         roles.push("triage");
@@ -608,13 +844,6 @@ pub async fn add_tool(
     if roles.is_empty() {
         return no("Choose at least one agent that may use it.");
     }
-    let service: Option<i64> = match f.service_id.as_deref().filter(|s| !s.is_empty()) {
-        Some(s) => match s.parse() {
-            Ok(v) => Some(v),
-            Err(_) => return no("Unknown repository."),
-        },
-        None => None,
-    };
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_tools")
         .fetch_one(st.orch.pool())
         .await
@@ -623,17 +852,20 @@ pub async fn add_tool(
         return no("That is enough tools; remove one first.");
     }
     let id: Result<i64, _> = sqlx::query_scalar(
-        "INSERT INTO agent_tools (name, description, base_url, header_name, has_secret, service_id, roles, max_calls)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+        "INSERT INTO agent_tools (name, description, base_url, header_name, has_secret, service_id, roles, max_calls, auth_kind, auth_config, allow_paths)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
     )
     .bind(name)
     .bind(&description)
-    .bind(url)
-    .bind(hname)
-    .bind(hvalue.is_some())
+    .bind(&url)
+    .bind(hname.as_deref())
+    .bind(secret_text.is_some())
     .bind(service)
     .bind(&roles)
     .bind(f.max_calls.unwrap_or(20).clamp(1, 100))
+    .bind(kind)
+    .bind(&config)
+    .bind(&allow)
     .fetch_one(st.orch.pool())
     .await;
     let Ok(id) = id else {
@@ -641,7 +873,7 @@ pub async fn add_tool(
             "A tool with that name already exists for that repository (or the repository is gone).",
         );
     };
-    if let Some(v) = hvalue {
+    if let Some(v) = &secret_text {
         if st.secrets.write(&format!("tool_{id}"), v).is_err() {
             let _ = sqlx::query("DELETE FROM agent_tools WHERE id = $1")
                 .bind(id)
@@ -649,13 +881,13 @@ pub async fn add_tool(
                 .await;
             return (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not store the header value.",
+                "Could not store the credential.",
             )
                 .into_response();
         }
     }
     let _ = sqlx::query("INSERT INTO audit_events (actor, action, detail) VALUES ('console:admin', 'tool.added', $1)")
-        .bind(serde_json::json!({"tool_id": id, "name": name, "url": url, "roles": roles}))
+        .bind(serde_json::json!({"tool_id": id, "name": name, "url": url, "roles": roles, "kind": kind, "service_id": service}))
         .execute(st.orch.pool())
         .await;
     redirect("/knowledge")
@@ -723,5 +955,71 @@ pub async fn tool_action(
                 .into_response()
         }
         _ => (axum::http::StatusCode::NOT_FOUND, "unknown action").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_patterns_are_checked_deduplicated_and_bounded() {
+        assert_eq!(
+            parse_paths("/a/*\n  /b \n/a/*\n\n").unwrap(),
+            vec!["/a/*", "/b"]
+        );
+        assert!(parse_paths("").unwrap().is_empty());
+        for bad in [
+            "a",
+            "//a",
+            "/a/../b",
+            "/a b",
+            "/a\\b",
+            &format!("/{}", "x".repeat(200)),
+        ] {
+            assert!(parse_paths(bad).is_err(), "{bad}");
+        }
+        let many: String = (0..41).map(|i| format!("/p{i}\n")).collect();
+        assert!(parse_paths(&many).is_err(), "41 distinct patterns");
+        let forty: String = (0..40).map(|i| format!("/p{i}\n")).collect();
+        assert_eq!(parse_paths(&forty).unwrap().len(), 40);
+        // a long list of the same line costs one pass, not a scan of the list per line
+        let repeats = "/same\n".repeat(1000);
+        assert_eq!(parse_paths(&repeats).unwrap(), vec!["/same"]);
+        assert!(
+            parse_paths(&"/x\n".repeat(5000)).is_err(),
+            "text over the bound is refused before it is read"
+        );
+    }
+
+    #[test]
+    fn accurate_modules_become_list_and_detail_paths_once_each_and_in_order() {
+        assert_eq!(
+            accurate_paths("Vendor, other-payment\nvendor\n").unwrap(),
+            vec![
+                "/other-payment/list.do",
+                "/other-payment/detail.do",
+                "/vendor/list.do",
+                "/vendor/detail.do"
+            ]
+        );
+        assert_eq!(
+            accurate_paths("").unwrap().len(),
+            2 * ACCURATE_DEFAULT_MODULES.len()
+        );
+        for bad in ["other_payment", "a/b", "x y", &"m".repeat(41)] {
+            assert!(accurate_paths(bad).is_err(), "{bad}");
+        }
+        let many: String = (0..41).map(|i| format!("m{i}\n")).collect();
+        assert!(accurate_paths(&many).is_err());
+        assert_eq!(accurate_paths(&"vendor\n".repeat(500)).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn credentials_are_one_line_without_spaces() {
+        assert!(credential_ok("aat.x_1-2", 20));
+        for bad in ["", "a b", "a\nb", "a\tb", &"x".repeat(21)] {
+            assert!(!credential_ok(bad, 20), "{bad:?}");
+        }
     }
 }

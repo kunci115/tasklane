@@ -1129,6 +1129,76 @@ async fn reference_documents_reach_the_agents_are_cached_and_survive_a_failing_a
 }
 
 #[tokio::test]
+async fn a_tool_with_a_signed_credential_reaches_the_engine_as_secrets_and_allowed_paths_not_as_a_header_and_each_repository_has_its_own(
+) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    std::fs::create_dir_all(w.dir.path().join("data/secrets")).unwrap();
+    // two repositories, each with an Accurate tool of the same name and a different token (a different .env)
+    let other: i64 = sqlx::query_scalar("INSERT INTO services (kind, source, external_id, mode) VALUES ('repo','test','org/other','full') RETURNING id")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    let mine: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    for (service, token) in [(mine, "aat.mine"), (other, "aat.other")] {
+        let id: i64 = sqlx::query_scalar("INSERT INTO agent_tools (name, base_url, roles, has_secret, service_id, auth_kind, auth_config, allow_paths) VALUES ('accurate_read', 'https://zeus.example.accurate.id/accurate/api', '{triage}', true, $1, 'accurate', '{\"max_page_size\": 20}', '{/vendor/list.do,/vendor/detail.do}') RETURNING id")
+            .bind(service)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        std::fs::write(
+            w.dir.path().join(format!("data/secrets/tool_{id}")),
+            format!("{{\"token\": \"{token}\", \"secret\": \"sig-{token}\"}}\n"),
+        )
+        .unwrap();
+    }
+    let t = ticket(&w, "T-plain").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let runs: Vec<serde_json::Value> = w
+        .read_state("profile.log")
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let triage = runs.iter().find(|o| o["role"] == "triage").unwrap();
+    let tools = triage["tools"].as_array().unwrap();
+    assert_eq!(
+        tools.len(),
+        1,
+        "only this repository's tool, not the other repository's: {tools:?}"
+    );
+    let tool = &tools[0];
+    assert_eq!(tool["name"], "accurate_read");
+    assert_eq!(tool["kind"], "accurate");
+    assert_eq!(tool["secret_keys"], serde_json::json!(["secret", "token"]));
+    assert!(tool["header"].is_null(), "no fixed header for this kind");
+    assert_eq!(
+        tool["allow"],
+        serde_json::json!(["/vendor/list.do", "/vendor/detail.do"])
+    );
+    assert_eq!(tool["config"], serde_json::json!({"max_page_size": 20}));
+    // a secret file that is not the JSON this kind needs gives the engine no secret, so its grant is dropped there
+    let id: i64 = sqlx::query_scalar("SELECT id FROM agent_tools WHERE service_id = $1")
+        .bind(mine)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    std::fs::write(
+        w.dir.path().join(format!("data/secrets/tool_{id}")),
+        "not json\n",
+    )
+    .unwrap();
+    let grants = w.orch.tools_for("org/repo", "triage").await;
+    assert_eq!(grants.len(), 1);
+    assert!(grants[0]["secret"].is_null(), "{grants:?}");
+}
+
+#[tokio::test]
 async fn tools_reach_only_the_roles_and_repositories_they_were_granted_for_and_their_use_is_counted(
 ) {
     let Some(pool) = test_pool().await else {

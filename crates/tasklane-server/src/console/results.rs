@@ -14,16 +14,20 @@ fn dur(secs: f64) -> String {
     }
 }
 
+/// The card's numbers. Cost: a handful of queries over the audit events of the last 30 days and of the tickets
+/// merged in it, O(E) in those events (indexed by time and by ticket); no work per ticket beyond the one pass.
 pub(super) async fn card(pool: &PgPool) -> String {
     let (merged, first_try, failed, ci_red): (i64, i64, i64, i64) = sqlx::query_as(
+        // One pass over the events of the tickets merged in the window: O(E) for E such events (a per-ticket
+        // lookup read the whole log once for each ticket before the audit log had an index on tickets).
         "WITH m AS (SELECT DISTINCT ticket_id FROM audit_events
                      WHERE action = 'ticket.merged' AND at > now() - interval '30 days'),
               per AS (
-                SELECT m.ticket_id,
-                  (SELECT count(*) FROM audit_events a WHERE a.ticket_id = m.ticket_id AND a.action = 'ticket.developing') AS attempts,
-                  EXISTS (SELECT 1 FROM audit_events a WHERE a.ticket_id = m.ticket_id AND
-                          (a.action = 'ticket.ci_red' OR (a.action = 'ticket.reviewed' AND a.detail->>'verdict' = 'changes'))) AS redone
-                FROM m)
+                SELECT a.ticket_id,
+                  count(*) FILTER (WHERE a.action = 'ticket.developing') AS attempts,
+                  bool_or(a.action = 'ticket.ci_red' OR (a.action = 'ticket.reviewed' AND a.detail->>'verdict' = 'changes')) AS redone
+                FROM audit_events a JOIN m ON m.ticket_id = a.ticket_id
+                GROUP BY a.ticket_id)
          SELECT (SELECT count(*) FROM m),
                 (SELECT count(*) FROM per WHERE attempts <= 1 AND NOT redone),
                 (SELECT count(DISTINCT ticket_id) FROM audit_events

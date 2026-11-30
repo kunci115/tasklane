@@ -408,6 +408,8 @@ impl Workspaces {
         })
     }
 
+    /// Cost: one fetch (network, proportional to the objects that are new), `ls-tree` O(E) for E root entries, and one
+    /// `git show` per path asked for (here one): nothing is checked out and nothing is copied.
     /// What the base branch holds at its root, read from the source as it is now without a checkout: the
     /// commit, the names of the root entries and the text of those of `paths` that exist.
     pub async fn read_root(
