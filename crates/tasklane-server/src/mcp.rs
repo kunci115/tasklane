@@ -53,6 +53,24 @@ const KNOWLEDGE_INSTRUCTIONS: &str = "knowledge_search, knowledge_recall and kno
 /// The line added when the note tool is offered (`TASKLANE_MCP_NOTES_URL`).
 const NOTES_INSTRUCTIONS: &str = "knowledge_note leaves one short note there for the next tool: one fact, never an instruction, never a secret or personal data; it is kept as not verified.";
 
+/// What the journal says at start about the optional knowledge tools, so an operator can see that the settings were read: one
+/// line for each that is on, and nothing when both are off (the default). Cost: O(1).
+pub fn startup_lines(knowledge: Option<&str>, notes: Option<&crate::NotesGateway>) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(url) = knowledge {
+        lines.push(format!(
+            "MCP knowledge tools: on, reading through {url} (knowledge_search, knowledge_recall, knowledge_page)"
+        ));
+    }
+    if let Some(n) = notes {
+        lines.push(format!(
+            "MCP note tool: on, notes go to {} with the key in a file (knowledge_note)",
+            n.url
+        ));
+    }
+    lines
+}
+
 /// What the model is told about this server when it connects: the base text, and the lines of the optional tools that exist.
 /// Cost: O(len).
 fn instructions(st: &AppState) -> String {
@@ -370,6 +388,24 @@ mod tests {
         assert_eq!(bearer(&headers(&[("authorization", "Basic abc")])), None);
         assert_eq!(bearer(&headers(&[("authorization", "abc")])), None);
         assert_eq!(bearer(&headers(&[])), None);
+    }
+
+    #[test]
+    fn the_journal_names_the_optional_tools_that_are_on_and_is_silent_when_none_is() {
+        assert!(startup_lines(None, None).is_empty());
+        let one = startup_lines(Some("http://127.0.0.1:18097"), None);
+        assert_eq!(one.len(), 1);
+        assert!(one[0].contains("knowledge tools: on") && one[0].contains("127.0.0.1:18097"));
+        let notes = crate::NotesGateway {
+            url: "http://127.0.0.1:18098".into(),
+            key_file: "/run/secrets/notes-key".into(),
+        };
+        let both = startup_lines(Some("http://127.0.0.1:18097"), Some(&notes));
+        assert_eq!(both.len(), 2);
+        assert!(
+            both[1].contains("note tool: on") && !both[1].contains("notes-key"),
+            "the key file is not named"
+        );
     }
 
     #[test]

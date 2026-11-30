@@ -132,6 +132,11 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     ) {
         eprintln!("{line}");
     }
+    for line in
+        tasklane_server::mcp::startup_lines(s.mcp_knowledge_url.as_deref(), s.mcp_notes.as_ref())
+    {
+        eprintln!("{line}");
+    }
     let state = Arc::new(AppState {
         orch: orch.clone(),
         admin_token,
