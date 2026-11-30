@@ -1,0 +1,29 @@
+[Unit]
+Description=GBrain context gateway that takes the notes of people's AI tools through tasklane's MCP endpoint (write only)
+After=network-online.target
+
+[Service]
+# A third instance of the same script, on its own port, with the credentials of a client that may only `remember`
+# (docs/gbrain.md, "Notes from people"). Reads are off, and tasklane's MCP endpoint is the only caller: it holds the key
+# (TASKLANE_MCP_NOTES_KEY_FILE), which no agent is ever given.
+Environment=GATEWAY_CREDENTIALS=%h/.config/gbrain-context-gateway/notes.json
+Environment=GBRAIN_LOCAL_URL=http://127.0.0.1:3131
+Environment=GATEWAY_PORT=18098
+Environment=GATEWAY_READS=off
+Environment=GATEWAY_CENSOR_PERSONAL=on
+Environment=GATEWAY_NOTES_KEY=%h/.config/gbrain-context-gateway/people-notes-key
+Environment=GATEWAY_NOTES_STATE=%h/.local/state/gbrain-context-gateway/people-notes.json
+Environment=GATEWAY_NOTES_ENTITY=team-notes
+Environment="GATEWAY_NOTE_LABEL=[tool note, unverified]"
+Environment="GATEWAY_NOTE_WHO=A person's AI tool through tasklane"
+Environment=GATEWAY_NOTE_MAX=600
+Environment=GATEWAY_NOTES_PER_HOUR=100
+Environment=GATEWAY_NOTES_PER_DAY=500
+ExecStart=/usr/bin/python3 -I %h/.local/bin/gbrain-context-gateway.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

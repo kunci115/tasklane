@@ -1,0 +1,21 @@
+[Unit]
+Description=Read-only GBrain context gateway for people's AI tools through tasklane's MCP endpoint
+After=network-online.target
+
+[Service]
+# A second instance of the same script, on its own port, with the credentials of a read-only client of its own
+# (docs/gbrain.md, "Reading for people"). It may be allowed to read more than the agents' one, so no agent is ever offered it:
+# an agent reads ticket text that may be hostile and must not be steered into the rest of the brain.
+Environment=GATEWAY_CREDENTIALS=%h/.config/gbrain-context-gateway/people.json
+Environment=GBRAIN_LOCAL_URL=http://127.0.0.1:3131
+Environment=GATEWAY_PORT=18097
+# Notes stay off here: point at a file that does not exist, or the first instance's key file would switch /note on.
+Environment=GATEWAY_NOTES_KEY=%h/.config/gbrain-context-gateway/no-notes-here
+ExecStart=/usr/bin/python3 -I %h/.local/bin/gbrain-context-gateway.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

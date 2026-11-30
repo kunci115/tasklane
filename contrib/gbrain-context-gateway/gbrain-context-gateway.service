@@ -1,0 +1,18 @@
+[Unit]
+Description=Read-only GBrain context gateway for tasklane agents
+After=network-online.target
+
+[Service]
+# Copy the script to ~/.local/bin and the credentials file (mode 600) to the path below (docs/gbrain.md, "Letting agents
+# read GBrain"). This is the instance the agents' tool on the Knowledge page points at.
+Environment=GATEWAY_CREDENTIALS=%h/.config/gbrain-context-gateway/credentials.json
+Environment=GBRAIN_LOCAL_URL=http://127.0.0.1:3131
+Environment=GATEWAY_PORT=18095
+ExecStart=/usr/bin/python3 -I %h/.local/bin/gbrain-context-gateway.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
