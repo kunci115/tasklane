@@ -40,6 +40,11 @@ struct Env {
 }
 
 async fn env(mode: GcMode) -> Option<Env> {
+    env_with(mode, false).await
+}
+
+/// `ops`: the cleaner opens its plans as issues in `org/ops` (a repository this install knows).
+async fn env_with(mode: GcMode, ops: bool) -> Option<Env> {
     let Ok(url) = std::env::var("TASKLANE_TEST_DATABASE_URL") else {
         if std::env::var("TASKLANE_REQUIRE_DB").as_deref() == Ok("1") {
             panic!("TASKLANE_REQUIRE_DB=1 but TASKLANE_TEST_DATABASE_URL is not set");
@@ -126,6 +131,13 @@ async fn env(mode: GcMode) -> Option<Env> {
     cfg.gc.mode = mode;
     cfg.gc.docker = AnyDocker::Fake(docker.clone());
     cfg.gc.pause = Duration::ZERO;
+    if ops {
+        cfg.gc.ops_repo = Some("org/ops".into());
+        sqlx::query("INSERT INTO services (kind, source, external_id, mode) VALUES ('repo', 'test', 'org/ops', 'triage')")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     let orch = Arc::new(Orchestrator::new(
         pool.clone(),
         Queue::new(pool.clone(), 2),
@@ -384,4 +396,72 @@ async fn with_the_cleaner_off_the_card_says_so_and_metrics_say_only_that() {
     let (_, _, m) = send(&e.app, req).await;
     assert!(m.contains("tasklane_gc_mode{mode=\"off\"} 1"));
     assert!(!m.contains("tasklane_disk_free_bytes"));
+}
+
+#[tokio::test]
+async fn the_disk_card_links_the_open_cleanup_ticket_and_shows_its_state() {
+    let Some(e) = env_with(GcMode::On, true).await else {
+        return;
+    };
+    let (_, _, page) = send(&e.app, get("/health", Some(e.cookie.clone()))).await;
+    assert!(
+        page.contains("go through an issue in <code>org/ops</code>"),
+        "{page}"
+    );
+    assert!(page.contains("No cleanup is waiting"));
+
+    // the pass finds 56 GB to remove, more than may run unattended: an issue and a ticket that waits
+    let out = e
+        .orch
+        .gc_pass(
+            Some(tasklane_orchestrator::gc::Scope::All),
+            "hourly",
+            "gc",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        out,
+        tasklane_orchestrator::gc::PassOutcome::Ran(_)
+    ));
+    assert!(
+        e.docker.calls().is_empty(),
+        "nothing is deleted before an approval"
+    );
+    let ticket: i64 =
+        sqlx::query_scalar("SELECT ticket_id FROM gc_runs WHERE ticket_id IS NOT NULL")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    let (_, _, page) = send(&e.app, get("/health", Some(e.cookie.clone()))).await;
+    assert!(
+        page.contains(&format!(
+            "<a href=\"/tickets/{ticket}\">ticket #{ticket}</a>"
+        )),
+        "{page}"
+    );
+    assert!(
+        page.contains("waiting for approval") && page.contains("level 2"),
+        "{page}"
+    );
+    assert!(page.contains("issue org/ops#100"), "{page}");
+    assert!(
+        page.contains("waiting for approval: 4 items"),
+        "the last pass line: {page}"
+    );
+    // the ticket page offers the approval box bound to the plan hash
+    let (st, _, t) = send(
+        &e.app,
+        get(&format!("/tickets/{ticket}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hash: String = sqlx::query_scalar("SELECT plan_hash FROM tickets WHERE id = $1")
+        .bind(ticket)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert!(t.contains(&hash) && t.contains("name=\"decision\""), "{t}");
 }

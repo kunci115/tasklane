@@ -39,6 +39,19 @@ pub struct ItemInfo {
     pub error: Option<String>,
 }
 
+/// The cleanup ticket that is not finished: waiting for a person, approved and about to run, or failed.
+#[derive(Debug, Clone)]
+pub struct OpenCleanup {
+    pub ticket_id: i64,
+    /// The ticket's state (`awaiting_approval`, `queued`, `failed`).
+    pub state: String,
+    pub level: Option<i16>,
+    pub run_id: i64,
+    pub planned: i64,
+    pub planned_bytes: u64,
+    pub issue: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiskStatus {
     pub mode: GcMode,
@@ -50,6 +63,10 @@ pub struct DiskStatus {
     pub last_good_secs: Option<i64>,
     /// The ten biggest items of the last pass.
     pub items: Vec<ItemInfo>,
+    /// `TASKLANE_OPS_REPO`: where cleanups are opened as issues (none: the cleaner deletes by policy).
+    pub ops_repo: Option<String>,
+    /// The cleanup ticket still open, if any.
+    pub open: Option<OpenCleanup>,
 }
 
 fn u(v: Option<i64>) -> Option<u64> {
@@ -113,12 +130,33 @@ impl Orchestrator {
         };
         let last_good_secs: Option<i64> = sqlx::query_scalar(
             "SELECT extract(epoch FROM now() - max(finished_at))::bigint FROM gc_runs
-             WHERE status IN ('planned', 'done') AND finished_at IS NOT NULL",
+             WHERE status IN ('planned', 'done', 'awaiting') AND finished_at IS NOT NULL",
         )
         .fetch_one(&self.pool)
         .await
         .ok()
         .flatten();
+        let open = sqlx::query(
+            "SELECT r.id, r.ticket_id, t.state, t.level, r.planned_count, r.planned_bytes, r.issue_repo, r.issue_ref
+             FROM gc_runs r JOIN tickets t ON t.id = r.ticket_id
+             WHERE t.state NOT IN ('closed_done', 'closed_rejected', 'closed_stale', 'closed_duplicate')
+             ORDER BY r.id DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .map(|r| OpenCleanup {
+            ticket_id: r.get("ticket_id"),
+            state: r.get("state"),
+            level: r.get("level"),
+            run_id: r.get("id"),
+            planned: r.get::<i32, _>("planned_count").into(),
+            planned_bytes: r.get::<i64, _>("planned_bytes").max(0) as u64,
+            issue: r
+                .get::<Option<String>, _>("issue_ref")
+                .map(|n| format!("{}#{n}", r.get::<Option<String>, _>("issue_repo").unwrap_or_default())),
+        });
         DiskStatus {
             mode: gc.mode,
             state: gc.live.state(),
@@ -127,6 +165,8 @@ impl Orchestrator {
             last,
             last_good_secs,
             items,
+            ops_repo: gc.ops_repo.clone(),
+            open,
         }
     }
 

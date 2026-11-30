@@ -57,6 +57,31 @@ pub(super) async fn card(st: &AppState, owner: bool, csrf: &str) -> String {
         human(s.marks.critical),
         if s.mode == GcMode::On { "deleting" } else { "planning only" },
     ));
+    if let Some(repo) = &s.ops_repo {
+        h.push_str(&format!(
+            "<p class=\"muted small\" style=\"margin-top:.8rem\">Deletions go through an issue in <code>{}</code> first; what needs a person waits for the approval of that exact plan.</p>",
+            esc(repo)
+        ));
+        if let Some(o) = &s.open {
+            let (words, pill) = match o.state.as_str() {
+                "awaiting_approval" => ("waiting for approval", "warn"),
+                "queued" => ("approved, runs next", "ok"),
+                "failed" => ("failed, needs a person", "bad"),
+                _ => ("open", "ok"),
+            };
+            h.push_str(&format!(
+                "<p style=\"margin-top:.6rem\">Open cleanup: <a href=\"/tickets/{}\">ticket #{}</a> <span class=\"pill {pill}\">{words}</span> level {}, {} items, up to {}{}.</p>",
+                o.ticket_id,
+                o.ticket_id,
+                o.level.map(|l| l.to_string()).unwrap_or_else(|| "?".into()),
+                o.planned,
+                human(o.planned_bytes),
+                o.issue.as_ref().map(|i| format!(", issue {}", esc(i))).unwrap_or_default(),
+            ));
+        } else {
+            h.push_str("<p class=\"muted small\">No cleanup is waiting.</p>");
+        }
+    }
     match &s.last {
         None => h.push_str("<p class=\"muted small\" style=\"margin-top:.8rem\">No pass has run yet. The first one starts a minute after the daemon.</p>"),
         Some(l) => {
@@ -74,6 +99,8 @@ pub(super) async fn card(st: &AppState, owner: bool, csrf: &str) -> String {
             ));
             let result = if l.status == "failed" {
                 format!("failed: {}", esc(l.error.as_deref().unwrap_or("unknown")))
+            } else if l.status == "awaiting" {
+                format!("waiting for approval: {} items, up to {}", l.planned, human(l.planned_bytes))
             } else if l.executed {
                 format!(
                     "{}: {} planned, {} deleted ({}), {} skipped, {} failed",

@@ -23,7 +23,7 @@ pub mod service;
 pub mod status;
 pub mod watermark;
 
-pub use status::{DiskStatus, ItemInfo, RunInfo};
+pub use status::{DiskStatus, ItemInfo, OpenCleanup, RunInfo};
 pub use watermark::{DiskState, Live, Marks};
 
 use std::collections::HashMap;
