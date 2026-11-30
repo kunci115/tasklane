@@ -1710,6 +1710,9 @@ async fn the_map_page_and_its_script_are_served_and_need_a_session() {
             && page.contains("data-map-mode=\"replay\"")
             && page.contains("/static/map.js")
             && page.contains("Working now")
+            && page.contains("data-map-view=\"office\"")
+            && page.contains("id=\"officewrap\"")
+            && page.contains("/static/office.js")
     );
     let (st, h, js) = send(&e.app, get("/static/map.js", None)).await;
     assert_eq!(st, StatusCode::OK);
@@ -1720,6 +1723,200 @@ async fn the_map_page_and_its_script_are_served_and_need_a_session() {
             .starts_with("application/javascript")
             && js.contains("textContent")
     );
+    let (st, h, js) = send(&e.app, get("/static/office.js", None)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        h[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("application/javascript")
+            && js.contains("textContent")
+            && js.contains("/map/office")
+    );
+}
+
+#[tokio::test]
+async fn the_office_snapshot_says_who_works_on_what_and_what_waits() {
+    let Some(e) = env().await else { return };
+    let t = seed_ticket(&e, "1", "Fix <b>footer</b>", "developing", 2).await;
+    seed_ticket(&e, "2", "Needs a person", "awaiting_approval", 3).await;
+    seed_ticket(&e, "3", "Long gone", "closed_done", 1).await;
+    let m = seed_ticket(&e, "4", "Just merged", "merged", 1).await;
+    let old = seed_ticket(&e, "5", "Merged long ago", "merged", 1).await;
+    sqlx::query("INSERT INTO jobs (ticket_id, kind, status, lease_owner, lease_until, fence, attempts) VALUES ($1, 'develop', 'running', 'w', now() + interval '1 minute', 1, 1)").bind(t).execute(&e.pool).await.unwrap();
+    sqlx::query("INSERT INTO jobs (ticket_id, kind, status) VALUES ($1, 'review', 'queued')")
+        .bind(t)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO audit_events (at, actor, action, ticket_id, detail) VALUES (now() - interval '30 seconds','orchestrator','ticket.merged',$1,'{}'), (now() - interval '30 hours','orchestrator','ticket.merged',$2,'{}')")
+        .bind(m)
+        .bind(old)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    // what the agent has been doing, as the engine writes it for the ticket page
+    let live = e.dir.path().join("data/live");
+    std::fs::create_dir_all(&live).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let log = [
+        json!({"at": now - 75.0, "kind": "start", "text": "", "role": "dev"}),
+        json!({"at": now - 60.0, "kind": "say", "text": "I will read the footer first."}),
+        json!({"at": now - 30.0, "kind": "tool", "tool": "Edit", "text": "src/footer.php"}),
+    ];
+    let body: Vec<String> = log.iter().map(Value::to_string).collect();
+    std::fs::write(live.join(format!("t{t}.jsonl")), body.join("\n") + "\n").unwrap();
+
+    assert_eq!(
+        send(&e.app, get("/map/office", None)).await.0,
+        StatusCode::SEE_OTHER
+    );
+    let (st, h, body) = send(&e.app, get("/map/office", Some(e.cookie.clone()))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("application/json"));
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["paused"], false);
+    assert_eq!(
+        v["desks"]["develop"], 1,
+        "one developer may run at once here"
+    );
+    let busy = v["busy"].as_array().unwrap();
+    assert_eq!(busy.len(), 1, "only running jobs count, not queued ones");
+    let b = &busy[0];
+    assert_eq!(
+        (b["agent"].as_str(), b["ticket"].as_i64()),
+        (Some("develop"), Some(t))
+    );
+    assert_eq!(
+        (b["repo"].as_str(), b["ref"].as_str(), b["level"].as_i64()),
+        (Some("org/repo"), Some("1"), Some(2))
+    );
+    assert_eq!(b["doing"]["tool"], "Edit");
+    assert_eq!(b["doing"]["text"], "src/footer.php");
+    assert_eq!(b["lines"].as_array().unwrap().len(), 2);
+    let secs = b["secs"].as_i64().unwrap();
+    assert!(
+        (70..=95).contains(&secs),
+        "the run began about 75 seconds ago, not {secs}"
+    );
+    let waiting: Vec<i64> = v["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        waiting.len(),
+        2,
+        "the pipeline only: not closed, not merged"
+    );
+    assert!(
+        v["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["title"].as_str().unwrap().contains("<b>")),
+        "JSON carries raw text; the page writes it with textContent"
+    );
+    let merged = v["merged"].as_array().unwrap();
+    assert_eq!(
+        merged.len(),
+        1,
+        "only the merge of the last minutes is announced"
+    );
+    assert_eq!(merged[0]["id"].as_i64(), Some(m));
+    assert!(merged[0]["secs"].as_i64().unwrap() < 120);
+    assert_eq!(
+        v["merged_24h"], 1,
+        "the merge of 30 hours ago is not in the day"
+    );
+}
+
+#[tokio::test]
+async fn the_office_says_nothing_about_a_log_of_an_earlier_run_or_of_a_job_that_writes_none() {
+    let Some(e) = env().await else { return };
+    let dev = seed_ticket(&e, "1", "Developed earlier", "developing", 1).await;
+    let pr = seed_ticket(&e, "2", "Opening a pull request", "pr_open", 1).await;
+    for (t, kind) in [(dev, "develop"), (pr, "pr")] {
+        sqlx::query("INSERT INTO jobs (ticket_id, kind, status, lease_owner, lease_until, fence, attempts) VALUES ($1, $2, 'running', 'w', now() + interval '1 minute', 1, 1)").bind(t).bind(kind).execute(&e.pool).await.unwrap();
+    }
+    let live = e.dir.path().join("data/live");
+    std::fs::create_dir_all(&live).unwrap();
+    // the log of the developer has ended; the ticket of the pull request still has the log of its development
+    let ended = [
+        json!({"at": 100.0, "kind": "start", "text": ""}),
+        json!({"at": 101.0, "kind": "tool", "tool": "Read", "text": "a.php"}),
+        json!({"at": 102.0, "kind": "end", "text": "ok"}),
+    ];
+    let lines: Vec<String> = ended.iter().map(Value::to_string).collect();
+    for t in [dev, pr] {
+        std::fs::write(live.join(format!("t{t}.jsonl")), lines.join("\n") + "\n").unwrap();
+    }
+    let (_, _, body) = send(&e.app, get("/map/office", Some(e.cookie.clone()))).await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let busy = v["busy"].as_array().unwrap();
+    assert_eq!(busy.len(), 2);
+    for b in busy {
+        assert!(
+            b["doing"].is_null() && b["secs"].is_null(),
+            "{b} must not show a finished run as work in progress"
+        );
+        assert!(b["lines"].as_array().unwrap().is_empty());
+    }
+    let runner = busy.iter().find(|b| b["kind"] == "pr").unwrap();
+    assert_eq!(
+        runner["agent"], "runner",
+        "a pull request is opened by the runner, which writes no log"
+    );
+}
+
+#[tokio::test]
+async fn hidden_repositories_stay_out_of_the_office_however_they_were_hidden() {
+    let Some(e) = env().await else { return };
+    // one from the list in the code, one hidden with the button
+    sqlx::query("INSERT INTO services (kind, source, external_id, mode) VALUES ('repo','test','acme/hidden','full')")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE services SET hidden = true WHERE external_id = 'org/watched'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    for (repo, title) in [
+        ("acme/hidden", "Secret hidden work"),
+        ("org/watched", "Secret watched work"),
+    ] {
+        let t: i64 = sqlx::query_scalar("INSERT INTO tickets (service_id, external_ref, title, state) SELECT id, '7', $2, 'developing' FROM services WHERE external_id = $1 RETURNING id")
+            .bind(repo)
+            .bind(title)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO jobs (ticket_id, kind, status, lease_owner, lease_until, fence, attempts) VALUES ($1, 'develop', 'running', 'w', now() + interval '1 minute', 1, 1)").bind(t).execute(&e.pool).await.unwrap();
+        sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('orchestrator','ticket.merged',$1,'{}')").bind(t).execute(&e.pool).await.unwrap();
+    }
+    let (_, _, body) = send(&e.app, get("/map/office", Some(e.cookie.clone()))).await;
+    for secret in [
+        "acme/hidden",
+        "Secret hidden work",
+        "org/watched",
+        "Secret watched work",
+    ] {
+        assert!(
+            !body.contains(secret),
+            "{secret} must not be on the office map"
+        );
+    }
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["busy"].as_array().unwrap().is_empty());
+    assert!(v["tickets"].as_array().unwrap().is_empty());
+    assert_eq!(v["merged_24h"], 0);
 }
 
 #[tokio::test]

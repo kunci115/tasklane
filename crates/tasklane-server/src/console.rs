@@ -10,6 +10,7 @@ mod disk;
 mod knowledge;
 mod map;
 mod me;
+mod office;
 mod people;
 mod projects;
 mod pulls;
@@ -128,6 +129,7 @@ pub fn routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/map", get(map::page))
         .route("/map/data", get(map::snapshot))
         .route("/map/replay", get(map::replay))
+        .route("/map/office", get(office::snapshot))
         .route("/activity", get(system::activity))
         .route("/health", get(system::health))
         .route("/health/gc/plan", post(disk::plan_now))
@@ -140,6 +142,7 @@ pub fn routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route("/static/app.js", get(|| async { ui::asset_js() }))
         .route("/static/map.js", get(|| async { ui::asset_map_js() }))
+        .route("/static/office.js", get(|| async { ui::asset_office_js() }))
         .route("/static/ask.js", get(|| async { ui::asset_ask_js() }))
         .route("/static/icon.svg", get(|| async { ui::asset_icon() }))
         .route(

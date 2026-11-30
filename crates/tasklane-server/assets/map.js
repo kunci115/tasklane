@@ -77,7 +77,7 @@
   var PR_COLOR = { open: "#a78bfa", reviewing: "#00e5ff", approve: "#39ffb6", changes: "#ffb800", escalate: "#ff7ab6", failed: "#ff3b6b" };
   var PR_LABEL = { open: "open", reviewing: "being reviewed by the AI", approve: "AI: no changes needed", changes: "AI: changes asked", escalate: "AI: needs a person", failed: "AI review failed" };
   var core = { x: 0, y: 0, z: 40 };
-  var mode = "live", replay = null;
+  var mode = "live", replay = null, viewOff = false, rafId = 0;
 
   function hash(n) { var x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }
   function resize() {
@@ -208,7 +208,7 @@
   // ---------------------------------------------------------------- live data
   var seenEvents = {};
   function pollLive() {
-    if (mode !== "live" || document.hidden) return;
+    if (mode !== "live" || document.hidden || viewOff) return;
     fetch("/map/data", { credentials: "same-origin" }).then(function (r) {
       if (r.redirected || r.status === 401 || r.status === 303) { location.reload(); return null; }
       return r.ok ? r.json() : null;
@@ -555,7 +555,7 @@
     ctx.globalCompositeOperation = "source-over";
     // a scan line sweeping down the screen
     if (!reduce) { var sy = ((now / 6500) % 1) * (H + 80) - 40, sg = ctx.createLinearGradient(0, sy - 40, 0, sy + 40); sg.addColorStop(0, "rgba(0,229,255,0)"); sg.addColorStop(.5, "rgba(0,229,255,.06)"); sg.addColorStop(1, "rgba(0,229,255,0)"); ctx.fillStyle = sg; ctx.fillRect(0, sy - 40, W, 80); }
-    requestAnimationFrame(frame);
+    rafId = viewOff ? 0 : requestAnimationFrame(frame);
   }
 
   // ---------------------------------------------------------------- pointer: orbit, pan, zoom, pinch
@@ -657,6 +657,10 @@
     if (!replay) return; var vt = replay.t0 + (replay.t1 - replay.t0) * (parseInt(e.target.value, 10) / 1000); resetTo(vt, true); updateClock(); updateNow();
   });
   window.addEventListener("resize", resize);
-  layout(); resize(); pollLive(); setInterval(pollLive, 3000); requestAnimationFrame(frame);
+  document.addEventListener("tasklane:view", function (e) {
+    viewOff = e.detail === "office";
+    if (!viewOff && !rafId) { last = performance.now(); resize(); pollLive(); rafId = requestAnimationFrame(frame); }
+  });
+  layout(); resize(); pollLive(); setInterval(pollLive, 3000); rafId = requestAnimationFrame(frame);
   var rep = document.getElementById("mp-speed"); if (rep) rep.value = "60";
 })();

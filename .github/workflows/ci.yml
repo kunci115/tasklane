@@ -26,6 +26,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # the console's scripts that have a part with no page in it
+      - run: node --test crates/tasklane-server/assets/*.test.js
   python-plugins:
     runs-on: ubuntu-latest
     steps:

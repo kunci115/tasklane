@@ -13,6 +13,14 @@ use sqlx::Row;
 use super::ui::{head, icon, render};
 use super::{guard, AppState};
 
+/// The skeleton of the office view; `office.js` fills it. It stays hidden until that view is chosen.
+const OFFICE_SHELL: &str = "<div class=\"officewrap\" id=\"officewrap\" hidden>\
+<div class=\"ostrip\" id=\"ostrip\"></div>\
+<div class=\"ostage\" id=\"ostage\"><canvas id=\"office\" role=\"img\" aria-label=\"The office: the AI agents at their desks and the tickets waiting between them\"></canvas>\
+<div class=\"ozones\" id=\"ozones\"></div><div class=\"ocards\" id=\"ocards\"></div><div class=\"otip\" id=\"otip\" hidden></div></div>\
+<ul class=\"sr-only\" id=\"osr\" aria-live=\"polite\"></ul></div>\
+<p class=\"hint\" id=\"hint-office\" hidden>Every AI agent has a desk. An agent sits down when it is given a task and gets up when the task is done; the others wait in the break room. A lit desk is a task in progress and its card says what the agent is doing right now. Folders on a tray are tickets waiting for their next step, and your desk is where a person is needed. Click an agent to open its ticket.</p>";
+
 /// Which agent a running job belongs to.
 pub fn agent_for_job(kind: &str) -> Option<&'static str> {
     match kind {
@@ -33,7 +41,7 @@ pub async fn page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
     let mut b = head(
         "Live map",
         "Repositories, tickets and the agents working on them. Glowing agents are busy right now.",
-        "<div class=\"seg\" role=\"group\" aria-label=\"Mode\"><button type=\"button\" data-map-mode=\"live\" aria-pressed=\"true\">Live</button><button type=\"button\" data-map-mode=\"replay\" aria-pressed=\"false\">Replay</button></div>",
+        "<div class=\"seg\" role=\"group\" aria-label=\"View\"><button type=\"button\" data-map-view=\"galaxy\" aria-pressed=\"true\">Galaxy</button><button type=\"button\" data-map-view=\"office\" aria-pressed=\"false\">Office</button></div> <div class=\"seg\" id=\"mapmodes\" role=\"group\" aria-label=\"Mode\"><button type=\"button\" data-map-mode=\"live\" aria-pressed=\"true\">Live</button><button type=\"button\" data-map-mode=\"replay\" aria-pressed=\"false\">Replay</button></div>",
     );
     b.push_str(&format!(
         "<div class=\"mapwrap\"><canvas id=\"map\" aria-label=\"Map of repositories, tickets and agents\" role=\"img\"></canvas>\
@@ -44,8 +52,10 @@ pub async fn page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
 <input id=\"mp-slider\" type=\"range\" min=\"0\" max=\"1000\" value=\"0\" aria-label=\"Time\"><span id=\"mp-clock\" class=\"small muted mono\">--</span>\
 <select id=\"mp-speed\" aria-label=\"Speed\"><option value=\"1\">1x</option><option value=\"10\">10x</option><option value=\"60\" selected>60x</option><option value=\"300\">300x</option><option value=\"1200\">1200x</option></select>\
 <select id=\"mp-range\" aria-label=\"Range\"><option value=\"1\">last hour</option><option value=\"6\">last 6 hours</option><option value=\"24\" selected>last 24 hours</option><option value=\"168\">last 7 days</option></select></div></div>\
-<p class=\"hint\">Drag to turn the map, scroll or pinch to zoom, right-drag or Shift-drag to move it, double-click to reset. Click a ticket to open it, a diamond to open the pull request on GitHub. Dots are tickets coloured by state; diamonds are open pull requests, tied to their repository and, when tasklane opened them, to their ticket. A line from a dot or a diamond to an agent means that agent has it. Agents sit on the upper tier, repositories on the lower one, grouped by kind.</p><script src=\"/static/map.js\" defer></script>",
-        icon("play")
+<p class=\"hint\" id=\"hint-galaxy\">Drag to turn the map, scroll or pinch to zoom, right-drag or Shift-drag to move it, double-click to reset. Click a ticket to open it, a diamond to open the pull request on GitHub. Dots are tickets coloured by state; diamonds are open pull requests, tied to their repository and, when tasklane opened them, to their ticket. A line from a dot or a diamond to an agent means that agent has it. Agents sit on the upper tier, repositories on the lower one, grouped by kind.</p>{office}<script src=\"/static/map.js?v={key}\" defer></script><script src=\"/static/office.js?v={key}\" defer></script>",
+        icon("play"),
+        office = OFFICE_SHELL,
+        key = super::ui::asset_key()
     ));
     render(&st, &sess.csrf, "map", "Live map", &b)
         .await
