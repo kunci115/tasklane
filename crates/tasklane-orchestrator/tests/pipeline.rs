@@ -2120,3 +2120,147 @@ async fn a_person_who_pushes_during_the_review_gets_their_commit_reviewed_instea
         .unwrap();
     assert!(touched);
 }
+
+#[tokio::test]
+async fn work_the_developer_could_not_finish_is_merged_but_its_issue_stays_open_and_holds_up_the_tickets_that_wait_for_it(
+) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    let t = ticket(&w, "T-partial").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let remaining: Option<String> =
+        sqlx::query_scalar("SELECT remaining FROM tickets WHERE id = $1")
+            .bind(t)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining.as_deref(), Some("run the script on an old phone"));
+    let said = w.read_state("comments.log");
+    assert!(
+        said.contains("This issue stays open") && said.contains("old phone"),
+        "{said}"
+    );
+
+    // the change is in the default branch, and still nothing closes the issue
+    std::fs::write(
+        w.state_dir().join("services.json"),
+        r#"[{"external_id":"org/repo","default_branch":"main","archived":false,"private":true}]"#,
+    )
+    .unwrap();
+    w.set_flag("in_branch");
+    w.orch.sync_once().await.unwrap();
+    w.orch.sync_once().await.unwrap();
+    assert_eq!(state(&w.pool, t).await, "merged");
+    assert!(
+        w.read_state("closed.log").is_empty(),
+        "the issue must stay open"
+    );
+
+    // a ticket that waits for it keeps waiting
+    sqlx::query("UPDATE tickets SET external_ref = '77' WHERE id = $1")
+        .bind(t)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    waits_for(&w, "T-waits", "[77]");
+    let waiting = ticket(&w, "T-waits").await;
+    drive(&w).await;
+    assert_eq!(
+        state(&w.pool, waiting).await,
+        "queued",
+        "the work it needs is not finished"
+    );
+
+    // a person closes the issue: the ticket ends, and what waited for it goes on
+    // (the ticket source reports the issue closed from now on)
+    sqlx::query("UPDATE tickets SET external_ref = 'closed-77' WHERE id = $1")
+        .bind(t)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tickets SET issue_checked_at = NULL WHERE id = $1")
+        .bind(t)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.orch.sync_once().await.unwrap();
+    assert_eq!(state(&w.pool, t).await, "closed_done");
+}
+
+#[tokio::test]
+async fn a_pull_request_that_conflicts_with_its_base_gets_the_base_merged_in_and_goes_through_review_and_ci_again(
+) {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    w.arm("merge_conflict");
+    let t = ticket(&w, "T-plain").await;
+    for _ in 0..60 {
+        w.orch.run_one().await.unwrap();
+        if state(&w.pool, t).await == "merge_ready" {
+            break;
+        }
+    }
+    assert_eq!(state(&w.pool, t).await, "merge_ready");
+
+    // another change reaches main first, on the very file the ticket added
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=p", "-c", "user.email=p@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(
+        w.dir.path(),
+        &["clone", "-q", w.remote().to_str().unwrap(), "person"],
+    );
+    let clone = w.dir.path().join("person");
+    std::fs::write(clone.join("fix.txt"), "somebody else's change\n").unwrap();
+    git(&clone, &["add", "-A"]);
+    git(&clone, &["commit", "-q", "-m", "main moved"]);
+    git(&clone, &["push", "-q", "origin", "HEAD:main"]);
+    let main_head = git(&clone, &["rev-parse", "HEAD"]);
+
+    drive(&w).await;
+    assert_eq!(
+        state(&w.pool, t).await,
+        "merged",
+        "{:?}",
+        audit_actions(&w.pool, t).await
+    );
+    let actions = audit_actions(&w.pool, t).await;
+    assert!(
+        actions.contains(&"ticket.merge_conflict".to_string()),
+        "{actions:?}"
+    );
+    assert_eq!(
+        actions.iter().filter(|a| *a == "ticket.reviewed").count(),
+        2,
+        "the merged result is reviewed again"
+    );
+    // the ticket's branch now holds what main had
+    let branch = format!("tasklane/{t}");
+    let ancestor = std::process::Command::new("git")
+        .current_dir(w.remote())
+        .args(["merge-base", "--is-ancestor", &main_head, &branch])
+        .status()
+        .unwrap();
+    assert!(ancestor.success(), "main was not merged into the branch");
+    let calls = w.read_state("dev_calls.log");
+    assert!(
+        calls.lines().last().unwrap().contains("MERGE CONFLICT"),
+        "{calls}"
+    );
+}

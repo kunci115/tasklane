@@ -39,7 +39,7 @@ fn tcard(t: &T) -> String {
 
 async fn load(st: &AppState) -> Vec<T> {
     sqlx::query(
-        "SELECT t.id, t.state, t.level, coalesce(t.title, '#' || t.external_ref) AS title, s.external_id,
+        "SELECT t.id, CASE WHEN t.state = 'merged' AND t.remaining IS NOT NULL THEN 'merged_open' ELSE t.state END AS state, t.level, coalesce(t.title, '#' || t.external_ref) AS title, s.external_id,
                 extract(epoch FROM now() - t.updated_at)::bigint AS secs
          FROM tickets t JOIN services s ON s.id = t.service_id
          WHERE NOT s.archived AND (t.state NOT LIKE 'closed_%' OR t.updated_at > now() - interval '7 days')
@@ -61,7 +61,7 @@ pub async fn live(st: &AppState) -> String {
         .filter(|t| {
             matches!(
                 t.state.as_str(),
-                "awaiting_approval" | "failed" | "duplicate_proposed"
+                "awaiting_approval" | "failed" | "duplicate_proposed" | "merged_open"
             )
         })
         .collect();

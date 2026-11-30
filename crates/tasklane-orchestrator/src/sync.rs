@@ -455,7 +455,7 @@ impl Orchestrator {
              FROM tickets t JOIN services s ON s.id = t.service_id
              JOIN LATERAL (SELECT detail FROM audit_events WHERE ticket_id = t.id AND action = 'ticket.merged'
                            ORDER BY id DESC LIMIT 1) a ON true
-             WHERE t.state = 'merged' AND s.source = $1 AND NOT s.archived
+             WHERE t.state = 'merged' AND s.source = $1 AND NOT s.archived AND t.remaining IS NULL
                AND coalesce(a.detail->>'merge_sha', '') <> '' AND coalesce(a.detail->>'closes_on', '') <> ''
              ORDER BY t.settle_checked_at NULLS FIRST, t.updated_at LIMIT 20",
         )

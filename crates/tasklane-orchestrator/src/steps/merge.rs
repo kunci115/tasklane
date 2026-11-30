@@ -76,6 +76,24 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             }),
         None => None,
     };
+    // GitHub does not always call it a conflict: a pull request it cannot merge may be "dirty" for that reason
+    let is_conflict = !merged
+        && (reason == "conflict"
+            || (reason == "not_mergeable"
+                && o.source
+                    .call(
+                        "get_pull",
+                        json!({"service": t.service, "pr": pr}),
+                        o.cfg.call_timeout,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.get("mergeable_state")
+                            .and_then(Value::as_str)
+                            .map(|s| s == "dirty")
+                    })
+                    .unwrap_or(false)));
     let mut tx = o.begin(job).await?;
     if t.state == State::Queued {
         o.set_state(
@@ -104,6 +122,46 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         )
         .await?;
         State::Merged
+    } else if is_conflict
+        && {
+            // two tries: a branch that keeps conflicting after that needs a person
+            let rounds: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.merge_conflict'",
+        )
+        .bind(t.id)
+        .fetch_one(&mut *tx)
+        .await?;
+            rounds < 2
+        }
+    {
+        // Another change reached the base first: the developer brings the base into the branch and resolves
+        // what conflicts; review and CI look at the result before it is merged.
+        o.set_state(
+            &mut tx,
+            t.id,
+            State::MergeReady,
+            State::Developing,
+            Actor::Orchestrator,
+        )
+        .await?;
+        sqlx::query("UPDATE tickets SET last_error = $2 WHERE id = $1")
+            .bind(t.id)
+            .bind(format!(
+                "{}: the pull request no longer merges cleanly into `{}`, because another change reached it first. The base branch is merged into this branch; resolve every conflict so that both changes keep working, remove all conflict markers, and change nothing else.",
+                super::develop::MERGE_CONFLICT,
+                t.base_branch()
+            ))
+            .execute(&mut *tx)
+            .await?;
+        o.audit(
+            &mut tx,
+            t.id,
+            "ticket.merge_conflict",
+            json!({"pr": pr, "base": t.base_branch()}),
+        )
+        .await?;
+        o.enqueue(&mut tx, t.id, "develop", 0.0).await?;
+        State::Developing
     } else if (reason == "head_moved" || reason == "checks_failing")
         && {
             // a required check tasklane cannot see (or a head that keeps moving) would loop for ever
@@ -149,12 +207,23 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     };
     o.finish_job(&mut tx, job).await?;
     tx.commit().await?;
+    let remaining: Option<String> =
+        sqlx::query_scalar("SELECT remaining FROM tickets WHERE id = $1")
+            .bind(t.id)
+            .fetch_one(&o.pool)
+            .await?;
     match to {
+        State::Merged if remaining.is_some() => {
+            o.say(&t, &format!("Merged pull request {pr} into `{}`. This issue stays open: the developer could not do all of it, and what is left is for a person:\n\n{}", t.base_branch(), remaining.unwrap_or_default())).await
+        }
         State::Merged if t.base_branch() == t.default_branch() => {
             o.say(&t, &format!("Merged pull request {pr} into `{}`. This issue is closed once the merge is confirmed.", t.base_branch())).await
         }
         State::Merged => {
             o.say(&t, &format!("Merged pull request {pr} into `{}`. This issue stays open until the change reaches `{}`; tasklane closes it then.", t.base_branch(), t.default_branch())).await
+        }
+        State::Developing => {
+            o.say(&t, &format!("Pull request {pr} no longer merges into `{}` (another change reached it first). Bringing the branch up to date; the reviewer and CI look at the result again.", t.base_branch())).await
         }
         _ => o.say(&t, &format!("Merge was refused ({reason}); checking again.")).await,
     }

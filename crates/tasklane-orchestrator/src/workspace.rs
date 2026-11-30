@@ -45,6 +45,14 @@ pub struct Workspaces {
     root: PathBuf,
 }
 
+/// What bringing the base branch into a ticket's branch did (see `Workspaces::merge_base`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum MergeOutcome {
+    UpToDate,
+    Clean,
+    Conflicts(Vec<String>),
+}
+
 pub struct Prepared {
     pub mirror: PathBuf,
     pub worktree: PathBuf,
@@ -415,16 +423,85 @@ impl Workspaces {
             credentials: None,
         };
         run(r(), &["add", "-A"]).await?;
-        if run(r(), &["diff", "--cached", "--quiet"]).await.is_ok() {
+        // a merge in progress is committed even when it leaves the tree as it was: the base must become an ancestor
+        let merging = run(r(), &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .await
+            .is_ok();
+        if !merging && run(r(), &["diff", "--cached", "--quiet"]).await.is_ok() {
             return Ok(false);
         }
         let mut args = vec!["commit", "-q", "--no-verify"];
+        if merging {
+            args.push("--allow-empty");
+        }
         if let Some(a) = author {
             args.extend(["--author", a]);
         }
         args.extend(["-m", message]);
         run(r(), &args).await?;
         Ok(true)
+    }
+
+    /// Bring `base` into the branch of this checkout without committing: the answer says whether there was
+    /// nothing to bring, it went in cleanly (staged, to be committed), or these files conflict (their markers are
+    /// in the checkout, for the developer to resolve). Runs with an explicit, trusted git directory.
+    pub async fn merge_base(&self, p: &Prepared, base: &str) -> Result<MergeOutcome, Error> {
+        let r = || Run {
+            dir: &p.mirror,
+            explicit: Some((&p.gitdir, &p.worktree)),
+            credentials: None,
+        };
+        let said = run(
+            r(),
+            &[
+                "merge",
+                "--no-commit",
+                "--no-ff",
+                &format!("refs/remotes/origin/{base}"),
+            ],
+        )
+        .await;
+        // NUL separated, so a name with spaces, quotes or non-ASCII letters comes out as it is on disk
+        let files = run(r(), &["diff", "--name-only", "-z", "--diff-filter=U"])
+            .await
+            .unwrap_or_default();
+        let files: Vec<String> = files
+            .split('\0')
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !files.is_empty() {
+            return Ok(MergeOutcome::Conflicts(files));
+        }
+        match said {
+            Ok(out) if out.contains("Already up to date") => Ok(MergeOutcome::UpToDate),
+            Ok(_) => Ok(MergeOutcome::Clean),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Does this checkout's branch hold commits the source does not have yet (a merge made in an earlier try
+    /// that was not pushed)?
+    pub async fn ahead_of_source(&self, p: &Prepared) -> bool {
+        let rev = |r: String| {
+            let mirror = p.mirror.clone();
+            async move {
+                git(&mirror, &["rev-parse", "--verify", "-q", &r])
+                    .await
+                    .ok()
+                    .map(|o| o.trim().to_string())
+            }
+        };
+        let (Some(local), Some(remote)) = (
+            rev(format!("refs/heads/{}", p.branch)).await,
+            rev(format!("refs/remotes/origin/{}", p.branch)).await,
+        ) else {
+            return false;
+        };
+        local != remote
+            && git(&p.mirror, &["merge-base", "--is-ancestor", &remote, &local])
+                .await
+                .is_ok()
     }
 
     pub async fn remove_worktree(&self, p: &Prepared) {

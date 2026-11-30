@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import re
 import os
@@ -1149,6 +1150,41 @@ class LiveLogTests(Fixture):
         kinds = [json.loads(l)["kind"] for l in (d / "t77.jsonl").read_text().splitlines()]
         self.assertEqual(kinds[-2:], ["note", "end"])
         self.assertEqual(kinds.count("note"), 1)
+
+
+class SplitRemaining(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("engine_claude_remaining", str(SCRIPT))
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+
+    def test_a_summary_without_the_line_has_nothing_remaining(self):
+        self.assertEqual(self.mod.split_remaining("Changed a.php and b.php."), ("Changed a.php and b.php.", ""))
+
+    def test_the_last_remaining_line_and_what_follows_it_are_split_off(self):
+        text = "Wrote the skeleton.\n\nREMAINING: run the script on an old phone\nand fill the table"
+        self.assertEqual(self.mod.split_remaining(text),
+                         ("Wrote the skeleton.", "run the script on an old phone\nand fill the table"))
+        self.assertEqual(self.mod.split_remaining("done\n**REMAINING:** a person decides"),
+                         ("done", "** a person decides"))
+
+    def test_a_remaining_line_that_says_nothing_is_left_is_not_remaining(self):
+        for line in ("Remaining: nothing", "- remaining: none, all done", "REMAINING: None.", "REMAINING: n/a",
+                     "Remaining: tidak ada", "REMAINING: -"):
+            self.assertEqual(self.mod.split_remaining("Changed x.\n" + line), ("Changed x.", ""), line)
+        # but real work that merely starts with a similar word is kept
+        self.assertEqual(self.mod.split_remaining("Done.\nREMAINING: nothing in the repo can test this; use a phone")[1],
+                         "nothing in the repo can test this; use a phone")
+        self.assertEqual(self.mod.split_remaining("Done.\nREMAINING: notify HR and test on a phone")[1],
+                         "notify HR and test on a phone")
+
+    def test_a_dev_result_carries_what_remains(self):
+        parsed = {"text": "Did it.\nREMAINING: test on a phone", "tokens_in": 1, "tokens_out": 1, "duration": 1,
+                  "structured": None}
+        r = self.mod.finish("dev", parsed, 1)
+        self.assertEqual((r["summary"], r["remaining"]), ("Did it.", "test on a phone"))
+        parsed["text"] = "Did it all."
+        self.assertNotIn("remaining", self.mod.finish("dev", parsed, 1))
 
 
 if __name__ == "__main__":

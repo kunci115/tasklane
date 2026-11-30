@@ -61,7 +61,8 @@ Role: developer. Implement the ticket by editing files inside the current workin
 You may run only git status, git diff, git log, chmod +x or chmod -x (for the executable bit) and the test command if one is allowed. Do not commit or push.
 If part of the task needs something you are not allowed to do (for example changing file permissions),
 still make every change you can, and say in the summary what is left for a person. Never stop without making the changes.
-Finish with a short plain-text summary of what you changed and why.""",
+Finish with a short plain-text summary of what you changed and why.
+If the ticket cannot be finished by editing files here (it needs a person, a device, network access or a decision), end the summary with one last line that starts with `REMAINING:` and says what is left. The issue then stays open for a person. Leave that line out when nothing is left.""",
     "reviewer": """\
 Role: reviewer (read-only). Review the diff against the ticket.
 You may hold the change back ONLY for these, and only in the lines the diff adds or changes:
@@ -780,16 +781,33 @@ def classify_failure(text):
     return "transient"
 
 
+def split_remaining(text):
+    """The developer's summary and, after its last `REMAINING:` line, what is left for a person ("" when
+    nothing is). The orchestrator keeps the issue open for a person while something remains."""
+    last = None
+    for last in re.finditer(r"(?im)^[ \t>*_-]*REMAINING:[ \t]*", text):
+        pass
+    if last is None:
+        return text, ""
+    head, rest = text[:last.start()].rstrip(), text[last.end():].strip()
+    # "REMAINING: none" (or nothing, n/a, tidak ada) says that nothing is left
+    if len(rest) <= 40 and re.match(r"(?i)^\W*(none|nothing|nil|n/?a|no|nihil|tidak ada|tidak ada sisa|-)(\W|$)", rest):
+        return (head or text)[:2000], ""
+    return (head or rest)[:2000], rest[:1500]
+
+
 def finish(role, parsed, secs, exit_reason="ok"):
     usage = {"tokens_in": parsed["tokens_in"], "tokens_out": parsed["tokens_out"],
              "secs": round(parsed["duration"] if parsed["duration"] else secs, 2)}
     if parsed.get("model"):
         usage["model"] = parsed["model"]  # the model the CLI reports it ran (not the one asked for)
     if role == "dev":
-        summary = parsed["text"].strip()
+        summary, remaining = split_remaining(parsed["text"].strip())
         if not summary:
             raise EngineError("permanent", "unusable model output")
         result = {"summary": summary}
+        if remaining:
+            result["remaining"] = remaining
     else:
         result = None
         cands = ([parsed["structured"]] if parsed["structured"] else []) + \

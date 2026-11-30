@@ -1132,6 +1132,7 @@ def op_get_pull(params):
             "state": str(d.get("state") or ""), "draft": bool(d.get("draft")), "merged": bool(d.get("merged")),
             "title": str(d.get("title") or ""), "body": str(d.get("body") or ""),
             "merge_sha": str(d.get("merge_commit_sha") or ""),
+            "mergeable_state": str(d.get("mergeable_state") or ""),
             "author_trusted": author_trusted(d),
             "from_fork": str(((d.get("head") or {}).get("repo") or {}).get("full_name") or "").lower() != svc.lower()}
 

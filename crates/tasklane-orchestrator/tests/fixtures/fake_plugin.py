@@ -143,6 +143,8 @@ def _run(params):
         if "big" in ref:
             open(os.path.join(ws, "big.txt"), "w").write("".join(f"line {i}\n" for i in range(900)))
         open(os.path.join(ws, "fix.txt"), "w").write(f"fix for {ref} at {time.time()}\n")
+        if "partial" in ref:
+            return {"summary": f"fixed part of {ref}", "remaining": "run the script on an old phone"}
         return {"summary": f"fixed {ref}"}
     if role == "ask":
         if flag("ask_fails"):
@@ -403,6 +405,8 @@ def handle(op, params):
             open(os.path.join(STATE, "merged"), "w").write(params["token"])
             return {"merged": True, "sha": "abc"}
         branch = open(os.path.join(STATE, "pr_branch")).read()
+        if once("merge_conflict"):
+            return {"merged": False, "reason": "conflict"}
         if once("head_moves"):
             # somebody pushes to the branch: the head really moves, to a commit with the same files
             git = ["git", f"--git-dir={REMOTE}/{params['service']}.git"]

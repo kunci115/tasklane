@@ -78,7 +78,7 @@ pub async fn page(
         "SELECT s.id, s.external_id, s.mode, s.archived, s.facts, s.agent_profile, s.owner_state, s.owner_name,
                 (SELECT count(*) FROM tickets t WHERE t.service_id = s.id AND t.state NOT LIKE 'closed_%' AND t.state <> 'merged') AS open,
                 (SELECT count(*) FROM tickets t WHERE t.service_id = s.id AND t.state = 'merged') AS merged,
-                (SELECT count(*) FROM tickets t WHERE t.service_id = s.id AND t.state IN ('awaiting_approval','failed')) AS attention,
+                (SELECT count(*) FROM tickets t WHERE t.service_id = s.id AND (t.state IN ('awaiting_approval','failed') OR (t.state = 'merged' AND t.remaining IS NOT NULL))) AS attention,
                 (SELECT extract(epoch FROM now() - max(t.updated_at))::bigint FROM tickets t WHERE t.service_id = s.id) AS last,
                 (SELECT coalesce(sum(coalesce((r.usage->>'tokens_in')::bigint, 0) + coalesce((r.usage->>'tokens_out')::bigint, 0)), 0)::bigint
                    FROM runs r JOIN jobs j ON j.id = r.job_id JOIN tickets t ON t.id = j.ticket_id

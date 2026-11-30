@@ -29,6 +29,7 @@ fn describe(state: &str) -> &'static str {
         "failed" | "stopped" => "stopped and needs a person",
         "awaiting_approval" | "needs_info" | "duplicate_proposed" => "waiting for a person",
         "new" | "triaged" | "queued" => "waiting its turn",
+        "merged_open" => "merged, and still open for a person",
         _ => "in progress",
     }
 }
@@ -40,7 +41,7 @@ impl Orchestrator {
         t: &Ticket,
     ) -> Result<Vec<(String, &'static str)>, Error> {
         let rows: Vec<(String, String, Value)> = sqlx::query_as(
-            "SELECT d.external_ref, d.state, d.depends_on
+            "SELECT d.external_ref, CASE WHEN d.state = 'merged' AND d.remaining IS NOT NULL THEN 'merged_open' ELSE d.state END, d.depends_on
                FROM tickets d, tickets me
               WHERE me.id = $1 AND d.service_id = me.service_id AND d.id <> me.id
                 AND me.depends_on ? d.external_ref",

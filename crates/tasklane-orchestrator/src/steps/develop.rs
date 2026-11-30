@@ -79,6 +79,9 @@ fn why_again(last_error: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// What a failure reason starts with when the pull request no longer merges into its base branch.
+pub(crate) const MERGE_CONFLICT: &str = "MERGE CONFLICT";
+
 pub(crate) fn cap(s: &str) -> String {
     s.chars().take(200_000).collect()
 }
@@ -290,6 +293,61 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         .checkpoint(job, &json!({"stage": "workspace"}))
         .await?;
 
+    // The pull request no longer merges cleanly (another change reached the base first): bring the base into the
+    // branch here. A clean merge needs no agent; conflicts are left in the files for the developer to resolve.
+    let conflict_mode = t
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.starts_with(MERGE_CONFLICT));
+    let (mut conflict_files, mut clean_merge) = (Vec::<String>::new(), false);
+    if conflict_mode && !prepared.adopted {
+        match o.ws.merge_base(&prepared, &base).await {
+            Ok(crate::workspace::MergeOutcome::Conflicts(files)) => {
+                // Only a conflict written into a text file can be resolved by editing it. A file deleted on one side,
+                // a binary file or a name git cannot show would be committed as our own version, silently dropping
+                // the other side's change, so a person decides those.
+                let unresolvable = files.iter().find(|f| {
+                    std::fs::read_to_string(prepared.worktree.join(f))
+                        .map_or(true, |t| !t.lines().any(|l| l.starts_with("<<<<<<< ")))
+                });
+                if let Some(file) = unresolvable {
+                    let file = file.clone();
+                    o.ws.remove_worktree(&prepared).await;
+                    return Err(Error::Fatal(format!(
+                        "the pull request conflicts with `{base}` in {file}, which is not a conflict that can be resolved by editing text (a deleted or binary file). A person has to resolve it"
+                    )));
+                }
+                conflict_files = files
+            }
+            Ok(crate::workspace::MergeOutcome::Clean) => clean_merge = true,
+            // an earlier try already merged the base into this branch and was cut off before it pushed
+            Ok(crate::workspace::MergeOutcome::UpToDate)
+                if o.ws.ahead_of_source(&prepared).await =>
+            {
+                clean_merge = true
+            }
+            Ok(crate::workspace::MergeOutcome::UpToDate) => {
+                o.ws.remove_worktree(&prepared).await;
+                return Err(Error::Fatal(format!(
+                    "the pull request reports a conflict with `{base}`, but the branch already holds everything in it. A person has to look at the pull request"
+                )));
+            }
+            Err(e) => {
+                o.ws.remove_worktree(&prepared).await;
+                return Err(e);
+            }
+        }
+    }
+    let feedback = if conflict_files.is_empty() {
+        t.last_error.clone()
+    } else {
+        Some(format!(
+            "{}\n\nFiles with conflicts: {}",
+            t.last_error.as_deref().unwrap_or_default(),
+            conflict_files.join(", ")
+        ))
+    };
+
     // A person pushed to this branch since we did (they fixed what CI complained about, say): their commit is
     // the work now. The agent is not sent back to fix it again; review and CI look at their commit.
     let (summary, committed) = if prepared.adopted {
@@ -305,6 +363,20 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         (
             "A person pushed to this branch; the work goes on from their commit.".to_string(),
             false,
+        )
+    } else if clean_merge {
+        let credit = o.credit_for(t.id, &text_of(&item, "author")).await;
+        let committed =
+            o.ws.commit_all(
+                &prepared,
+                &crate::attribution::commit_message(&title, &t.external_ref, &credit),
+                credit.author_arg().as_deref(),
+            )
+            .await;
+        o.ws.remove_worktree(&prepared).await;
+        (
+            format!("`{base}` was merged into the branch without a conflict."),
+            committed?,
         )
     } else {
         let pending = o.pending_messages(t.id).await;
@@ -327,7 +399,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
                     "workspace": prepared.worktree,
                     "branch": branch,
                     "base": base,
-                    "feedback": t.last_error,
+                    "feedback": feedback,
                     "budget": {"max_secs": o.cfg.dev_timeout.as_secs(), "max_tokens": 500000},
                     "read_only": false
                 }),
@@ -343,7 +415,36 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             }
         };
         o.record_run(job, "dev", &out).await?;
+        // Something that cannot be done by editing files (a person, a device, a decision) keeps the issue open
+        // after the merge. A later run that says nothing leaves what an earlier one said.
+        if let Some(left) = out
+            .get("remaining")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sqlx::query("UPDATE tickets SET remaining = $2 WHERE id = $1")
+                .bind(t.id)
+                .bind(cap(left))
+                .execute(&o.pool)
+                .await?;
+        }
         o.mark_messages_delivered(&pending.1).await;
+        // a conflict is resolved when no marker is left: committing the markers would only move the failure
+        for file in &conflict_files {
+            // a file that cannot be read counts as unresolved, never as clean
+            let unresolved =
+                std::fs::read_to_string(prepared.worktree.join(file)).map_or(true, |t| {
+                    t.lines()
+                        .any(|l| l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> "))
+                });
+            if unresolved {
+                o.ws.remove_worktree(&prepared).await;
+                return Err(Error::Fatal(format!(
+                    "the conflict in {file} was not resolved: conflict markers are still in the file. Resolve it by hand or say more in the issue, then retry"
+                )));
+            }
+        }
         let summary = out
             .get("summary")
             .and_then(Value::as_str)
@@ -368,13 +469,26 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         if summary.chars().count() > 900 {
             said = said.trim_end().to_string() + " …";
         }
+        // The developer may have made no edit because the ticket needs a person (a device, a decision): then
+        // what is left for them is the answer, not "the work may already be done".
+        let left: Option<String> =
+            sqlx::query_scalar("SELECT remaining FROM tickets WHERE id = $1")
+                .bind(t.id)
+                .fetch_one(&o.pool)
+                .await?;
         // retrying would only repeat the answer, so this ends the ticket at once
-        return Err(Error::Fatal(format!(
-            "{}: the development agent looked at the repository and made no edit. \
+        return Err(Error::Fatal(match left {
+            Some(left) => format!(
+                "{}: the development agent made no edit, because what the ticket asks needs a person. What is left: {left}\n\nThe agent said: {said}",
+                crate::NOTHING_TO_CHANGE
+            ),
+            None => format!(
+                "{}: the development agent looked at the repository and made no edit. \
 If the work is already done, close the issue; if something is missing, say what in the issue and retry. \
 The agent said: {said}",
-            crate::NOTHING_TO_CHANGE
-        )));
+                crate::NOTHING_TO_CHANGE
+            ),
+        }));
     }
     let (diff, files) = o.ws.diff(&t.service, &base, &branch).await?;
     let head = o.ws.head(&t.service, &branch).await?;

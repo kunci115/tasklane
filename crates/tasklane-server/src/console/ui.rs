@@ -158,6 +158,7 @@ pub fn state_info(state: &str) -> (&'static str, &'static str) {
         "reviewing" => ("In review", "info"),
         "merge_ready" => ("Ready to merge", "ok"),
         "merged" => ("Merged", "ok"),
+        "merged_open" => ("Merged, not finished", "warn"),
         "failed" => ("Failed", "bad"),
         "stopped" => ("Stopped", "warn"),
         "closed_done" => ("Closed: done", ""),

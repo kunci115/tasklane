@@ -510,11 +510,12 @@ struct Detail {
     duplicate_of: Option<String>,
     tokens: i64,
     models: Option<String>,
+    remaining: Option<String>,
 }
 
 async fn load(st: &AppState, id: i64) -> Option<Detail> {
     let r = sqlx::query(
-        "SELECT t.state, t.level, t.level_reasons, t.plan_hash, t.external_ref, t.title, t.branch, t.pr_ref, t.last_error, t.plan_text, t.diff_text, t.head_sha,
+        "SELECT t.state, t.level, t.level_reasons, t.plan_hash, t.external_ref, t.title, t.branch, t.pr_ref, t.last_error, t.plan_text, t.diff_text, t.head_sha, t.remaining,
                 s.external_id, extract(epoch FROM now()-t.created_at)::bigint AS age, t.ci_runs, t.dev_attempts, t.reporter_ref, t.duplicate_of, t.tokens_used,
                 (SELECT string_agg(DISTINCT r.usage->>'model', ', ') FROM runs r JOIN jobs j ON j.id = r.job_id WHERE j.ticket_id = t.id AND r.usage ? 'model') AS models
          FROM tickets t JOIN services s ON s.id = t.service_id WHERE t.id = $1",
@@ -534,6 +535,7 @@ async fn load(st: &AppState, id: i64) -> Option<Detail> {
         branch: r.get("branch"),
         pr: r.get("pr_ref"),
         err: r.get("last_error"),
+        remaining: r.get("remaining"),
         plan: r.get("plan_text"),
         diff: r.get("diff_text"),
         head: r.get("head_sha"),
@@ -843,6 +845,15 @@ pub async fn detail(
             icon("refresh")
         ));
     }
+    if d.state == "merged" {
+        if let Some(left) = d.remaining.as_deref() {
+            b.push_str(&format!(
+                "<div class=\"decide\"><h2 style=\"margin:0 0 .3rem\">{} Merged, but not finished</h2><p class=\"muted\" style=\"margin:.2rem 0 .6rem\">The change is in the repository. The developer says something is left for a person, so the issue stays open. Close it on the ticket source when it is done.</p><div class=\"muted\" style=\"white-space:pre-wrap\">{}</div></div>",
+                icon("alert"),
+                esc(left)
+            ));
+        }
+    }
     let closed = matches!(
         d.state.as_str(),
         "merged" | "closed_done" | "closed_rejected" | "closed_stale" | "closed_duplicate"
@@ -916,6 +927,9 @@ pub struct ListQuery {
 
 const PER_PAGE: u32 = 25;
 
+/// A ticket's state as the list shows it: a merged ticket that still leaves work for a person is `merged_open`.
+const STATE_EXPR: &str = "(CASE WHEN t.state = 'merged' AND t.remaining IS NOT NULL THEN 'merged_open' ELSE t.state END)";
+
 /// The states a view of the list shows; none means every state.
 fn view_states(view: &str) -> &'static [&'static str] {
     match view {
@@ -934,8 +948,14 @@ fn view_states(view: &str) -> &'static [&'static str] {
             "merge_ready",
             "failed",
             "stopped",
+            "merged_open",
         ],
-        "you" => &["awaiting_approval", "failed", "duplicate_proposed"],
+        "you" => &[
+            "awaiting_approval",
+            "failed",
+            "duplicate_proposed",
+            "merged_open",
+        ],
         "working" => &[
             "new",
             "needs_info",
@@ -963,11 +983,11 @@ fn view_states(view: &str) -> &'static [&'static str] {
 
 /// The repositories that have tickets, each with its number of tickets in the chosen view.
 async fn repos_with_tickets(st: &AppState, states: &[String]) -> Vec<(i64, String, i64)> {
-    sqlx::query_as(
-        "SELECT s.id, s.external_id, count(*) FILTER (WHERE cardinality($1::text[]) = 0 OR t.state = ANY($1))
+    sqlx::query_as(&format!(
+        "SELECT s.id, s.external_id, count(*) FILTER (WHERE cardinality($1::text[]) = 0 OR {STATE_EXPR} = ANY($1))
          FROM services s JOIN tickets t ON t.service_id = s.id
-         WHERE NOT s.archived GROUP BY s.id, s.external_id ORDER BY lower(s.external_id)",
-    )
+         WHERE NOT s.archived GROUP BY s.id, s.external_id ORDER BY lower(s.external_id)"
+    ))
     .bind(states)
     .fetch_all(st.orch.pool())
     .await
@@ -1019,12 +1039,12 @@ pub async fn list(
         .as_deref()
         .and_then(|r| r.parse::<i64>().ok())
         .filter(|id| repos.iter().any(|(r, _, _)| r == id));
-    let total: i64 = sqlx::query_scalar(
+    let total: i64 = sqlx::query_scalar(&format!(
         "SELECT count(*) FROM tickets t JOIN services s ON s.id = t.service_id
-         WHERE NOT s.archived AND (cardinality($1::text[]) = 0 OR t.state = ANY($1))
+         WHERE NOT s.archived AND (cardinality($1::text[]) = 0 OR {STATE_EXPR} = ANY($1))
            AND ($2::text IS NULL OR t.title ILIKE $2 OR t.external_ref ILIKE $2 OR s.external_id ILIKE $2)
-           AND ($3::bigint IS NULL OR s.id = $3)",
-    )
+           AND ($3::bigint IS NULL OR s.id = $3)"
+    ))
     .bind(&states_v)
     .bind(needle.as_deref())
     .bind(repo)
@@ -1033,14 +1053,14 @@ pub async fn list(
     .unwrap_or(0);
     let pages = ((total + i64::from(PER_PAGE) - 1) / i64::from(PER_PAGE)).max(1) as u32;
     let page = q.page.filter(|p| *p >= 1).unwrap_or(1).min(pages);
-    let rows = sqlx::query(
-        "SELECT t.id, t.state, t.level, t.external_ref, coalesce(t.title,'') AS title, s.external_id, extract(epoch FROM now()-t.updated_at)::bigint AS secs
+    let rows = sqlx::query(&format!(
+        "SELECT t.id, {STATE_EXPR} AS state, t.level, t.external_ref, coalesce(t.title,'') AS title, s.external_id, extract(epoch FROM now()-t.updated_at)::bigint AS secs
          FROM tickets t JOIN services s ON s.id = t.service_id
-         WHERE NOT s.archived AND (cardinality($1::text[]) = 0 OR t.state = ANY($1))
+         WHERE NOT s.archived AND (cardinality($1::text[]) = 0 OR {STATE_EXPR} = ANY($1))
            AND ($2::text IS NULL OR t.title ILIKE $2 OR t.external_ref ILIKE $2 OR s.external_id ILIKE $2)
            AND ($5::bigint IS NULL OR s.id = $5)
-         ORDER BY t.updated_at DESC, t.id DESC LIMIT $3 OFFSET $4",
-    )
+         ORDER BY t.updated_at DESC, t.id DESC LIMIT $3 OFFSET $4"
+    ))
     .bind(&states_v)
     .bind(needle.as_deref())
     .bind(i64::from(PER_PAGE))
@@ -1052,10 +1072,10 @@ pub async fn list(
     // the chosen repository stays chosen across the tabs and the pages
     let repo_arg = repo.map(|id| format!("&repo={id}")).unwrap_or_default();
     // each tab says how many tickets it holds, so an empty one need not be opened to find out
-    let by_state: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT t.state, count(*) FROM tickets t JOIN services s ON s.id = t.service_id
-         WHERE NOT s.archived AND ($1::bigint IS NULL OR s.id = $1) GROUP BY t.state",
-    )
+    let by_state: Vec<(String, i64)> = sqlx::query_as(&format!(
+        "SELECT {STATE_EXPR}, count(*) FROM tickets t JOIN services s ON s.id = t.service_id
+         WHERE NOT s.archived AND ($1::bigint IS NULL OR s.id = $1) GROUP BY {STATE_EXPR}"
+    ))
     .bind(repo)
     .fetch_all(st.orch.pool())
     .await
