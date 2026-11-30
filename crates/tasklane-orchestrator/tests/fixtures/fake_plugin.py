@@ -324,6 +324,10 @@ def handle(op, params):
     if op == "in_branch":
         listed = read_json("in_main.json", None)
         return {"in_branch": flag("in_branch") if listed is None else params["sha"] in listed}
+    if op == "release_of":
+        with open(os.path.join(STATE, "release_calls.log"), "a") as f:
+            f.write(params["sha"] + "\n")
+        return {"tag": read_json("release_tag.json", None)}
     if op == "close_item":
         if flag("close_fail"):
             raise ValueError("Resource not accessible by integration")

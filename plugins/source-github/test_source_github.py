@@ -428,6 +428,23 @@ class Reading(Base):
         self.assertFalse(self.ok("in_branch", {"service": "acme/one", "sha": "abc1234", "branch": "main"})["in_branch"])
         self.assertEqual(self.err("in_branch", {"service": "acme/one", "sha": "x;y", "branch": "main"})["kind"], "permanent")
 
+    def test_release_of_finds_the_first_tag_that_holds_a_commit(self):
+        R = self.fake.routes
+        R[("GET", "/repos/acme/one/git/matching-refs/tags/v")] = (200, {}, [
+            {"ref": "refs/tags/v1.10.0"}, {"ref": "refs/tags/v1.2.0"}, {"ref": "refs/tags/v1.1.0"},
+            {"ref": "refs/tags/v1.0.0"}, {"ref": "refs/tags/vnext"}, {"ref": "refs/tags/v2.0.0-rc1"}])
+        # v1.0.0 does not hold the commit, v1.1.0 and everything after it do
+        for tag, status in (("v1.0.0", "behind"), ("v1.1.0", "ahead"), ("v1.2.0", "ahead"), ("v1.10.0", "ahead")):
+            R[("GET", "/repos/acme/one/compare/abc1234...%s" % tag)] = (200, {}, {"status": status})
+        self.assertEqual(self.ok("release_of", {"service": "acme/one", "sha": "abc1234"}), {"tag": "v1.1.0"})
+        # not released yet: the newest tag does not hold it
+        R[("GET", "/repos/acme/one/compare/abc1234...v1.10.0")] = (200, {}, {"status": "diverged"})
+        self.assertEqual(self.ok("release_of", {"service": "acme/one", "sha": "abc1234"}), {"tag": None})
+        # no tags at all
+        R[("GET", "/repos/acme/one/git/matching-refs/tags/v")] = (200, {}, [])
+        self.assertEqual(self.ok("release_of", {"service": "acme/one", "sha": "abc1234"}), {"tag": None})
+        self.assertEqual(self.err("release_of", {"service": "acme/one", "sha": "x;y"})["kind"], "permanent")
+
     def test_branch_exists_says_yes_or_no(self):
         R = self.fake.routes
         R[("GET", "/repos/acme/one/branches/dev")] = (200, {}, {"name": "dev"})

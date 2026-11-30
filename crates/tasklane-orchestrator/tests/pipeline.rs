@@ -1988,3 +1988,68 @@ async fn the_jobs_of_a_repository_in_watch_mode_wait_without_being_picked_up_and
     drive(&w).await;
     assert_ne!(state(&w.pool, t).await, "new");
 }
+
+#[tokio::test]
+async fn a_merged_ticket_learns_which_release_tag_holds_its_change() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    sqlx::query("UPDATE services SET agent_profile = '{\"target_branch\":\"dev\"}'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["branch", "dev", "main"])
+        .current_dir(w.remote())
+        .status()
+        .unwrap()
+        .success());
+    let t = ticket(&w, "T-plain").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let released = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT released_in FROM tickets WHERE id = $1")
+            .bind(t)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    };
+    std::fs::write(
+        w.state_dir().join("services.json"),
+        r#"[{"external_id":"org/repo","default_branch":"main","archived":false,"private":true}]"#,
+    )
+    .unwrap();
+    // no tag holds it yet
+    w.orch.sync_once().await.unwrap();
+    assert_eq!(released().await, None);
+    assert_eq!(w.read_state("release_calls.log").lines().count(), 1);
+    // asked again at most every ten minutes
+    w.orch.sync_once().await.unwrap();
+    assert_eq!(
+        w.read_state("release_calls.log").lines().count(),
+        1,
+        "not asked again at once"
+    );
+    // the owner tags a release
+    std::fs::write(w.state_dir().join("release_tag.json"), r#""v1.8.0""#).unwrap();
+    sqlx::query(
+        "UPDATE tickets SET release_checked_at = now() - interval '11 minutes' WHERE id = $1",
+    )
+    .bind(t)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.orch.sync_once().await.unwrap();
+    assert_eq!(released().await.as_deref(), Some("v1.8.0"));
+    // known now: not asked any more
+    sqlx::query(
+        "UPDATE tickets SET release_checked_at = now() - interval '11 minutes' WHERE id = $1",
+    )
+    .bind(t)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.orch.sync_once().await.unwrap();
+    assert_eq!(w.read_state("release_calls.log").lines().count(), 2);
+}

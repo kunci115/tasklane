@@ -724,6 +724,7 @@ pub async fn detail(
         b.push_str(&order_card(&st, id, &sess.csrf, &sess.role).await);
         b.push_str(&message_card(&st, id, &d.state, &sess.csrf).await);
     }
+    b.push_str(&delivery_card(&st, id, &d.state).await);
     // layout
     b.push_str("<div class=\"grid\" style=\"grid-template-columns:minmax(0,2fr) minmax(0,1fr);align-items:start\"><div>");
     if let Some(plan) = &d.plan {
@@ -1166,6 +1167,104 @@ async fn message_card(st: &AppState, id: i64, state: &str, csrf: &str) -> String
             ""
         }
     ));
+    h
+}
+
+/// The branch stored on the ticket, its release tag, the repository's target branch and its default branch.
+type DeliveryRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Where the change goes and how far it has come: the branch it merges into, whether it reached
+/// the default branch (the repository's release line), and the release tag that holds it.
+async fn delivery_card(st: &AppState, id: i64, state: &str) -> String {
+    let row: Option<DeliveryRow> =
+        sqlx::query_as(
+            "SELECT t.base_branch, t.released_in, s.agent_profile->>'target_branch', s.facts->>'default_branch'
+               FROM tickets t JOIN services s ON s.id = t.service_id WHERE t.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(st.orch.pool())
+        .await
+        .ok()
+        .flatten();
+    let Some((stored, released, target, default)) = row else {
+        return String::new();
+    };
+    let default = default
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "main".into());
+    let base = stored
+        .filter(|b| !b.is_empty())
+        .or(target.filter(|b| !b.is_empty()))
+        .unwrap_or_else(|| default.clone());
+    let merged_sha: Option<String> = sqlx::query_scalar(
+        "SELECT left(detail->>'merge_sha', 8) FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.merged' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(st.orch.pool())
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    let step = |done: bool, text: String| {
+        format!(
+            "<li class=\"{}\">{} {}</li>",
+            if done { "ok" } else { "muted" },
+            if done {
+                icon("check")
+            } else {
+                "&#9675;".to_string()
+            },
+            text
+        )
+    };
+    let merged = matches!(state, "merged" | "closed_done");
+    let reached_default = state == "closed_done" || (merged && base == default);
+    let mut h = String::from("<div class=\"card\" style=\"margin:1rem 0\"><h2>Where it goes</h2><ul class=\"plain\" style=\"list-style:none;padding:0;margin:.4rem 0\">");
+    h.push_str(&step(
+        merged,
+        if merged {
+            format!(
+                "Merged into <code>{}</code>{}",
+                esc(&base),
+                merged_sha
+                    .map(|s| format!(" (commit <code>{}</code>)", esc(&s)))
+                    .unwrap_or_default()
+            )
+        } else {
+            format!("Will be merged into <code>{}</code>", esc(&base))
+        },
+    ));
+    if base != default {
+        h.push_str(&step(
+            reached_default,
+            if reached_default {
+                format!("Reached <code>{}</code>", esc(&default))
+            } else {
+                format!(
+                    "Not in <code>{}</code> yet: a person promotes it from <code>{}</code>",
+                    esc(&default),
+                    esc(&base)
+                )
+            },
+        ));
+    }
+    h.push_str(&step(
+        released.is_some(),
+        match &released {
+            Some(tag) => format!("Released in <code>{}</code>", esc(tag)),
+            None if merged => {
+                "No release tag holds it yet (tasklane never makes tags; the owner does)"
+                    .to_string()
+            }
+            None => "No release tag yet".to_string(),
+        },
+    ));
+    h.push_str("</ul></div>");
     h
 }
 

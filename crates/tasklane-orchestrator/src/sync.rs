@@ -135,6 +135,7 @@ impl Orchestrator {
         }
         self.fill_missing_titles().await;
         self.settle_merged().await;
+        self.settle_release().await;
         // Advance the cursor only after every item was handled (not while some were held back).
         if deferred {
             return Ok(report);
@@ -227,6 +228,47 @@ impl Orchestrator {
                     .execute(&self.pool)
                     .await;
             }
+        }
+    }
+
+    /// Look for the release tag (v1.2.3) that holds a merged change, so the ticket can say whether it
+    /// was released. A few per pass, each at most every ten minutes, for changes merged in the last
+    /// 90 days; a source without the `release_of` operation is simply not asked again.
+    async fn settle_release(&self) {
+        let rows: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT t.id, s.external_id, a.detail->>'merge_sha'
+             FROM tickets t JOIN services s ON s.id = t.service_id
+             JOIN LATERAL (SELECT detail FROM audit_events WHERE ticket_id = t.id AND action = 'ticket.merged'
+                           ORDER BY id DESC LIMIT 1) a ON true
+             WHERE t.state IN ('merged', 'closed_done') AND s.source = $1 AND NOT s.archived
+               AND t.released_in IS NULL AND coalesce(a.detail->>'merge_sha', '') <> ''
+               AND t.updated_at > now() - interval '90 days'
+               AND (t.release_checked_at IS NULL OR t.release_checked_at < now() - interval '10 minutes')
+             ORDER BY t.release_checked_at NULLS FIRST LIMIT 10",
+        )
+        .bind(&self.cfg.source_name)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        for (id, service, sha) in rows {
+            let answer = self
+                .source
+                .call(
+                    "release_of",
+                    json!({"service": service, "sha": sha}),
+                    self.cfg.call_timeout,
+                )
+                .await;
+            let tag = answer
+                .ok()
+                .and_then(|v| v.get("tag").and_then(Value::as_str).map(str::to_string));
+            let _ = sqlx::query(
+                "UPDATE tickets SET release_checked_at = now(), released_in = $2 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(tag)
+            .execute(&self.pool)
+            .await;
         }
     }
 

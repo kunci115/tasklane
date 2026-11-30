@@ -1301,6 +1301,40 @@ def op_in_branch(params):
     return {"in_branch": d.get("status") in ("behind", "identical")}
 
 
+TAG_RE = re.compile(r"v\d+(?:\.\d+){0,3}")
+
+
+def op_release_of(params):
+    """The earliest release tag (v1.2.3) whose history holds this commit, or none if it is not released yet.
+    Tags are compared in version order and a release holds everything the earlier ones held, so a binary search finds it."""
+    svc, sha = p_service(params), p_str(params, "sha")
+    if not re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
+        raise permanent("invalid sha")
+    refs = app_paginate(f"/repos/{svc}/git/matching-refs/tags/v?per_page=100") or []
+    tags = [r["ref"][len("refs/tags/"):] for r in refs if isinstance(r, dict) and str(r.get("ref", "")).startswith("refs/tags/")]
+    tags = sorted((t for t in tags if TAG_RE.fullmatch(t)), key=lambda t: tuple(int(x) for x in t[1:].split(".")))[-200:]
+
+    def holds(tag):
+        try:
+            d = app_api("GET", f"/repos/{svc}/compare/{sha}...{q(tag)}").data or {}
+        except PluginError as e:
+            if e.status in (404, 422):
+                return False
+            raise
+        return d.get("status") in ("ahead", "identical")
+
+    if not tags or not holds(tags[-1]):
+        return {"tag": None}
+    lo, hi = 0, len(tags) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if holds(tags[mid]):
+            hi = mid
+        else:
+            lo = mid + 1
+    return {"tag": tags[lo]}
+
+
 def op_branch_exists(params):
     svc, branch = p_service(params), p_str(params, "branch")
     if not BRANCH_RE.fullmatch(branch):
@@ -1374,7 +1408,7 @@ def op_verify_webhook(params):
 
 OPS = {
     "describe": op_describe, "list_services": op_list_services,
-    "list_changes": op_list_changes, "list_open_issues": op_list_open_issues, "in_branch": op_in_branch, "branch_exists": op_branch_exists, "close_item": op_close_item, "get_item": op_get_item, "fetch_attachments": op_fetch_attachments,
+    "list_changes": op_list_changes, "list_open_issues": op_list_open_issues, "in_branch": op_in_branch, "release_of": op_release_of, "branch_exists": op_branch_exists, "close_item": op_close_item, "get_item": op_get_item, "fetch_attachments": op_fetch_attachments,
     "create_item": op_create_item, "comment": op_comment,
     "set_labels": op_set_labels, "detect_facts": op_detect_facts, "read_overrides": op_read_overrides,
     "repo_url": op_repo_url, "mint_run_token": op_mint_run_token,

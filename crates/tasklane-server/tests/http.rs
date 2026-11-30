@@ -4571,3 +4571,58 @@ async fn an_approver_sets_the_priority_of_a_ticket_and_takes_it_back() {
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(read().await, None);
 }
+
+#[tokio::test]
+async fn the_ticket_page_says_where_the_change_goes_and_whether_it_was_released() {
+    let Some(e) = env().await else { return };
+    sqlx::query("UPDATE services SET facts = facts || '{\"default_branch\":\"main\"}'::jsonb, agent_profile = agent_profile || '{\"target_branch\":\"dev\"}'::jsonb WHERE external_id = 'org/repo'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO tickets (service_id, external_ref, state, title) SELECT id, 'deliver-1', 'queued', 'Card' FROM services WHERE external_id = 'org/repo' RETURNING id",
+    )
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    let page = || async {
+        send(
+            &e.app,
+            get(&format!("/tickets/{id}"), Some(e.cookie.clone())),
+        )
+        .await
+        .2
+    };
+    let p = page().await;
+    assert!(
+        p.contains("Will be merged into <code>dev</code>") && p.contains("No release tag yet"),
+        "{p}"
+    );
+    sqlx::query("UPDATE tickets SET state = 'merged' WHERE id = $1")
+        .bind(id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO audit_events (actor, action, ticket_id, detail) VALUES ('t', 'ticket.merged', $1, '{\"merge_sha\":\"abcdef0123456789\"}')")
+        .bind(id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let p = page().await;
+    assert!(
+        p.contains("Merged into <code>dev</code> (commit <code>abcdef01</code>)")
+            && p.contains("Not in <code>main</code> yet")
+            && p.contains("No release tag holds it yet"),
+        "{p}"
+    );
+    sqlx::query("UPDATE tickets SET state = 'closed_done', released_in = 'v1.8.0' WHERE id = $1")
+        .bind(id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let p = page().await;
+    assert!(
+        p.contains("Reached <code>main</code>") && p.contains("Released in <code>v1.8.0</code>"),
+        "{p}"
+    );
+}
