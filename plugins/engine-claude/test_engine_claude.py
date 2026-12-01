@@ -518,7 +518,7 @@ class Roles(Fixture):
         r = self.run_role("ask", env=env)
         self.assertTrue(r["ok"])
         seen = self.record()["env"]
-        self.assertEqual(set(seen) - {"LC_CTYPE", "LANG", "PWD", "SHLVL", "_"}, {"PATH", "HOME", "ANTHROPIC_API_KEY"})
+        self.assertEqual(set(seen) - {"LC_CTYPE", "LANG", "PWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"}, {"PATH", "HOME", "ANTHROPIC_API_KEY"})
         self.assertEqual(seen["ANTHROPIC_API_KEY"], "sk-test-123")
         self.assertNotEqual(seen["HOME"], os.environ.get("HOME"))
         self.assertFalse(os.path.exists(seen["HOME"]))  # temp home removed after run
