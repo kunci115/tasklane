@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.7 (2026-12-01)
+
+A security fix and a fix for the Docker sandbox under Docker Compose. **Upgrade from any earlier version.** There is no new migration: the database is the one alpha.5 uses.
 
 - **The Docker sandbox works when tasklane itself runs with Docker Compose.** The engine asked the Docker daemon to mount paths that exist only inside tasklane's container, so a run with a checkout was refused (Docker Desktop: `Mounts denied`) and **Run the test** still passed, because it used no checkout. With `TASKLANE_SANDBOX_VOLUME` (set by `docker-compose.sandbox.yml`) the sandbox mounts only the folder of the data volume a run needs, never the volume or its secrets; the files of the tool broker and the browser go there too; and the test now fails unless a sandbox can read a file tasklane wrote. Needs Docker Engine 26 or later. No migration. Tried on Docker Desktop for macOS, not on a Linux host.
 - **Security: a repository can no longer configure the Claude agent that works on it.** The engine let the CLI load the checkout's `.claude/settings.json`, so its hooks ran commands (also in the read-only roles) with the model credential in their environment, and its `env` could send that credential to another address. The CLI now starts with `--setting-sources user`. The repository's `CLAUDE.md` is read by the engine and given to the agent as data, and `.claude/`, `CLAUDE.md`, `CLAUDE.local.md` and `.mcp.json` are protected paths. Upgrade, and treat the model credential of an install that worked on repositories others can write to as exposed. No migration.
