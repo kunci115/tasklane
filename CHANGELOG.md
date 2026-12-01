@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A ticket page shows a decision as soon as it is asked for.** Only the steps, the questions and the timeline were refreshed, so the Approve box, the plan and the change appeared after a reload by hand. The page now loads itself again when the ticket's state, plan or pull request changes, and while somebody is typing it says so with a button instead. No migration.
+
 ## 0.1.0-alpha.7 (2026-12-01)
 
 A security fix and a fix for the Docker sandbox under Docker Compose. **Upgrade from any earlier version.** There is no new migration: the database is the one alpha.5 uses.

@@ -698,9 +698,21 @@ pub async fn live_fragment(
         Some(d) if q.part.as_deref() == Some("brief") => {
             Html(brief_part(&st, id, &d.state, &sess.csrf).await).into_response()
         }
+        Some(d) if q.part.as_deref() == Some("stamp") => Html(stamp(&d)).into_response(),
         Some(d) => Html(timeline_part(&st, id, &d).await).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// What the parts of the ticket page that are drawn once (the decision, the plan, the change, the buttons) depend on.
+/// The page asks for it and loads itself again when it differs. Cost: O(1) beyond loading the ticket.
+fn stamp(d: &Detail) -> String {
+    esc(&format!(
+        "{}|{}|{}",
+        d.state,
+        d.plan_hash.as_deref().unwrap_or(""),
+        d.pr.as_deref().unwrap_or("")
+    ))
 }
 
 /// The questions the agent asked at its last triage, in the order it asked them. Cost: one statement through the
@@ -1045,6 +1057,10 @@ pub async fn detail(
         &actions,
     ));
 
+    b.push_str(&format!(
+        "<div data-watch=\"/fragments/ticket/{id}?part=stamp\" data-stamp=\"{}\" hidden></div>",
+        stamp(&d)
+    ));
     b.push_str(&format!(
         "<div data-live=\"/fragments/ticket/{id}?part=steps\" data-every=\"4000\">{}</div>",
         steps_part(&d).await
