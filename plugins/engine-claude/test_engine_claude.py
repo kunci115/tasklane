@@ -1421,5 +1421,50 @@ class RepositorySettings(unittest.TestCase):
             self.assertEqual(ev.repo_instructions(d), [])
 
 
+class VolumeMounts(unittest.TestCase):
+    """tasklane in a container: the sandbox mounts one folder of the data volume, never a path of the container."""
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="vol-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.env = {"TASKLANE_SANDBOX_VOLUME": "proj_workdata", "TASKLANE_DATA_DIR": self.root,
+                    "TASKLANE_SANDBOX_IMAGE": "img", "TASKLANE_SANDBOX_NETWORK": "n"}
+
+    def test_a_checkout_is_a_subfolder_of_the_volume(self):
+        ws = os.path.join(self.root, "work", "7")
+        os.makedirs(ws)
+        argv = ev.docker_command("triage", ["-p"], ws, "n", self.env)
+        self.assertIn("type=volume,src=proj_workdata,dst=/work,volume-subpath=work/7,readonly", argv)
+        self.assertNotIn("-v", argv)
+        dev = ev.docker_command("dev", ["-p"], ws, "n", self.env)
+        self.assertIn("type=volume,src=proj_workdata,dst=/work,volume-subpath=work/7", dev)
+
+    def test_secrets_the_whole_volume_and_outside_paths_are_refused(self):
+        os.makedirs(os.path.join(self.root, "secrets", "x"))
+        os.makedirs(os.path.join(self.root, "work"))
+        os.symlink(os.path.join(self.root, "secrets", "x"), os.path.join(self.root, "work", "link"))
+        for src in (self.root, os.path.join(self.root, "work"), os.path.join(self.root, "secrets", "x"),
+                    os.path.join(self.root, "work", "link"), "/etc"):
+            with self.assertRaises(ev.EngineError, msg=src):
+                ev.mount_args(src, "/work", "ro", self.env)
+
+    def test_without_a_volume_nothing_changes(self):
+        self.assertEqual(ev.mount_args("/srv/ws", "/work", "rw", {}), ["-v", "/srv/ws:/work:rw"])
+
+    def test_run_files_go_into_the_volume(self):
+        made = ev.run_dir("tasklane-mcp-", self.env)
+        self.assertEqual(os.path.dirname(made), os.path.join(self.root, "sandbox"))
+
+    def test_the_check_fails_when_the_sandbox_sees_no_file(self):
+        fake = os.path.join(self.root, "docker")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")  # an empty folder: nothing to cat, no error either
+        os.chmod(fake, 0o755)
+        with self.assertRaises(ev.EngineError) as caught:
+            ev.probe_mount(dict(self.env, TASKLANE_DOCKER_BIN=fake))
+        self.assertIn("empty repository", caught.exception.message)
+        self.assertEqual(os.listdir(os.path.join(self.root, "sandbox")), [], "the probe is removed")
+
+
 if __name__ == "__main__":
     unittest.main()
