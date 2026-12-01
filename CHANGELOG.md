@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Security: a repository can no longer configure the Claude agent that works on it.** The engine let the CLI load the checkout's `.claude/settings.json`, so its hooks ran commands (also in the read-only roles) with the model credential in their environment, and its `env` could send that credential to another address. The CLI now starts with `--setting-sources user`. The repository's `CLAUDE.md` is read by the engine and given to the agent as data, and `.claude/`, `CLAUDE.md`, `CLAUDE.local.md` and `.mcp.json` are protected paths. Upgrade, and treat the model credential of an install that worked on repositories others can write to as exposed. No migration.
+
 ## 0.1.0-alpha.6 (2026-11-30)
 
 A small follow-up to alpha.5. The documents, the overview picture and two cards of the console now say what the code does, and the examples, the tests and a screenshot use neutral names. There is no new migration and nothing runs differently: the database is the one alpha.5 uses.
