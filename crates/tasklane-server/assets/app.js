@@ -67,6 +67,35 @@
     if (el.hasAttribute("data-now")) tick();
     document.addEventListener("visibilitychange", function () { if (!document.hidden) tick(); });
   });
+  // a page whose main parts are drawn once: load it again when what they depend on changed, so a decision that is
+  // asked for appears by itself. Never over something being typed: then say so and let the person choose.
+  document.querySelectorAll("[data-watch]").forEach(function (el) {
+    var url = el.getAttribute("data-watch"), seen = el.getAttribute("data-stamp"), busy = false, told = false;
+    function typing() {
+      return Array.prototype.some.call(document.querySelectorAll("textarea, input[type=text]"), function (f) { return f.value !== f.defaultValue; });
+    }
+    function tick() {
+      if (document.hidden || busy || told) return;
+      busy = true;
+      fetch(url, { credentials: "same-origin", headers: { "X-Requested-With": "live" } }).then(function (r) {
+        if (r.redirected || r.status === 401) { location.reload(); return null; }
+        return r.ok ? r.text() : null;
+      }).then(function (now) {
+        var probe = document.createElement("div");
+        probe.innerHTML = now === null ? "" : now;
+        if (now === null || probe.textContent === seen) return;
+        if (!typing()) { location.reload(); return; }
+        told = true;
+        var note = document.createElement("div"); note.className = "notice warn";
+        note.textContent = "This ticket changed. ";
+        var again = document.createElement("button"); again.type = "button"; again.className = "btn small"; again.textContent = "Show it";
+        again.addEventListener("click", function () { location.reload(); });
+        note.appendChild(again); el.parentNode.insertBefore(note, el);
+      }).catch(function () {}).then(function () { busy = false; });
+    }
+    setInterval(tick, 4000);
+    document.addEventListener("visibilitychange", function () { if (!document.hidden) tick(); });
+  });
   // relative filter on tables / lists
   document.querySelectorAll("[data-filter]").forEach(function (inp) {
     inp.addEventListener("input", function () {

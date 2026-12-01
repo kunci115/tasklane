@@ -1538,6 +1538,34 @@ async fn the_ticket_page_has_a_stepper_a_timeline_and_live_parts_and_unknown_tic
 }
 
 #[tokio::test]
+async fn the_ticket_page_can_tell_that_a_decision_is_now_asked_for() {
+    let Some(e) = env().await else { return };
+    let t = seed_ticket(&e, "11", "Add a line", "new", 1).await;
+    let stamp = || {
+        get(
+            &format!("/fragments/ticket/{t}?part=stamp"),
+            Some(e.cookie.clone()),
+        )
+    };
+    let (_, _, page) = send(
+        &e.app,
+        get(&format!("/tickets/{t}"), Some(e.cookie.clone())),
+    )
+    .await;
+    let (_, _, before) = send(&e.app, stamp()).await;
+    assert!(page.contains(&format!("data-watch=\"/fragments/ticket/{t}?part=stamp\"")));
+    assert!(page.contains(&format!("data-stamp=\"{before}\"")));
+    sqlx::query("UPDATE tickets SET state = 'awaiting_approval', plan_hash = 'abc' WHERE id = $1")
+        .bind(t)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, after) = send(&e.app, stamp()).await;
+    assert_ne!(before, after);
+    assert!(after.starts_with("awaiting_approval|abc|"));
+}
+
+#[tokio::test]
 async fn repository_agent_settings_are_saved_validated_and_protected_by_csrf() {
     let Some(e) = env().await else { return };
     let id: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
