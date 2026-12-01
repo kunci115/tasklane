@@ -1566,6 +1566,38 @@ async fn the_ticket_page_can_tell_that_a_decision_is_now_asked_for() {
 }
 
 #[tokio::test]
+async fn a_queued_ticket_says_why_development_has_not_started() {
+    let Some(e) = env().await else { return };
+    let t = seed_ticket(&e, "12", "Add a line", "queued", 1).await;
+    sqlx::query("UPDATE tickets SET wait_reason = 'only 900 MB of <memory>' WHERE id = $1")
+        .bind(t)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let part = || {
+        get(
+            &format!("/fragments/ticket/{t}?part=wait"),
+            Some(e.cookie.clone()),
+        )
+    };
+    let (_, _, page) = send(
+        &e.app,
+        get(&format!("/tickets/{t}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(page.contains("only 900 MB of &lt;memory&gt;"));
+    let (_, _, said) = send(&e.app, part()).await;
+    assert!(said.contains("Waiting for room"));
+    sqlx::query("UPDATE tickets SET state = 'merged' WHERE id = $1")
+        .bind(t)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, said) = send(&e.app, part()).await;
+    assert_eq!(said, "");
+}
+
+#[tokio::test]
 async fn repository_agent_settings_are_saved_validated_and_protected_by_csrf() {
     let Some(e) = env().await else { return };
     let id: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")

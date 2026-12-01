@@ -86,6 +86,18 @@ pub(crate) fn cap(s: &str) -> String {
     s.chars().take(200_000).collect()
 }
 
+/// Keep what the ticket page says about why development has not started. Cost: one statement.
+async fn set_wait_reason(o: &Orchestrator, ticket_id: i64, why: Option<&str>) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE tickets SET wait_reason = $2 WHERE id = $1 AND wait_reason IS DISTINCT FROM $2",
+    )
+    .bind(ticket_id)
+    .bind(why)
+    .execute(&o.pool)
+    .await?;
+    Ok(())
+}
+
 /// Runs the development agent in a fresh worktree, commits what it did, scores
 /// the real diff, and either asks for approval of that exact diff or hands over to the PR step.
 pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult, Error> {
@@ -104,6 +116,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     }
     // A ticket that waits for other tickets does not start before they are done.
     if let Some(r) = o.hold_while_blocked(job, &t).await? {
+        set_wait_reason(o, t.id, None).await?;
         return Ok(r);
     }
     // Admission control: only so many development runs at once.
@@ -114,11 +127,14 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     .fetch_one(&o.pool)
     .await?;
     if running >= o.cfg.max_dev_parallel {
+        set_wait_reason(o, t.id, None).await?;
         o.queue.defer(job, 20.0 + (job.id % 20) as f64).await?;
         return Ok(RunResult::Waiting);
     }
     // ... and not while the host is short of memory or disk: wait and look again, nothing fails.
-    if let Some(why) = crate::capacity::shortfall(&o.cfg) {
+    let short = crate::capacity::shortfall(&o.cfg);
+    set_wait_reason(o, t.id, short.as_deref()).await?;
+    if let Some(why) = short {
         eprintln!("develop: ticket {} waits, {why}", t.id);
         o.queue.defer(job, 60.0 + (job.id % 20) as f64).await?;
         return Ok(RunResult::Waiting);
