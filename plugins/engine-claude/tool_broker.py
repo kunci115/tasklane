@@ -322,7 +322,7 @@ def valid_grant(g):
 class Broker:
     """One per run. `grants`: [{id, name, description, base_url, header_name, header_value, max_calls}]."""
 
-    def __init__(self, grants, fetch=get_text, private=True, fetch_with_proof=fetch_signed):
+    def __init__(self, grants, fetch=get_text, private=True, fetch_with_proof=fetch_signed, parent=None):
         self.grants = {g["name"]: g for g in grants if valid_grant(g)}
         self.fetch = fetch
         self.fetch_with_proof = fetch_with_proof
@@ -333,7 +333,7 @@ class Broker:
         # private: the agent runs as the same user as the daemon, so nobody else needs to reach the socket.
         # Otherwise (a sandbox user of its own) the directory can be entered but not listed and the token guards it.
         self.private = private
-        self.dir = tempfile.mkdtemp(prefix="tasklane-tools-")
+        self.dir = tempfile.mkdtemp(prefix="tasklane-tools-", dir=parent)
         os.chmod(self.dir, 0o700 if private else 0o711)
         self.path = os.path.join(self.dir, "b.sock")
         broker = self

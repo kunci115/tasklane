@@ -491,6 +491,98 @@ def env_links_of(params, role):
     return out
 
 
+# When tasklane itself runs in a container, its files are in a Docker volume: a path inside tasklane's container means
+# nothing to the Docker daemon, so the sandbox mounts the one subfolder of that volume (Docker Engine 26 or later).
+VOLUME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,200}")
+VOLUME_DIRS = ("work", "ask", "attachments", "sandbox")  # never the folder of secrets, never the whole volume
+
+
+def volume_of(env):
+    """(volume, data directory) when the operator says the data directory is a Docker volume, else None."""
+    name = env.get("TASKLANE_SANDBOX_VOLUME", "").strip()
+    if not name:
+        return None
+    root = env.get("TASKLANE_DATA_DIR", "").strip()
+    if not VOLUME_NAME.fullmatch(name) or not os.path.isabs(root):
+        raise EngineError("permanent", "TASKLANE_SANDBOX_VOLUME needs a Docker volume name and an absolute TASKLANE_DATA_DIR")
+    return name, os.path.realpath(root)
+
+
+def mount_args(src, dst, mode, env):
+    """The `docker run` arguments that put `src` (a path tasklane sees) at `dst` in the sandbox."""
+    volume = volume_of(env)
+    if not volume:
+        return ["-v", "%s:%s:%s" % (src, dst, mode)]
+    name, root = volume
+    rel = os.path.relpath(os.path.realpath(src), root)
+    parts = rel.split(os.sep)
+    if len(parts) < 2 or parts[0] not in VOLUME_DIRS or "," in rel or "," in dst:
+        raise EngineError("permanent", "the sandbox may not mount %s: it is not a run folder of the data volume" % src)
+    spec = "type=volume,src=%s,dst=%s,volume-subpath=%s" % (name, dst, rel)
+    return ["--mount", spec + (",readonly" if mode == "ro" else "")]
+
+
+def run_dir(prefix, env=None):
+    """A fresh folder for files the sandbox must see. In a container that is inside the data directory, because the
+    container's own /tmp does not exist for the Docker daemon."""
+    env = os.environ if env is None else env
+    volume = volume_of(env)
+    if not volume:
+        return tempfile.mkdtemp(prefix=prefix)
+    base = os.path.join(volume[1], "sandbox")
+    os.makedirs(base, mode=0o755, exist_ok=True)
+    return tempfile.mkdtemp(prefix=prefix, dir=base)
+
+
+def sandbox_parent():
+    """Where the broker's socket folder goes: None means the system's temporary folder."""
+    if sandbox_mode() != "docker" or not volume_of(os.environ):
+        return None
+    base = os.path.join(volume_of(os.environ)[1], "sandbox")
+    os.makedirs(base, mode=0o755, exist_ok=True)
+    return base
+
+
+def probe_mount(env=None):
+    """Can a sandbox read a file tasklane wrote where checkouts are? Asked without the model: a mount that is wrong
+    is refused by Docker, or gives an empty folder, which an agent would read as an empty repository."""
+    env = os.environ if env is None else env
+    image = env.get("TASKLANE_SANDBOX_IMAGE", "").strip()
+    if not image:
+        raise EngineError("permanent", "TASKLANE_SANDBOX_IMAGE is not set")
+    data = env.get("TASKLANE_DATA_DIR", "").strip()
+    if volume_of(env):
+        folder = run_dir("probe-", env)
+    elif os.path.isabs(data):
+        base = os.path.join(data, "sandbox")
+        os.makedirs(base, mode=0o755, exist_ok=True)
+        folder = tempfile.mkdtemp(prefix="probe-", dir=base)
+    else:
+        folder = tempfile.mkdtemp(prefix="tasklane-probe-")
+    try:
+        os.chmod(folder, 0o755)
+        token = uuid.uuid4().hex
+        path = os.path.join(folder, "probe")
+        with open(path, "w") as f:
+            f.write(token)
+        os.chmod(path, 0o644)
+        uid, gid = agent_ids(folder)
+        argv = ([env.get("TASKLANE_DOCKER_BIN", "docker"), "run", "--rm", "--network", "none", "--cap-drop", "ALL",
+                 "--read-only", "--user", "%d:%d" % (uid, gid)] + mount_args(folder, "/work", "ro", env)
+                + ["--entrypoint", "cat", image, "/work/probe"])
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise EngineError("permanent", "the sandbox could not be started: %s" % e)
+        if p.stdout.strip() != token:
+            hint = ("" if volume_of(env) else " If tasklane runs in a container, set TASKLANE_SANDBOX_VOLUME to the "
+                    "name of its data volume (docker-compose.sandbox.yml does).")
+            raise EngineError("permanent", "the sandbox cannot read tasklane's files, so it would see an empty "
+                              "repository.%s %s" % (hint, (p.stderr or "").strip()[-200:]))
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def docker_command(role, claude_argv, workspace, name, env=None, preview=None, mounts=(), image=None, links=()):
     """Build the `docker run` argv. Credentials are passed by NAME only (docker
     reads the value from its own environment), never in argv."""
@@ -527,11 +619,11 @@ def docker_command(role, claude_argv, workspace, name, env=None, preview=None, m
                  "-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"]
     if workspace:
         mode = "rw" if role == "dev" else "ro"
-        argv += ["-v", "%s:/work:%s" % (os.path.abspath(workspace), mode), "-w", "/work"]
+        argv += mount_args(os.path.abspath(workspace), "/work", mode, env) + ["-w", "/work"]
     else:
         argv += ["-w", "/tmp"]
     for src, dst in mounts:
-        argv += ["-v", "%s:%s:ro" % (src, dst)]
+        argv += mount_args(src, dst, "ro", env)
     claude = env.get("TASKLANE_SANDBOX_CLAUDE_BIN", "claude")
     if links and workspace and image:
         # copy what the environment holds into the checkout (once: not if it is already there), then start the agent as
@@ -1237,7 +1329,8 @@ def run_once(params, role, workspace, max_secs, cred, live=None):
     # the sandbox user is the checkout's owner (the daemon's user, normally); only if it is somebody else
     # does the socket have to be reachable by other users
     uid = agent_ids(workspace)[0] if sandbox_mode() == "docker" else os.getuid()
-    with broker_mod.Broker([g for g in grants if broker_mod.valid_grant(g)], private=(uid == os.getuid())) as b:
+    with broker_mod.Broker([g for g in grants if broker_mod.valid_grant(g)], private=(uid == os.getuid()),
+                          parent=sandbox_parent()) as b:
         res = _run_once(params, role, workspace, max_secs, cred, b, live)
         if b.calls:
             res.setdefault("usage", {})["tool_calls"] = b.usage()
@@ -1283,9 +1376,16 @@ def mcp_for(b, mode, browser_port=None):
         names = [t["name"] for t in b.tool_list()]
         allowed += ["mcp__tasklane__%s" % n for n in names]
         if mode == "docker":
-            servers["tasklane"] = {"command": "node", "args": ["/tl/shim.js"],
+            if volume_of(os.environ):
+                # the script is in tasklane's image, which the Docker daemon cannot mount from: a copy goes with the run
+                shutil.copyfile(SHIM, os.path.join(b.dir, "shim.js"))
+                os.chmod(os.path.join(b.dir, "shim.js"), 0o644)
+                shim, extra = "/tl/sock/shim.js", []
+            else:
+                shim, extra = "/tl/shim.js", [(SHIM, "/tl/shim.js")]
+            servers["tasklane"] = {"command": "node", "args": [shim],
                                    "env": {"TL_SOCK": "/tl/sock/b.sock", "TL_TOKEN": b.token}}
-            mounts += [(SHIM, "/tl/shim.js"), (b.dir, "/tl/sock")]
+            mounts += extra + [(b.dir, "/tl/sock")]
         else:
             servers["tasklane"] = {"command": "node", "args": [SHIM], "env": {"TL_SOCK": b.path, "TL_TOKEN": b.token}}
     if browser_port:
@@ -1297,7 +1397,7 @@ def mcp_for(b, mode, browser_port=None):
     if b:
         host_path = b.write_config(config)
     else:
-        own_dir = tempfile.mkdtemp(prefix="tasklane-mcp-")
+        own_dir = run_dir("tasklane-mcp-") if mode == "docker" else tempfile.mkdtemp(prefix="tasklane-mcp-")
         os.chmod(own_dir, 0o700 if mode != "docker" else 0o711)
         host_path = os.path.join(own_dir, "mcp.json")
         fd = os.open(host_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
@@ -1441,6 +1541,8 @@ def check():
               "question": "Reply with the single word: ok", "budget": {"max_secs": 90}}
     t0 = time.monotonic()
     try:
+        if sandbox_mode() == "docker":
+            probe_mount()
         res = run(params)
     except EngineError as e:
         return {"ok": False, "kind": e.kind, "message": scrub(str(e))[:300], "secs": round(time.monotonic() - t0, 1)}
@@ -1604,12 +1706,28 @@ def capabilities():
 SANDBOX_NAME = re.compile(r"^tasklane-[0-9a-f]{12}$")
 
 
+def sweep_run_dirs(older_than_secs):
+    """Run folders in the data volume that a crashed run left behind (a temporary folder is cleared by a restart,
+    these are not)."""
+    volume = volume_of(os.environ)
+    if not volume:
+        return
+    base = os.path.join(volume[1], "sandbox")
+    try:
+        for entry in os.scandir(base):
+            if entry.is_dir(follow_symlinks=False) and time.time() - entry.stat().st_mtime >= older_than_secs:
+                shutil.rmtree(entry.path, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def sweep(older_than_secs):
     """Remove sandbox containers a crashed daemon left running. Only containers named by this plug-in
     (`tasklane-` and 12 hex digits) and older than `older_than_secs` are touched."""
     if sandbox_mode() != "docker":
         return {"removed": 0}
     docker = os.environ.get("TASKLANE_DOCKER_BIN", "docker")
+    sweep_run_dirs(older_than_secs)
     try:
         p = subprocess.run([docker, "ps", "--no-trunc", "--filter", "name=tasklane-", "--format",
                             "{{.Names}}\t{{.RunningFor}}"],

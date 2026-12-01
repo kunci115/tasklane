@@ -70,11 +70,18 @@ docker compose -f docker-compose.prod.yml logs tasklane     # the admin token is
 Open <http://localhost:8080>, sign in with that token, and follow the **Getting started** card:
 
 1. **Connect GitHub.** One click opens GitHub with the App already filled in; press Create, then Install and pick the repositories. No key files, no config file.
-2. **Connect the agent.** Paste an API key, or a Claude subscription token from `claude setup-token`. Choose how the agent is isolated and press **Run the test**.
+2. **Connect the agent.** Paste an API key, or a Claude subscription token from `claude setup-token`. Choose how the agent is isolated and press **Run the test**. The **Docker sandbox** (recommended) needs more than the command above; start with these files first (Docker Engine 26 or later):
+
+   ```bash
+   export DOCKER_GID=$(stat -c %g /var/run/docker.sock)   # macOS Docker Desktop: export DOCKER_GID=0
+   docker compose -f docker-compose.prod.yml -f docker-compose.sandbox.yml up -d --build
+   ```
+
+   This gives tasklane the Docker socket, which is as powerful as root on that machine, so use a machine you dedicate to it. To also limit the agent to the model API, see the [operations guide](docs/operations.md).
 3. **Choose repositories.** New ones start in *triage*: every ticket's plan waits for your approval before any code is written. Switch one to *full* when you trust it.
 4. Open an issue. It appears on the Overview within a minute.
 
-Run `tasklane doctor` to check an installation (database, plug-ins, git, Docker). Put a TLS reverse proxy in front of port 8080 if the console is reachable from outside. Full setup, environment variables, backups and upgrade notes: [docs/operations.md](docs/operations.md).
+Run `docker compose -f docker-compose.prod.yml exec tasklane tasklane doctor` to check an installation (database, plug-ins, git, Docker). Put a TLS reverse proxy in front of port 8080 if the console is reachable from outside. Full setup, environment variables, backups and upgrade notes: [docs/operations.md](docs/operations.md).
 
 | | | |
 |---|---|---|

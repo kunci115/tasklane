@@ -182,6 +182,8 @@ def check():
               "question": 'Reply with exactly this JSON and nothing else: {"answer": "ok"}', "budget": {"max_secs": 90}}
     t0 = time.monotonic()
     try:
+        if base.sandbox_mode() == "docker":
+            base.probe_mount()
         res = run(params)
     except EngineError as e:
         return {"ok": False, "kind": e.kind, "message": base.scrub(str(e))[:300], "secs": round(time.monotonic() - t0, 1)}
