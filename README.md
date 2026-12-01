@@ -60,6 +60,8 @@ It is the orchestration layer around an agent, not another agent: a durable job 
 
 You need Docker with Compose, a GitHub account (or organization) and either an Anthropic API key or a Claude subscription.
 
+Writing code starts only when there is room: by default **8 GB of free memory and 50 GB of free disk**. Docker Desktop often gives its virtual machine less than that. Give it more, or lower the limits in `.env`, for example `TASKLANE_MIN_FREE_MEM_MB=2048` and `TASKLANE_GC_HARD_GB=30`. A ticket that waits says why on its page.
+
 ```bash
 git clone https://github.com/kunci115/tasklane && cd tasklane
 export POSTGRES_PASSWORD=$(openssl rand -hex 16)

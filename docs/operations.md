@@ -271,6 +271,7 @@ The console covers everything a normal install needs. Environment variables are 
 | `TASKLANE_ENV_PROXY` | no | The allowlist proxy on that network, `http://host:port`. |
 | `TASKLANE_ENV_BUILD_SECS`, `TASKLANE_ENV_MAX_GB` | no | Time (30 to 7200 seconds, default 600) and size (1 to 50 GB, default 3) limits of one build. |
 | `TASKLANE_ENV_PRIVATE_MODULES` | no | `off` stops a Go environment build from fetching a module of another repository of the same owner with a read-only token (default `on`). See "Go". |
+| `TASKLANE_MIN_FREE_MEM_MB`, `TASKLANE_MIN_FREE_DISK_GB` | no | Development waits until this much memory (default 8192 MB) and disk (default 20 GB) are free; 0 turns a check off. The cleaner's hard watermark (`TASKLANE_GC_HARD_GB`, default 50) holds it too unless `TASKLANE_GC=off`. The ticket page says why it waits. |
 | `TASKLANE_GC` | no | The disk cleaner: `off`, `dry` (default: plan and store the plan, delete nothing) or `on`. See "Disk space and the cleaner". |
 | `TASKLANE_GC_KEEP_TAGS`, `TASKLANE_GC_MIN_AGE_DAYS` | no | Newest tags kept per image repository (default 5) and the age under which an image is never deleted (default 7 days). |
 | `TASKLANE_GC_PROTECT` | no | Comma list of image globs that are never deleted: `repo` (every tag) or `repo:tag`, `*` matches anything. Also matched against volume names. |

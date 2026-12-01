@@ -1066,6 +1066,38 @@ async fn no_new_development_starts_while_too_many_pull_requests_wait_for_ci() {
 }
 
 #[tokio::test]
+async fn a_ticket_held_for_lack_of_room_keeps_the_reason() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |c| {
+        // free space is read from this directory, so it has to exist
+        std::fs::create_dir_all(&c.data_dir).unwrap();
+        c.min_free_disk_gb = u64::MAX;
+    })
+    .await;
+    let t = ticket(&w, "T-plain").await;
+    sqlx::query("UPDATE tickets SET state = 'queued', level = 1 WHERE id = $1")
+        .bind(t)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM jobs")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.queue.enqueue(t, "develop", 0, 0.0).await.unwrap();
+    assert_eq!(w.orch.run_one().await.unwrap(), RunResult::Waiting);
+    let why: Option<String> = sqlx::query_scalar("SELECT wait_reason FROM tickets WHERE id = $1")
+        .bind(t)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert!(why.unwrap().contains("disk"));
+    assert_eq!(state(&w.pool, t).await, "queued");
+}
+
+#[tokio::test]
 async fn the_model_may_propose_a_duplicate_only_when_asked_to_and_only_from_the_listed_tickets() {
     let Some(pool) = test_pool().await else {
         return;

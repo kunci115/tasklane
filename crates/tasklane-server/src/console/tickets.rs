@@ -616,11 +616,12 @@ struct Detail {
     tokens: i64,
     models: Option<String>,
     remaining: Option<String>,
+    wait: Option<String>,
 }
 
 async fn load(st: &AppState, id: i64) -> Option<Detail> {
     let r = sqlx::query(
-        "SELECT t.state, t.level, t.level_reasons, t.plan_hash, t.external_ref, t.title, t.branch, t.pr_ref, t.last_error, t.plan_text, t.diff_text, t.head_sha, t.remaining,
+        "SELECT t.state, t.level, t.level_reasons, t.plan_hash, t.external_ref, t.title, t.branch, t.pr_ref, t.last_error, t.plan_text, t.diff_text, t.head_sha, t.remaining, t.wait_reason,
                 s.external_id, extract(epoch FROM now()-t.created_at)::bigint AS age, t.ci_runs, t.dev_attempts, t.reporter_ref, t.duplicate_of, t.tokens_used,
                 (SELECT string_agg(DISTINCT r.usage->>'model', ', ') FROM runs r JOIN jobs j ON j.id = r.job_id WHERE j.ticket_id = t.id AND r.usage ? 'model') AS models
          FROM tickets t JOIN services s ON s.id = t.service_id WHERE t.id = $1",
@@ -641,6 +642,7 @@ async fn load(st: &AppState, id: i64) -> Option<Detail> {
         pr: r.get("pr_ref"),
         err: r.get("last_error"),
         remaining: r.get("remaining"),
+        wait: r.get("wait_reason"),
         plan: r.get("plan_text"),
         diff: r.get("diff_text"),
         head: r.get("head_sha"),
@@ -698,6 +700,7 @@ pub async fn live_fragment(
         Some(d) if q.part.as_deref() == Some("brief") => {
             Html(brief_part(&st, id, &d.state, &sess.csrf).await).into_response()
         }
+        Some(d) if q.part.as_deref() == Some("wait") => Html(wait_part(&d)).into_response(),
         Some(d) if q.part.as_deref() == Some("stamp") => Html(stamp(&d)).into_response(),
         Some(d) => Html(timeline_part(&st, id, &d).await).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -713,6 +716,20 @@ fn stamp(d: &Detail) -> String {
         d.plan_hash.as_deref().unwrap_or(""),
         d.pr.as_deref().unwrap_or("")
     ))
+}
+
+/// Why development has not started, when the host has no room for it. Empty otherwise.
+fn wait_part(d: &Detail) -> String {
+    match &d.wait {
+        Some(why) if matches!(d.state.as_str(), "queued" | "developing") => format!(
+            "<div class=\"card\" style=\"margin-bottom:1rem\"><h2>Waiting for room on this machine</h2>\
+<p>Development has not started: {}.</p><p class=\"hint\">It starts on its own when there is room. The limits are \
+<span class=\"mono\">TASKLANE_MIN_FREE_MEM_MB</span>, <span class=\"mono\">TASKLANE_MIN_FREE_DISK_GB</span> and \
+<span class=\"mono\">TASKLANE_GC_HARD_GB</span>; see the operations guide.</p></div>",
+            esc(why)
+        ),
+        _ => String::new(),
+    }
 }
 
 /// The questions the agent asked at its last triage, in the order it asked them. Cost: one statement through the
@@ -1064,6 +1081,10 @@ pub async fn detail(
     b.push_str(&format!(
         "<div data-live=\"/fragments/ticket/{id}?part=steps\" data-every=\"4000\">{}</div>",
         steps_part(&d).await
+    ));
+    b.push_str(&format!(
+        "<div data-live=\"/fragments/ticket/{id}?part=wait\" data-every=\"4000\">{}</div>",
+        wait_part(&d)
     ));
     // what the agent asks of the person: the card appears the moment it asks, without a reload
     b.push_str(&format!(
