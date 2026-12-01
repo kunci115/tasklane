@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.8 (2026-12-01)
+
+Two fixes for what a person sees on the ticket page. **One new migration (`0046`).**
 
 - **A queued ticket says why it has not started.** When the machine is short of memory or disk, the reason was only in the log. The ticket page now shows it, and the README says what room development needs. The limits are unchanged. **One new migration (`0046`).**
 - **A ticket page shows a decision as soon as it is asked for.** Only the steps, the questions and the timeline were refreshed, so the Approve box, the plan and the change appeared after a reload by hand. The page now loads itself again when the ticket's state, plan or pull request changes, and while somebody is typing it says so with a button instead. No migration.

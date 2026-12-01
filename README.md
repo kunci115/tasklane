@@ -192,7 +192,7 @@ The agent can run **unsandboxed** only if you explicitly opt in; the default is 
 
 ## Project status
 
-tasklane is **pre-release (0.1.0-alpha.7)**. Expect rough edges, and read the next two points before you rely on it.
+tasklane is **pre-release (0.1.0-alpha.8)**. Expect rough edges, and read the next two points before you rely on it.
 
 - **Verified:** the whole pipeline from issue to merge runs in tests against a real Postgres and git. Two supervised runs against live GitHub and live Claude (one-click App creation, subscription token, Docker sandbox) took issues to merged pull requests, two installs on one repository were run side by side, and the developer was shown to act on reported feedback inside the sandbox. They found and fixed seven bugs, listed in the [CHANGELOG](CHANGELOG.md).
 - **Run live with stand-ins:** a real daemon on a scratch database, with the test plug-in as ticket source and engine and a pretend `docker`, was driven through every console page, the pipeline (hands-off `full`, `triage` with approval and rejection from the console, `full` with the risky-ticket setting), MCP with its tools and the installer for Claude Desktop (the program from the downloaded file run by Node), the report and alert APIs, `/metrics`, the audit export, Ask the AI streaming, the disk cleaner, pause and resume, and the watchdog: 106 checks passed. The optional GBrain gateway and the MCP tools that use it were also run against a real GBrain 0.60 (reads, one-source isolation, notes with their censoring), not with a model.
