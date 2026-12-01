@@ -25,6 +25,11 @@ const BUILT_IN: &[&str] = &[
     // the repository's own tightening rules: a change must not be able to remove them unseen
     ".tasklane.yml",
     ".tasklane/",
+    // the agent's own configuration: it steers the next run on this repository
+    ".claude/",
+    ".mcp.json",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
 ];
 
 /// File extensions that hold secrets or keys.
@@ -72,6 +77,20 @@ pub fn protected_hits(files: &[String], extra: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agents_own_configuration_is_protected() {
+        for p in [
+            ".claude/settings.json",
+            "web/.claude/hooks/x.sh",
+            ".mcp.json",
+            "CLAUDE.md",
+            "docs/CLAUDE.md",
+            "CLAUDE.local.md",
+        ] {
+            assert_eq!(protected_hits(&[p.to_string()], &[]).len(), 1, "{p}");
+        }
+    }
 
     fn hit(paths: &[&str]) -> Vec<String> {
         protected_hits(
