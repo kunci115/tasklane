@@ -1367,6 +1367,78 @@ async fn a_queued_ticket_on_the_overview_says_why_it_waits() {
 }
 
 #[tokio::test]
+async fn the_overview_says_why_nothing_seems_to_happen() {
+    let Some(e) = env().await else { return };
+    // an install with no ticket yet: the strip says the queue is empty and nothing has merged, and there is no notice
+    let (_, _, frag) = send(&e.app, get("/fragments/overview", Some(e.cookie.clone()))).await;
+    assert!(
+        frag.contains("Queue empty") && frag.contains("No merge yet"),
+        "{frag}"
+    );
+    assert!(
+        frag.contains("Running") && !frag.contains("class=\"banner\""),
+        "{frag}"
+    );
+    // a merged ticket gives the strip a last merge
+    seed_ticket(&e, "8", "Done long ago", "merged", 1).await;
+    // a ticket held for lack of room is said at the top, with its reason, escaped
+    let waits = seed_ticket(&e, "9", "Waits for room", "queued", 1).await;
+    sqlx::query("UPDATE tickets SET wait_reason = 'only 900 MB of <memory>' WHERE id = $1")
+        .bind(waits)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, frag) = send(&e.app, get("/fragments/overview", Some(e.cookie.clone()))).await;
+    assert!(frag.contains("Last merge"), "{frag}");
+    assert!(
+        frag.contains("Development waits for room on this machine:</b> only 900 MB of &lt;memory&gt;. 1 ticket is queued and starts on its own."),
+        "{frag}"
+    );
+    // pausing is said too
+    let paused = send(
+        &e.app,
+        form("/pause", format!("csrf={}", e.csrf), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(paused.0.is_redirection(), "{}", paused.0);
+    let (_, _, frag) = send(&e.app, get("/fragments/overview", Some(e.cookie.clone()))).await;
+    assert!(
+        frag.contains("Work is paused.") && frag.contains("Paused"),
+        "{frag}"
+    );
+}
+
+#[tokio::test]
+async fn the_sidebar_has_four_groups_and_the_chat_groups_live_under_connections() {
+    let Some(e) = env().await else { return };
+    let (_, _, page) = send(&e.app, get("/", Some(e.cookie.clone()))).await;
+    for g in ["Work", "Projects", "Monitor", "Admin"] {
+        assert!(
+            page.contains(&format!("<div class=\"grp\">{g}</div>")),
+            "{g}: {page}"
+        );
+    }
+    assert!(
+        !page.contains("href=\"/chat\""),
+        "no item of its own: {page}"
+    );
+    let (_, _, conn) = send(&e.app, get("/connections", Some(e.cookie.clone()))).await;
+    assert!(
+        conn.contains("href=\"/chat\""),
+        "still reachable from Connections"
+    );
+    assert!(
+        conn.contains("href=\"/connections\" aria-current=\"page\""),
+        "{conn}"
+    );
+    let (_, _, chat) = send(&e.app, get("/chat", Some(e.cookie.clone()))).await;
+    assert!(
+        chat.contains("href=\"/connections\" aria-current=\"page\""),
+        "Connections stays marked on the chat groups page: {chat}"
+    );
+}
+
+#[tokio::test]
 async fn a_change_that_needs_care_is_read_before_the_button_turns_on_and_a_small_one_is_not() {
     let Some(e) = env().await else { return };
     let risky = seed_ticket(&e, "6", "Alter the table", "awaiting_approval", 2).await;

@@ -252,7 +252,8 @@ pub async fn render(
     let item = |key: &str, href: &str, ico: &str, label: &str, badge: Option<i64>| {
         format!(
             "<a href=\"{href}\"{}>{}<span>{label}</span>{}</a>",
-            if key == active {
+            // the chat groups page is reached from Connections
+            if key == active || (key == "connections" && active == "chat") {
                 " aria-current=\"page\""
             } else {
                 ""
@@ -275,35 +276,67 @@ pub async fn render(
     .flatten()
     .flatten()
     .is_some_and(|r| r != "owner");
+    // Four groups, so fifteen items are not one long list: the work, the projects, what to watch, the settings.
+    let group = |title: &str, items: Vec<String>| {
+        format!("<div class=\"grp\">{title}</div>{}", items.join(""))
+    };
     let nav = if member {
-        vec![
-            item("home", "/", "home", "Overview", Some(needs)),
-            item("map", "/map", "network", "Live map", None),
-            item("tickets", "/tickets", "list", "Tickets", None),
-            item("pulls", "/pulls", "merge", "Pull requests", None),
-            item("ask", "/ask", "chat", "Ask the AI", None),
-            item("me", "/me", "users", "My account", None),
+        [
+            group(
+                "Work",
+                vec![
+                    item("home", "/", "home", "Overview", Some(needs)),
+                    item("tickets", "/tickets", "list", "Tickets", None),
+                    item("pulls", "/pulls", "merge", "Pull requests", None),
+                    item("ask", "/ask", "chat", "Ask the AI", None),
+                    item("map", "/map", "network", "Live map", None),
+                ],
+            ),
+            group(
+                "Account",
+                vec![item("me", "/me", "users", "My account", None)],
+            ),
         ]
+        .join("")
     } else {
-        vec![
-            item("home", "/", "home", "Overview", Some(needs)),
-            item("map", "/map", "network", "Live map", None),
-            item("tickets", "/tickets", "list", "Tickets", None),
-            item("repos", "/services", "repo", "Repositories", None),
-            item("ask", "/ask", "chat", "Ask the AI", None),
-            item("projects", "/projects/new", "plus", "New project", None),
-            item("pulls", "/pulls", "merge", "Pull requests", None),
-            item("connections", "/connections", "plug", "Connections", None),
-            item("accounts", "/accounts", "shield", "Model accounts", None),
-            item("knowledge", "/knowledge", "file", "Knowledge", None),
-            item("people", "/people", "users", "People", None),
-            item("chat", "/chat", "chat", "Chat groups", None),
-            item("activity", "/activity", "activity", "Activity", None),
-            item("health", "/health", "heart", "Health & setup", None),
-            item("me", "/me", "users", "My account", None),
+        [
+            group(
+                "Work",
+                vec![
+                    item("home", "/", "home", "Overview", Some(needs)),
+                    item("tickets", "/tickets", "list", "Tickets", None),
+                    item("pulls", "/pulls", "merge", "Pull requests", None),
+                    item("ask", "/ask", "chat", "Ask the AI", None),
+                    item("map", "/map", "network", "Live map", None),
+                ],
+            ),
+            group(
+                "Projects",
+                vec![
+                    item("repos", "/services", "repo", "Repositories", None),
+                    item("projects", "/projects/new", "plus", "New project", None),
+                    item("knowledge", "/knowledge", "file", "Knowledge", None),
+                ],
+            ),
+            group(
+                "Monitor",
+                vec![
+                    item("activity", "/activity", "activity", "Activity", None),
+                    item("health", "/health", "heart", "Health & setup", None),
+                ],
+            ),
+            group(
+                "Admin",
+                vec![
+                    item("connections", "/connections", "plug", "Connections", None),
+                    item("accounts", "/accounts", "shield", "Model accounts", None),
+                    item("people", "/people", "users", "People", None),
+                    item("me", "/me", "users", "My account", None),
+                ],
+            ),
         ]
-    }
-    .join("");
+        .join("")
+    };
     // pausing everything is for owners
     let pause = if member {
         String::new()

@@ -126,8 +126,36 @@ async fn load(st: &AppState) -> Vec<T> {
     .collect()
 }
 
-/// The part of the page that refreshes by itself.
-pub async fn live(st: &AppState) -> String {
+/// A length of time in words, for "the oldest has waited ...". Cost: O(1).
+fn span(secs: i64) -> String {
+    match secs {
+        s if s < 60 => "under a minute".into(),
+        s if s < 3600 => format!("{} min", s / 60),
+        s if s < 86_400 => format!("{} h", s / 3600),
+        s => format!("{} d", s / 86_400),
+    }
+}
+
+/// How many jobs are due and not yet taken, how long the oldest has been due, and how long ago a ticket was last merged.
+/// Three small statements, each answered from an index or a short table.
+async fn pulse(st: &AppState) -> (i64, i64, Option<i64>) {
+    let (waiting, oldest): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT count(*), extract(epoch FROM now() - min(run_after))::bigint FROM jobs WHERE status = 'queued' AND run_after <= now()",
+    )
+    .fetch_one(st.orch.pool())
+    .await
+    .unwrap_or((0, None));
+    let merged: Option<i64> = sqlx::query_scalar(
+        "SELECT extract(epoch FROM now() - max(updated_at))::bigint FROM tickets WHERE state = 'merged'",
+    )
+    .fetch_one(st.orch.pool())
+    .await
+    .unwrap_or(None);
+    (waiting, oldest.unwrap_or(0).max(0), merged)
+}
+
+/// The part of the page that refreshes by itself. `owner` decides whether the notices link to the settings pages.
+pub async fn live(st: &AppState, owner: bool) -> String {
     let tickets = load(st).await;
     let mut you: Vec<&T> = tickets
         .iter()
@@ -174,8 +202,49 @@ pub async fn live(st: &AppState) -> String {
         .count();
 
     let mut h = String::new();
-    if st.orch.is_paused().await.unwrap_or(false) {
-        h.push_str("<div class=\"banner\" role=\"status\"><span><b>Work is paused.</b> Nothing new starts; steps that are running finish. Use <b>Resume work</b> in the sidebar.</span></div>");
+    let paused = st.orch.is_paused().await.unwrap_or(false);
+    let (jobs_waiting, oldest_secs, merged_ago) = pulse(st).await;
+    let link = |href: &str, label: &str| {
+        if owner {
+            format!("<a class=\"btn small\" href=\"{href}\">{label}</a>")
+        } else {
+            String::new()
+        }
+    };
+    // Why nothing seems to happen, said at the top of the page.
+    if paused {
+        h.push_str("<div class=\"banner\" role=\"status\"><span><b>Work is paused.</b> Nothing new starts; steps that are running finish.</span></div>");
+    }
+    let for_room: Vec<&T> = tickets
+        .iter()
+        .filter(|t| t.state == "queued" && t.wait.is_some())
+        .collect();
+    if let Some(first) = for_room.first() {
+        h.push_str(&format!(
+            "<div class=\"banner\" role=\"status\"><span><b>Development waits for room on this machine:</b> {}. {}</span>{}</div>",
+            esc(first.wait.as_deref().unwrap_or("")),
+            if for_room.len() == 1 {
+                "1 ticket is queued and starts on its own.".to_string()
+            } else {
+                format!("{} tickets are queued and start on their own.", for_room.len())
+            },
+            link("/health", "Health & setup")
+        ));
+    }
+    // the first-run checklist says the same thing until the first ticket exists
+    if !tickets.is_empty() {
+        let (repos, chosen): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER (WHERE mode IN ('triage','full')) FROM services WHERE NOT archived",
+        )
+        .fetch_one(st.orch.pool())
+        .await
+        .unwrap_or((0, 0));
+        if repos > 0 && chosen == 0 {
+            h.push_str(&format!(
+                "<div class=\"banner\" role=\"status\"><span><b>No repository is chosen yet,</b> so new issues are ignored. A repository starts in triage: every plan waits for you.</span>{}</div>",
+                link("/services", "Choose repositories")
+            ));
+        }
     }
     h.push_str(&format!(
         "<div class=\"tiles\">\
@@ -187,6 +256,26 @@ pub async fn live(st: &AppState) -> String {
         progress.len(),
         if failed > 0 { "bad" } else { "" }
     ));
+    // how the machinery is doing: is it running, is anything stuck in the queue, when did something last finish
+    h.push_str(&format!(
+        "<div class=\"health\" aria-label=\"System health\"><span class=\"i\"><span class=\"dot{}\"></span>{}</span><span class=\"i\">{}</span><span class=\"i\">{}</span>{}</div>",
+        if paused { " paused" } else { "" },
+        if paused { "Paused" } else { "Running" },
+        if jobs_waiting == 0 {
+            "Queue empty".to_string()
+        } else {
+            format!(
+                "{jobs_waiting} job{} waiting, the oldest for {}",
+                if jobs_waiting == 1 { "" } else { "s" },
+                span(oldest_secs)
+            )
+        },
+        match merged_ago {
+            Some(s) => format!("Last merge {}", ago(s)),
+            None => "No merge yet".to_string(),
+        },
+        if owner { "<a href=\"/health\">Health &amp; setup</a>" } else { "" }
+    ));
     // needs you
     h.push_str(&format!(
         "<section class=\"sec\"><h2>Needs you <span class=\"c\">{}</span><span class=\"note\">riskiest first, then the longest waiting</span></h2>",
@@ -197,7 +286,13 @@ pub async fn live(st: &AppState) -> String {
             "<div class=\"card\">{}</div>",
             empty(
                 "check",
-                &format!("Nothing needs you. {} in progress.", progress.len())
+                &format!(
+                    "Nothing needs you. {} in progress.{}",
+                    progress.len(),
+                    merged_ago
+                        .map(|s| format!(" Last merge {}.", ago(s)))
+                        .unwrap_or_default()
+                )
             )
         ));
     } else {
@@ -262,7 +357,7 @@ pub async fn home(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
     }
     b.push_str(&format!(
         "<div id=\"live\" data-live=\"/fragments/overview\" data-every=\"5000\">{}</div>",
-        live(&st).await
+        live(&st, sess.role == "owner").await
     ));
     render(&st, &sess.csrf, "home", "Overview", &b)
         .await
@@ -270,8 +365,9 @@ pub async fn home(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
 }
 
 pub async fn overview_fragment(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(r) = guard(&st, &headers).await {
-        return r;
-    }
-    Html(live(&st).await).into_response()
+    let sess = match guard(&st, &headers).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    Html(live(&st, sess.role == "owner").await).into_response()
 }
