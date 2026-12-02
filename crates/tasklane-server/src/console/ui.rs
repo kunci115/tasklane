@@ -103,7 +103,7 @@ pub fn asset_js() -> Response {
 
 const ICON_SVG: &str = include_str!("../../assets/brand/app-icon.svg");
 /// The mark alone, for the sidebar and the sign-in page.
-pub const MARK_SVG: &str = r##"<svg viewBox="0 0 256 256" width="100%" height="100%" aria-hidden="true"><path d="M104 40V168a28 28 0 0 0 28 28H150" fill="none" stroke="#00e5ff" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/><path d="M44 92H70M138 92H212" fill="none" stroke="#ff2e93" stroke-width="22" stroke-linecap="round"/><circle cx="208" cy="196" r="18" fill="#ff2e93"/></svg>"##;
+pub const MARK_SVG: &str = r##"<svg viewBox="0 0 256 256" width="100%" height="100%" aria-hidden="true"><path d="M104 40V168a28 28 0 0 0 28 28H150" fill="none" stroke="currentColor" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/><path d="M44 92H70M138 92H212" fill="none" stroke="currentColor" stroke-width="22" stroke-linecap="round"/><circle cx="208" cy="196" r="18" fill="currentColor"/></svg>"##;
 
 pub fn asset_icon() -> Response {
     (
@@ -117,7 +117,7 @@ pub fn asset_icon() -> Response {
 }
 
 pub fn asset_manifest() -> Response {
-    let m = r##"{"name":"tasklane","short_name":"tasklane","description":"Ticket-driven AI agent pipeline","start_url":"/","scope":"/","display":"standalone","background_color":"#04050a","theme_color":"#03040a","icons":[{"src":"/static/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]}"##;
+    let m = r##"{"name":"tasklane","short_name":"tasklane","description":"Ticket-driven AI agent pipeline","start_url":"/","scope":"/","display":"standalone","background_color":"#f6f7f9","theme_color":"#f6f7f9","icons":[{"src":"/static/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]}"##;
     (
         [
             (CONTENT_TYPE, "application/manifest+json"),
@@ -318,7 +318,7 @@ pub async fn render(
     };
     Html(format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-<title>{t} - tasklane</title><meta name=\"theme-color\" content=\"#03040a\"><link rel=\"icon\" href=\"/static/icon.svg\"><link rel=\"manifest\" href=\"/manifest.webmanifest\">\
+<title>{t} - tasklane</title><meta name=\"theme-color\" content=\"#f6f7f9\" media=\"(prefers-color-scheme: light)\"><meta name=\"theme-color\" content=\"#16181d\" media=\"(prefers-color-scheme: dark)\"><link rel=\"icon\" href=\"/static/icon.svg\"><link rel=\"manifest\" href=\"/manifest.webmanifest\">\
 <link rel=\"stylesheet\" href=\"/static/app.css?v={v}\"></head><body><div class=\"app\">\
 <aside class=\"side\"><div class=\"brand\"><span class=\"logo\">{logo}</span>tasklane</div><nav class=\"nav\" aria-label=\"Main\">{nav}</nav><div class=\"grow\"></div>\
 <div class=\"foot\">{pause}\

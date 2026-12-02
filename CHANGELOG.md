@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **The console has a calmer look.** The neon palette, glow, scanlines, grid, uppercase letter-spaced labels and the Chakra Petch headings are gone. Colour is kept for state: amber for what waits for a person, green for what works or merged, red for what stopped. Buttons, pills, cards, tables, the stepper, the timeline, diffs and the chat use one set of tokens, and the primary button is solid ink. Light and dark are both designed. **With no stored choice the console now follows the system setting** (it used to start dark); a choice made with the theme button is kept. The sidebar mark follows the text colour. The Live map and the Office view are not restyled yet. Styles and one script only; no migration.
+- **The "Approval" step of a ticket's progress bar was cut off** by a style meant for the chat's stop button. Fixed.
+
 ## 0.1.0-alpha.8 (2026-12-01)
 
 Two fixes for what a person sees on the ticket page. **One new migration (`0046`).**
