@@ -1,4 +1,4 @@
-//! The overview: what needs you, what is moving, and a live pipeline board.
+//! The overview: what needs you (riskiest first), what is moving, and the counts that link to the lists.
 
 use std::sync::Arc;
 
@@ -8,9 +8,13 @@ use axum::response::{Html, IntoResponse, Response};
 use sqlx::Row;
 
 use super::system::{checklist, setup_status};
-use super::ui::{ago, empty, head, icon, level_pill, render, state_pill};
+use super::ui::{ago, empty, head, render};
 use super::{guard, AppState};
 use crate::esc;
+
+/// States in which the ticket waits for a person (the sidebar's badge counts the same ones).
+pub(super) const NEEDS_YOU: &str =
+    "('awaiting_approval','failed','duplicate_proposed','merged_open','needs_info')";
 
 struct T {
     id: i64,
@@ -19,21 +23,76 @@ struct T {
     title: String,
     service: String,
     secs: i64,
+    wait: Option<String>,
+    has_diff: bool,
 }
 
-fn short(service: &str) -> &str {
-    service.rsplit('/').next().unwrap_or(service)
+/// The level of a ticket as a small chip. Only level 3 (the owner decides) is marked.
+fn lvl(level: Option<i16>) -> &'static str {
+    match level {
+        Some(1) => "<span class=\"lvl\" title=\"Level 1: a small change\">L1</span>",
+        Some(2) => "<span class=\"lvl\" title=\"Level 2: touches something sensitive; a team approver decides\">L2</span>",
+        Some(3) => "<span class=\"lvl hi\" title=\"Level 3: only the owner decides\">L3</span>",
+        _ => "",
+    }
 }
 
-fn tcard(t: &T) -> String {
+/// One row: a status dot, the title, the repository, the level, a line saying where it stands, the age and one button.
+fn row(t: &T, dot: &str, what: &str, cta: &str, primary: bool) -> String {
     format!(
-        "<a class=\"tcard st-{}\" href=\"/tickets/{}\"><div class=\"t\">{}</div><div class=\"m\"><span>{}</span>{}<span style=\"margin-left:auto\">{}</span></div></a>",
-        t.state,
+        "<a class=\"nrow\" href=\"/tickets/{}\"><span class=\"dot {dot}\"></span><span class=\"t\">{}</span>\
+<span class=\"age\">{}</span><span class=\"go btn small{}\">{}</span>\
+<span class=\"m\"><span class=\"mono\">{}</span>{}<span>{}</span></span></a>",
         t.id,
         esc(&t.title),
-        esc(short(&t.service)),
-        level_pill(t.level),
-        ago(t.secs)
+        ago(t.secs),
+        if primary { " primary" } else { "" },
+        cta,
+        esc(&t.service),
+        lvl(t.level),
+        esc(what)
+    )
+}
+
+fn you_row(t: &T) -> String {
+    let (what, cta, dot) = match t.state.as_str() {
+        "failed" => ("Stopped and needs a person", "See why", "red"),
+        "duplicate_proposed" => (
+            "Looks like a duplicate of another ticket",
+            "Decide",
+            "amber",
+        ),
+        "merged_open" => ("Merged, but work remains", "Finish", "amber"),
+        "needs_info" => ("The agent has questions", "Answer", "amber"),
+        _ if t.has_diff => ("The change waits for approval", "Review change", "amber"),
+        _ => ("The plan waits for approval", "Review plan", "amber"),
+    };
+    row(t, dot, what, cta, true)
+}
+
+fn progress_row(t: &T) -> String {
+    let queued_for_room = t.state == "queued" && t.wait.is_some();
+    let what = match t.state.as_str() {
+        "new" => "The agent is reading the issue".to_string(),
+        "triaged" => "Planned, waiting for the developer".to_string(),
+        "queued" => match &t.wait {
+            Some(why) => format!("Queued: {why}. It starts on its own."),
+            None => "Queued".to_string(),
+        },
+        "developing" => "Developing".to_string(),
+        "rescoring" => "Checking the change".to_string(),
+        "pr_open" => "Pull request open".to_string(),
+        "ci_running" => "CI is running".to_string(),
+        "reviewing" => "The reviewer is reading the change".to_string(),
+        "merge_ready" => "Ready to merge".to_string(),
+        other => other.to_string(),
+    };
+    row(
+        t,
+        if queued_for_room { "hollow" } else { "" },
+        &what,
+        "Open",
+        false,
     )
 }
 
@@ -42,7 +101,7 @@ async fn load(st: &AppState) -> Vec<T> {
     let pending = tasklane_orchestrator::steward::pending_sql();
     sqlx::query(&format!(
         "SELECT t.id, CASE WHEN t.state = 'merged' AND t.remaining IS NOT NULL THEN 'merged_open' ELSE t.state END AS state, t.level, coalesce(t.title, '#' || t.external_ref) AS title, s.external_id,
-                extract(epoch FROM now() - t.updated_at)::bigint AS secs
+                extract(epoch FROM now() - t.updated_at)::bigint AS secs, t.wait_reason, (t.diff_text IS NOT NULL) AS has_diff
          FROM tickets t JOIN services s ON s.id = t.service_id
          WHERE NOT s.archived AND NOT (s.hidden OR s.external_id = ANY($1))
            AND (t.state NOT LIKE 'closed_%' OR t.updated_at > now() - interval '7 days')
@@ -54,49 +113,59 @@ async fn load(st: &AppState) -> Vec<T> {
     .await
     .unwrap_or_default()
     .into_iter()
-    .map(|r| T { id: r.get("id"), state: r.get("state"), level: r.get("level"), title: r.get("title"), service: r.get("external_id"), secs: r.get("secs") })
+    .map(|r| T {
+        id: r.get("id"),
+        state: r.get("state"),
+        level: r.get("level"),
+        title: r.get("title"),
+        service: r.get("external_id"),
+        secs: r.get("secs"),
+        wait: r.get("wait_reason"),
+        has_diff: r.get("has_diff"),
+    })
     .collect()
 }
 
 /// The part of the page that refreshes by itself.
 pub async fn live(st: &AppState) -> String {
     let tickets = load(st).await;
-    let you: Vec<&T> = tickets
+    let mut you: Vec<&T> = tickets
         .iter()
         .filter(|t| {
             matches!(
                 t.state.as_str(),
-                "awaiting_approval" | "failed" | "duplicate_proposed" | "merged_open"
+                "awaiting_approval"
+                    | "failed"
+                    | "duplicate_proposed"
+                    | "merged_open"
+                    | "needs_info"
             )
         })
         .collect();
-    let work = |t: &&T| {
-        matches!(
-            t.state.as_str(),
-            "new"
-                | "needs_info"
-                | "duplicate_proposed"
-                | "triaged"
-                | "queued"
-                | "developing"
-                | "rescoring"
+    // the riskiest first, then the one that has waited longest
+    you.sort_by_key(|t| {
+        (
+            std::cmp::Reverse(t.level.unwrap_or(0)),
+            std::cmp::Reverse(t.secs),
         )
-    };
-    let check = |t: &&T| {
-        matches!(
-            t.state.as_str(),
-            "pr_open" | "ci_running" | "reviewing" | "merge_ready"
-        )
-    };
-    let done = |t: &&T| {
-        matches!(
-            t.state.as_str(),
-            "merged" | "closed_done" | "closed_stale" | "closed_duplicate" | "closed_rejected"
-        )
-    };
-    let doing: Vec<&T> = tickets.iter().filter(work).collect();
-    let checking: Vec<&T> = tickets.iter().filter(check).collect();
-    let finished: Vec<&T> = tickets.iter().filter(done).collect();
+    });
+    let progress: Vec<&T> = tickets
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.state.as_str(),
+                "new"
+                    | "triaged"
+                    | "queued"
+                    | "developing"
+                    | "rescoring"
+                    | "pr_open"
+                    | "ci_running"
+                    | "reviewing"
+                    | "merge_ready"
+            )
+        })
+        .collect();
     let merged7 = tickets.iter().filter(|t| t.state == "merged").count();
     let failed = tickets.iter().filter(|t| t.state == "failed").count();
     let waiting = tickets
@@ -105,123 +174,70 @@ pub async fn live(st: &AppState) -> String {
         .count();
 
     let mut h = String::new();
+    if st.orch.is_paused().await.unwrap_or(false) {
+        h.push_str("<div class=\"banner\" role=\"status\"><span><b>Work is paused.</b> Nothing new starts; steps that are running finish. Use <b>Resume work</b> in the sidebar.</span></div>");
+    }
     h.push_str(&format!(
-        "<div class=\"grid g4\" style=\"margin-bottom:1rem\">\
-<a class=\"card stat{}\" href=\"/tickets?view=you\" style=\"color:inherit;text-decoration:none\"><span class=\"n\">{waiting}</span><span class=\"l\">waiting for your decision</span></a>\
-<a class=\"card stat\" href=\"/tickets?view=working\" style=\"color:inherit;text-decoration:none\"><span class=\"n\">{}</span><span class=\"l\">in progress</span></a>\
-<a class=\"card stat ok\" href=\"/tickets?view=done\" style=\"color:inherit;text-decoration:none\"><span class=\"n\">{merged7}</span><span class=\"l\">merged in the last 7 days</span></a>\
-<a class=\"card stat{}\" href=\"/tickets?view=failed\" style=\"color:inherit;text-decoration:none\"><span class=\"n\">{failed}</span><span class=\"l\">stopped, need a person</span></a></div>",
-        if waiting > 0 { " needs" } else { "" },
-        doing.len() + checking.len(),
-        if failed > 0 { " bad" } else { "" }
+        "<div class=\"tiles\">\
+<a class=\"{}\" href=\"/tickets?view=you\"><b>{waiting}</b><span>waiting for your decision</span></a>\
+<a href=\"/tickets?view=working\"><b>{}</b><span>in progress</span></a>\
+<a href=\"/tickets?view=done\"><b>{merged7}</b><span>merged in the last 7 days</span></a>\
+<a class=\"{}\" href=\"/tickets?view=failed\"><b>{failed}</b><span>stopped, need a person</span></a></div>",
+        if waiting > 0 { "need" } else { "" },
+        progress.len(),
+        if failed > 0 { "bad" } else { "" }
     ));
     // needs you
-    h.push_str("<div class=\"card flush\" style=\"margin-bottom:1rem\"><div style=\"padding:1rem 1.2rem .4rem\"><h2 style=\"margin:0\">Needs you</h2></div>");
+    h.push_str(&format!(
+        "<section class=\"sec\"><h2>Needs you <span class=\"c\">{}</span><span class=\"note\">riskiest first, then the longest waiting</span></h2>",
+        you.len()
+    ));
     if you.is_empty() {
-        h.push_str(&empty(
-            "check",
-            "Nothing is waiting for you. tasklane is handling it.",
+        h.push_str(&format!(
+            "<div class=\"card\">{}</div>",
+            empty(
+                "check",
+                &format!("Nothing needs you. {} in progress.", progress.len())
+            )
         ));
     } else {
-        h.push_str("<div class=\"attn-list\">");
+        h.push_str("<div class=\"card flush\">");
         for t in you.iter().take(8) {
-            let (what, cta) = if t.state == "failed" {
-                ("Stopped and needs a person", "Look")
-            } else {
-                ("Waiting for approval", "Review")
-            };
-            h.push_str(&format!(
-                "<a class=\"attn\" href=\"/tickets/{}\"><div>{}</div><div><div class=\"main-t\">{}</div><div class=\"sub\">{} · {} · {}</div></div><span class=\"go btn small {}\">{}</span></a>",
-                t.id,
-                icon(if t.state == "failed" { "alert" } else { "shield" }),
-                esc(&t.title),
-                esc(&t.service),
-                what,
-                ago(t.secs),
-                "",
-                cta
-            ));
+            h.push_str(&you_row(t));
         }
-        h.push_str("</div>");
         if you.len() > 8 {
             h.push_str(&format!(
-                "<div class=\"empty\"><a href=\"/tickets?view=you\">and {} more</a></div>",
+                "<div class=\"more\">and {} more \u{b7} <a href=\"/tickets?view=you\">See all</a></div>",
                 you.len() - 8
             ));
         }
+        h.push_str("</div>");
     }
-    h.push_str("</div>");
-    // board
-    let col =
-        |title: &str, ico: &str, class: &str, items: &[&T], limit: usize, empty_text: &str| {
-            let mut c = format!(
-                "<div class=\"col {class}\"><h3>{} {}<span class=\"count\">{}</span></h3>",
-                icon(ico),
-                title,
-                items.len()
-            );
-            if items.is_empty() {
-                c.push_str(&format!("<div class=\"empty\">{}</div>", empty_text));
-            }
-            // the column keeps one height and scrolls inside, so more tickets never push the page down
-            c.push_str("<div class=\"cards\">");
-            for t in items.iter().take(limit) {
-                c.push_str(&tcard(t));
-            }
-            if items.len() > limit {
-                c.push_str(&format!(
-                    "<a class=\"more\" href=\"/tickets\">+{} more, see all tickets</a>",
-                    items.len() - limit
-                ));
-            }
-            c.push_str("</div></div>");
-            c
-        };
-    let intake: Vec<&T> = tickets
-        .iter()
-        .filter(|t| {
-            matches!(
-                t.state.as_str(),
-                "new" | "needs_info" | "duplicate_proposed"
-            )
-        })
-        .collect();
-    let planned: Vec<&T> = tickets
-        .iter()
-        .filter(|t| {
-            matches!(
-                t.state.as_str(),
-                "triaged" | "queued" | "developing" | "rescoring"
-            )
-        })
-        .collect();
-    h.push_str("<h2>Pipeline</h2><div class=\"board\">");
-    h.push_str(&col("New", "list", "", &intake, 40, "No new tickets"));
-    h.push_str(&col("Needs you", "shield", "you", &you, 40, "All clear"));
-    h.push_str(&col("Working", "zap", "", &planned, 40, "Idle"));
-    h.push_str(&col(
-        "Checking",
-        "eye",
-        "",
-        &checking,
-        40,
-        "Nothing in review",
+    h.push_str("</section>");
+    // in progress
+    h.push_str(&format!(
+        "<section class=\"sec\"><h2>In progress <span class=\"c\">{}</span></h2>",
+        progress.len()
     ));
-    h.push_str(&col(
-        "Done",
-        "check",
-        "",
-        &finished
-            .iter()
-            .copied()
-            .filter(|t| t.state == "merged" || t.state == "closed_done")
-            .collect::<Vec<_>>(),
-        30,
-        "Nothing merged yet",
-    ));
-    h.push_str("</div>");
-    // keep the done-state pills out of the board but show the legend in the title only
-    let _ = state_pill;
+    if progress.is_empty() {
+        h.push_str(&format!(
+            "<div class=\"card\">{}</div>",
+            empty("list", "Nothing is being worked on right now.")
+        ));
+    } else {
+        h.push_str("<div class=\"card flush\">");
+        for t in progress.iter().take(12) {
+            h.push_str(&progress_row(t));
+        }
+        if progress.len() > 12 {
+            h.push_str(&format!(
+                "<div class=\"more\">and {} more \u{b7} <a href=\"/tickets?view=working\">See all</a></div>",
+                progress.len() - 12
+            ));
+        }
+        h.push_str("</div>");
+    }
+    h.push_str("</section>");
     h
 }
 

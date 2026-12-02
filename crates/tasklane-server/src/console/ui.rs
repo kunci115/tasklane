@@ -239,11 +239,12 @@ pub async fn render(
 ) -> Html<String> {
     let pool = st.orch.pool();
     let paused = st.orch.is_paused().await.unwrap_or(false);
-    let needs: i64 = sqlx::query_scalar(
+    let needs: i64 = sqlx::query_scalar(&format!(
         "SELECT count(*) FROM tickets t JOIN services s ON s.id = t.service_id
          WHERE NOT s.archived AND NOT (s.hidden OR s.external_id = ANY($1))
-           AND t.state IN ('awaiting_approval','failed')",
-    )
+           AND (CASE WHEN t.state = 'merged' AND t.remaining IS NOT NULL THEN 'merged_open' ELSE t.state END) IN {}",
+        super::dashboard::NEEDS_YOU
+    ))
     .bind(super::repos::hidden_repos())
     .fetch_one(pool)
     .await

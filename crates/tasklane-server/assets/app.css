@@ -184,6 +184,29 @@ td.nw,th.nw{white-space:nowrap}
 .attn .main-t{font-weight:550} .attn .sub{color:var(--muted);font:500 .78rem/1.4 var(--sans)}
 .attn .go{margin-left:auto}
 
+/* the overview: counts that link to lists, and rows that say what to do next */
+.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);overflow:hidden;margin-bottom:1.2rem}
+.tiles a{display:flex;align-items:baseline;gap:.5rem;padding:.7rem 1rem;border-left:1px solid var(--line);color:var(--ink);text-decoration:none;flex-wrap:wrap}
+.tiles a:first-child{border-left:0} .tiles a:hover{background:var(--hover);text-decoration:none}
+.tiles b{font:500 1.4rem/1 var(--mono);letter-spacing:-.02em}
+.tiles span{color:var(--muted);font-size:.82rem}
+.tiles .need b{color:var(--warn)} .tiles .bad b{color:var(--bad)}
+.sec+.sec{margin-top:1.4rem}
+.sec>h2{display:flex;align-items:baseline;gap:.5rem;margin-bottom:.5rem}
+.sec>h2 .c{font:500 .8rem/1 var(--mono);color:var(--faint)} .sec>h2 .note{font:400 .8rem/1 var(--sans);color:var(--faint)}
+.nrow{display:grid;grid-template-columns:14px minmax(0,1fr) auto auto;gap:.1rem .9rem;align-items:center;padding:.65rem .9rem;border-top:1px solid var(--line);color:var(--ink)}
+.nrow:first-child{border-top:0} .nrow:hover{background:var(--hover);text-decoration:none}
+.nrow .t{font-weight:550;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nrow .m{grid-column:2;color:var(--muted);font-size:.82rem;display:flex;gap:.2rem .7rem;flex-wrap:wrap;align-items:center}
+.nrow .age{color:var(--faint);font-size:.8rem;white-space:nowrap;grid-row:1 / span 2;grid-column:3}
+.nrow .go{grid-row:1 / span 2;grid-column:4}
+.dot.amber{background:var(--warn)} .dot.red{background:var(--bad)} .dot.idle{background:var(--faint)} .dot.hollow{background:none;border:1.5px solid var(--faint)}
+.lvl{font:500 .72rem/1.4 var(--mono);color:var(--muted);border:1px solid var(--line2);border-radius:4px;padding:0 .35rem;cursor:help}
+.lvl.hi{color:var(--warn);border-color:var(--warn-line);background:var(--warn-bg)}
+.card .more{padding:.55rem .9rem;border-top:1px solid var(--line);font-size:.82rem;color:var(--muted)}
+.banner{display:flex;gap:.6rem 1rem;align-items:center;flex-wrap:wrap;padding:.65rem .9rem;border-radius:var(--radius);border:1px solid var(--warn-line);background:var(--warn-bg);margin-bottom:1rem;font-size:.9rem}
+@media (max-width:700px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.tiles a:nth-child(3){border-left:0}.tiles a:nth-child(n+3){border-top:1px solid var(--line)}.nrow{grid-template-columns:14px minmax(0,1fr) auto}.nrow .age{display:none}.nrow .go{grid-column:3}}
+
 /* stepper */
 .stepper{display:flex;gap:0;align-items:center;margin:.3rem 0;overflow-x:auto;padding:.1rem 0 .2rem}
 .step{display:flex;align-items:center;gap:.5rem;color:var(--faint);font:500 .8rem/1 var(--sans);white-space:nowrap}
@@ -221,6 +244,22 @@ td.nw,th.nw{white-space:nowrap}
 .decide{position:relative;border:1px solid var(--warn-line);background:var(--warn-bg);border-radius:var(--radius);padding:1rem 1.2rem;margin-bottom:1rem}
 .decide .btns{display:flex;gap:.6rem;flex-wrap:wrap;margin-top:.7rem}
 .chip{display:inline-block;background:var(--panel);border:1px solid var(--line2);border-radius:5px;padding:.05rem .5rem;font:500 .76rem/1.5 var(--sans);margin:.12rem .25rem .12rem 0}
+.decide.bad{border-color:var(--bad-line);background:var(--bad-bg)}
+.decide.slim{padding:.7rem 1rem;margin:1rem 0 0}
+.decide .sum{margin:.3rem 0 .2rem;font-weight:550}
+.decide .risk{margin:0 0 .4rem;color:var(--muted);font-size:.9rem}
+.decide .gate{color:var(--muted);font-size:.82rem}
+.gloss{margin-top:.6rem;font-size:.84rem;border:0;background:none}
+.gloss>summary{cursor:pointer;color:var(--accent);display:inline-block}
+.gloss dl{margin:.5rem 0 0;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.3rem 1rem}
+.gloss dt{color:var(--ink);font-weight:550} .gloss dd{margin:0;color:var(--muted)}
+/* secondary controls of a ticket: closed until they are wanted */
+.fold{border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);margin:1rem 0 0}
+.fold>summary{cursor:pointer;padding:.65rem 1rem;font-weight:550;display:flex;align-items:center;gap:.5rem}
+.fold>summary:before{content:"";width:.4rem;height:.4rem;border-right:2px solid var(--faint);border-bottom:2px solid var(--faint);transform:rotate(-45deg);transition:transform .12s}
+.fold[open]>summary:before{transform:rotate(45deg)}
+.fold>.in{padding:0 1rem 1rem}
+.fold>.in>p:first-child{margin-top:0}
 .kv{display:grid;grid-template-columns:9rem minmax(0,1fr);gap:.5rem 1rem;font-size:.9rem} .kv dt{color:var(--faint);font:500 .82rem/1.7 var(--sans)} .kv dd{margin:0;word-break:break-word}
 
 /* setup checklist */

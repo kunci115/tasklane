@@ -25,6 +25,20 @@
     var s = e.target.closest("[data-submit-on-change]");
     if (s && s.form) s.form.submit();
   });
+  // Approve of a change that needs care turns on once the end of the change has been on screen. Without this file the
+  // button works at once, so a page is never stuck.
+  document.querySelectorAll("[data-gate]").forEach(function (btn) {
+    var end = document.getElementById(btn.getAttribute("data-gate"));
+    var hint = document.querySelector("[data-gate-hint]");
+    if (!end || !("IntersectionObserver" in window)) return;
+    btn.disabled = true; if (hint) hint.hidden = false;
+    var io = new IntersectionObserver(function (es) {
+      if (es.some(function (e) { return e.isIntersecting; })) {
+        btn.disabled = false; if (hint) hint.textContent = "You have seen the whole change."; io.disconnect();
+      }
+    });
+    io.observe(end);
+  });
   // double submit guard: a form posts once
   document.addEventListener("submit", function (e) {
     var f = e.target;

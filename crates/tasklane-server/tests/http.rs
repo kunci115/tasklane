@@ -1297,7 +1297,7 @@ async fn the_overview_shows_what_needs_you_and_a_board_and_its_live_part_needs_a
     assert_eq!(st, StatusCode::OK);
     assert!(
         page.contains("Needs you")
-            && page.contains("Pipeline")
+            && page.contains("In progress")
             && page.contains("data-live=\"/fragments/overview\"")
     );
     assert!(
@@ -1318,6 +1318,95 @@ async fn the_overview_shows_what_needs_you_and_a_board_and_its_live_part_needs_a
         !frag.contains("<html") && frag.contains("Fix the footer"),
         "a fragment, not a page"
     );
+}
+
+#[tokio::test]
+async fn the_needs_you_list_puts_the_riskiest_first_and_names_the_next_step() {
+    let Some(e) = env().await else { return };
+    let small = seed_ticket(&e, "1", "Small old thing", "awaiting_approval", 1).await;
+    seed_ticket(&e, "2", "Risky new thing", "awaiting_approval", 3).await;
+    seed_ticket(&e, "3", "Asked a question", "needs_info", 1).await;
+    seed_ticket(&e, "4", "Gone wrong", "failed", 2).await;
+    // the small one has waited longest, but the risk comes first; a change with a diff says "change", not "plan"
+    sqlx::query("UPDATE tickets SET updated_at = now() - interval '2 days' WHERE id = $1")
+        .bind(small)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tickets SET diff_text = 'diff --git a/x b/x' WHERE id = $1")
+        .bind(small)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, frag) = send(&e.app, get("/fragments/overview", Some(e.cookie.clone()))).await;
+    let at = |s: &str| frag.find(s).unwrap_or_else(|| panic!("{s} not in {frag}"));
+    assert!(at("Risky new thing") < at("Gone wrong"), "{frag}");
+    assert!(at("Gone wrong") < at("Small old thing"), "{frag}");
+    assert!(frag.contains("Review plan") && frag.contains("Review change"));
+    assert!(frag.contains("Answer") && frag.contains("See why"));
+    assert!(
+        frag.contains("Needs you <span class=\"c\">4</span>"),
+        "{frag}"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_ticket_on_the_overview_says_why_it_waits() {
+    let Some(e) = env().await else { return };
+    let t = seed_ticket(&e, "5", "Waits for memory", "queued", 1).await;
+    sqlx::query("UPDATE tickets SET wait_reason = 'only 900 MB of <memory>' WHERE id = $1")
+        .bind(t)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, frag) = send(&e.app, get("/fragments/overview", Some(e.cookie.clone()))).await;
+    assert!(
+        frag.contains("Queued: only 900 MB of &lt;memory&gt;. It starts on its own."),
+        "{frag}"
+    );
+}
+
+#[tokio::test]
+async fn a_change_that_needs_care_is_read_before_the_button_turns_on_and_a_small_one_is_not() {
+    let Some(e) = env().await else { return };
+    let risky = seed_ticket(&e, "6", "Alter the table", "awaiting_approval", 2).await;
+    let small = seed_ticket(&e, "7", "Fix a typo", "awaiting_approval", 1).await;
+    for (id, hash) in [(risky, "hash-risky-0001"), (small, "hash-small-0001")] {
+        sqlx::query("UPDATE tickets SET plan_hash = $2, plan_text = E'Do it.\\nRisk: a lock while it runs.', diff_text = E'diff --git a/a b/a\\n--- a/a\\n+++ b/a\\n@@ -1 +1,2 @@\\n-old\\n+new\\n+more\\n' WHERE id = $1")
+            .bind(id)
+            .bind(hash)
+            .execute(&e.pool)
+            .await
+            .unwrap();
+    }
+    let (_, _, page) = send(
+        &e.app,
+        get(&format!("/tickets/{risky}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(
+        page.contains("data-gate=\"change-end\"") && page.contains("id=\"change-end\""),
+        "{page}"
+    );
+    assert!(
+        page.contains("1 file, <span class=\"add-n\">+2</span>"),
+        "{page}"
+    );
+    assert!(page.contains("Risk: a lock while it runs."), "{page}");
+    assert!(
+        page.contains("You have read the change."),
+        "a second button after the change"
+    );
+    let (_, _, page) = send(
+        &e.app,
+        get(&format!("/tickets/{small}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(
+        !page.contains("data-gate") && !page.contains("change-end"),
+        "{page}"
+    );
+    assert!(page.contains("Approve"));
 }
 
 #[tokio::test]
@@ -3605,7 +3694,7 @@ async fn metrics_say_how_long_the_oldest_job_a_worker_could_take_has_waited_and_
 }
 
 #[tokio::test]
-async fn a_pipeline_column_scrolls_inside_and_links_to_the_rest_when_it_is_long() {
+async fn the_in_progress_list_stops_at_twelve_and_links_to_the_rest() {
     let Some(e) = env().await else { return };
     for i in 0..43 {
         seed_ticket(
@@ -3618,12 +3707,17 @@ async fn a_pipeline_column_scrolls_inside_and_links_to_the_rest_when_it_is_long(
         .await;
     }
     let (_, _, page) = send(&e.app, get("/", Some(e.cookie.clone()))).await;
-    assert!(page.contains("class=\"cards\""), "{page}");
-    // newest first: the 40 newest are listed, the 3 oldest are behind the link
-    assert!(page.contains(">Waiting 42<"), "{page}");
-    assert!(!page.contains(">Waiting 0<"), "{page}");
-    assert!(page.contains("+3 more, see all tickets"), "{page}");
-    assert!(page.contains("href=\"/tickets\""), "{page}");
+    // newest first: the 12 newest are listed, the rest are behind the link
+    assert!(
+        page.contains(">Waiting 42<") && page.contains(">Waiting 31<"),
+        "{page}"
+    );
+    assert!(
+        !page.contains(">Waiting 30<") && !page.contains(">Waiting 0<"),
+        "{page}"
+    );
+    assert!(page.contains("and 31 more"), "{page}");
+    assert!(page.contains("href=\"/tickets?view=working\""), "{page}");
 }
 
 #[tokio::test]

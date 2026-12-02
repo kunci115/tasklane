@@ -1009,6 +1009,60 @@ async fn steward_box(st: &AppState, ticket_id: i64) -> String {
     }
 }
 
+/// What a diff touches: files, added lines, removed lines. The `+++` and `---` lines of a file header are not counted
+/// (a removed line that starts with `--` is). Cost: one pass over the text, O(n).
+fn diff_stats(diff: &str) -> (usize, usize, usize) {
+    let (mut files, mut add, mut del, mut header) = (0, 0, 0, false);
+    for l in diff.lines() {
+        if l.starts_with("diff --git ") {
+            files += 1;
+            header = true;
+        } else if l.starts_with("@@") {
+            header = false;
+        } else if header {
+            continue;
+        } else if l.starts_with('+') {
+            add += 1;
+        } else if l.starts_with('-') {
+            del += 1;
+        }
+    }
+    (files, add, del)
+}
+
+/// The line of a plan that names its risk, if the planner wrote one ("Risk: ..."). Cost: O(n).
+fn risk_line(plan: &str) -> Option<&str> {
+    plan.lines()
+        .map(str::trim)
+        .find(|l| l.len() > 5 && l[..5].eq_ignore_ascii_case("risk:"))
+}
+
+/// A card made by one of the functions below, as a section that is closed until opened (or open when `open`). A card
+/// that does not have the expected shape, or is empty, is returned as it was. Cost: O(len).
+fn fold(card: String, open: bool) -> String {
+    const HEAD: &str = "<div class=\"card\" style=\"margin:1rem 0\"><h2>";
+    let Some(rest) = card.strip_prefix(HEAD) else {
+        return card;
+    };
+    let Some((title, body)) = rest.split_once("</h2>") else {
+        return card;
+    };
+    let Some(body) = body.trim_end().strip_suffix("</div>") else {
+        return card;
+    };
+    format!(
+        "<details class=\"fold\"{}><summary>{title}</summary><div class=\"in\">{body}</div></details>",
+        if open { " open" } else { "" }
+    )
+}
+
+/// What the words of a decision mean, for a person who has not met them. Static text.
+const GLOSSARY: &str = "<details class=\"gloss\"><summary>What do these terms mean?</summary><dl>\
+<dt>Level 2 and 3</dt><dd>The change touches something sensitive, so a person approves it. Level 3 is for the owner only.</dd>\
+<dt>Database migration</dt><dd>The change alters the structure of a database. It is hard to undo once it has run in production.</dd>\
+<dt>Protected path</dt><dd>A folder or file the agent may not change without your approval.</dd>\
+<dt>The exact change</dt><dd>You approve this diff. If the agent changes it, you are asked again.</dd></dl></details>";
+
 pub async fn detail(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1092,6 +1146,8 @@ pub async fn detail(
         ask_part(&st, id, &d.state, &sess.csrf).await
     ));
     // decision
+    let mut gated = false;
+    let mut decide_again = String::new();
     if d.state == "awaiting_approval" {
         if let Some(h) = &d.plan_hash {
             let is_diff = d.diff.is_some();
@@ -1100,22 +1156,56 @@ pub async fn detail(
             } else {
                 "this plan"
             };
+            let no_reasons = d.reasons.as_array().map(|a| a.is_empty()).unwrap_or(true);
+            // A change that needs care is read before it is approved: the button turns on once the end of the change has
+            // been on screen. The script does that; without it the button works at once.
+            gated = is_diff && (d.level.is_some_and(|l| l >= 2) || !no_reasons);
+            let summary = match &d.diff {
+                Some(df) => {
+                    let (files, add, del) = diff_stats(df);
+                    format!(
+                        "<p class=\"sum\">{files} file{}, <span class=\"add-n\">+{add}</span> <span class=\"del-n\">\u{2212}{del}</span></p>",
+                        if files == 1 { "" } else { "s" }
+                    )
+                }
+                None => "<p class=\"sum\">A plan. No code has been written yet.</p>".to_string(),
+            };
+            let risk = d
+                .plan
+                .as_deref()
+                .and_then(risk_line)
+                .map(|r| format!("<p class=\"risk\">{}</p>", esc(r)))
+                .unwrap_or_default();
             let steward = steward_box(&st, id).await;
+            let form = |first: bool| {
+                format!(
+                    "<form method=\"post\" action=\"/tickets/{id}/decide\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"plan_hash\" value=\"{}\">\
+<div class=\"btns\"><button class=\"btn ok\" name=\"decision\" value=\"approve\"{}>{} Approve</button><button class=\"btn danger\" name=\"decision\" value=\"reject\" data-confirm=\"Reject this ticket? It will be closed.\">{} Reject</button>{}</div></form>",
+                    sess.csrf,
+                    esc(h),
+                    if first && gated { " data-gate=\"change-end\"" } else { "" },
+                    icon("check"),
+                    icon("x"),
+                    if first && gated { "<span class=\"gate\" data-gate-hint hidden>Read the change below to turn Approve on.</span>" } else { "" }
+                )
+            };
             b.push_str(&format!(
-                "<div class=\"decide\"><h2 style=\"margin:0 0 .3rem\">{} Your decision</h2>\
-<p style=\"margin:.2rem 0\">Approving applies to <strong>{what}</strong>{}. If it changes, you will be asked again.</p>{}{steward}\
-<form method=\"post\" action=\"/tickets/{id}/decide\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"plan_hash\" value=\"{}\">\
-<div class=\"btns\"><button class=\"btn ok\" name=\"decision\" value=\"approve\">{} Approve</button><button class=\"btn danger\" name=\"decision\" value=\"reject\" data-confirm=\"Reject this ticket? It will be closed.\">{} Reject</button></div></form>\
-<p class=\"hint\" style=\"margin-bottom:0\">Reference <span class=\"mono\">{}</span></p></div>",
+                "<div class=\"decide\"><h2 style=\"margin:0 0 .3rem\">{} Approve {}?</h2>{summary}{risk}\
+<p style=\"margin:.2rem 0\">Approving applies to <strong>{what}</strong>{}. If it changes, you will be asked again.</p>{}{steward}{}\
+<p class=\"hint\" style=\"margin-bottom:0\">Reference <span class=\"mono\">{}</span></p>{GLOSSARY}</div>",
                 icon("shield"),
+                if is_diff { "this change" } else { "this plan" },
                 if d.level == Some(3) { " (level 3: owner only)" } else { "" },
-                if d.reasons.as_array().map(|a| a.is_empty()).unwrap_or(true) { String::new() } else { format!("<p style=\"margin:.3rem 0\">Why a person is needed: {}</p>", chips_of(&d.reasons)) },
-                sess.csrf,
-                esc(h),
-                icon("check"),
-                icon("x"),
+                if no_reasons { String::new() } else { format!("<p style=\"margin:.3rem 0\">Why a person is needed: {}</p>", chips_of(&d.reasons)) },
+                form(true),
                 esc(&h[..12.min(h.len())])
             ));
+            if gated {
+                decide_again = format!(
+                    "<div class=\"decide slim\"><p class=\"small\" style=\"margin:0 0 .4rem\"><strong>You have read the change.</strong> Approve it?</p>{}</div>",
+                    form(false)
+                );
+            }
         }
     }
     if d.state == "duplicate_proposed" {
@@ -1143,7 +1233,7 @@ pub async fn detail(
         ));
     } else if d.state == "failed" {
         b.push_str(&format!(
-            "<div class=\"decide\" style=\"border-color:var(--bad);background:linear-gradient(0deg,var(--panel),var(--bad-bg))\"><h2 style=\"margin:0 0 .3rem\">{} This ticket stopped</h2><p style=\"margin:.2rem 0\">{}</p>\
+            "<div class=\"decide bad\"><h2 style=\"margin:0 0 .3rem\">{} This ticket stopped</h2><p style=\"margin:.2rem 0\">{}</p>\
 <form method=\"post\" action=\"/tickets/{id}/retry\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><div class=\"btns\"><button class=\"btn primary\" name=\"action\" value=\"retry\">{} Try again</button><button class=\"btn danger\" name=\"action\" value=\"close\" data-confirm=\"Close this ticket for good?\">Close it</button></div></form></div>",
             icon("alert"),
             esc(d.err.as_deref().unwrap_or("No reason was recorded.")),
@@ -1167,20 +1257,34 @@ pub async fn detail(
         d.state.as_str(),
         "merged" | "closed_done" | "closed_rejected" | "closed_stale" | "closed_duplicate"
     );
+    // The secondary controls come after the plan and the change, each folded. The log is open while a run goes on and
+    // the delivery card is open once there is something to release.
+    let mut folds = String::new();
     if !closed
         || tokio::fs::try_exists(live_log_path(&st, id))
             .await
             .unwrap_or(false)
     {
-        b.push_str(&format!(
-            "<div class=\"card\" style=\"margin-bottom:1rem\"><h2>Live agent log</h2><div class=\"livelog\" data-live=\"/tickets/{id}/live\" data-every=\"2000\" data-now></div></div>"
+        let open = matches!(d.state.as_str(), "developing" | "rescoring" | "reviewing");
+        folds.push_str(&format!(
+            "<details class=\"fold\"{}><summary>Live agent log</summary><div class=\"in\"><div class=\"livelog\" data-live=\"/tickets/{id}/live\" data-every=\"2000\" data-now></div></div></details>",
+            if open { " open" } else { "" }
         ));
     }
     if !closed {
-        b.push_str(&order_card(&st, id, &sess.csrf, &sess.role).await);
-        b.push_str(&message_card(&st, id, &d.state, &sess.csrf).await);
+        folds.push_str(&fold(
+            order_card(&st, id, &sess.csrf, &sess.role).await,
+            false,
+        ));
+        folds.push_str(&fold(
+            message_card(&st, id, &d.state, &sess.csrf).await,
+            false,
+        ));
     }
-    b.push_str(&delivery_card(&st, id, &d.state, &d.service, &source, &sess.csrf).await);
+    folds.push_str(&fold(
+        delivery_card(&st, id, &d.state, &d.service, &source, &sess.csrf).await,
+        matches!(d.state.as_str(), "merged" | "merge_ready"),
+    ));
     // layout
     b.push_str("<div class=\"grid g21\"><div>");
     if let Some(plan) = &d.plan {
@@ -1206,6 +1310,11 @@ pub async fn detail(
             )
         ));
     }
+    if gated {
+        b.push_str("<div id=\"change-end\" aria-hidden=\"true\"></div>");
+        b.push_str(&decide_again);
+    }
+    b.push_str(&folds);
     b.push_str(&format!("</div><div><div data-live=\"/fragments/ticket/{id}?part=timeline\" data-every=\"4000\">{}</div>", timeline_part(&st, id, &d).await));
     b.push_str(&format!(
         "<div class=\"card\" style=\"margin-top:1rem\"><h2>Details</h2><dl class=\"kv\"><dt>Repository</dt><dd>{}</dd><dt>Issue</dt><dd>#{}</dd><dt>Opened</dt><dd>{}</dd><dt>Reported by</dt><dd>{}</dd><dt>Branch</dt><dd class=\"mono\">{}</dd><dt>Attempts</dt><dd>{} development, {} CI</dd><dt>Model tokens</dt><dd>{}</dd><dt>Model</dt><dd>{}</dd></dl></div>",
@@ -1976,6 +2085,38 @@ mod tests {
     #[test]
     fn something_that_is_not_a_diff_renders_to_nothing_so_the_page_can_fall_back() {
         assert_eq!(render_diff("+ new line"), "");
+    }
+
+    #[test]
+    fn a_diff_is_counted_without_its_headers() {
+        let diff = "diff --git a/x.sql b/x.sql\nnew file mode 100644\n--- /dev/null\n+++ b/x.sql\n@@ -0,0 +1,2 @@\n+one\n+two\ndiff --git a/y.py b/y.py\n--- a/y.py\n+++ b/y.py\n@@ -1,2 +1,2 @@\n--- a comment line that was removed\n+new\n context\n";
+        assert_eq!(diff_stats(diff), (2, 3, 1));
+        assert_eq!(diff_stats("not a diff"), (0, 0, 0));
+    }
+
+    #[test]
+    fn the_risk_of_a_plan_is_the_line_that_says_so() {
+        assert_eq!(
+            risk_line("Steps:\n1. a\n\n  Risk: a lock on 4 M rows.\nmore"),
+            Some("Risk: a lock on 4 M rows.")
+        );
+        assert_eq!(risk_line("risk: lower case"), Some("risk: lower case"));
+        assert_eq!(risk_line("No such line. Risky business."), None);
+        assert_eq!(risk_line("risk:"), None);
+    }
+
+    #[test]
+    fn a_card_is_folded_by_its_heading_and_anything_else_is_left_alone() {
+        let card =
+            "<div class=\"card\" style=\"margin:1rem 0\"><h2>Where it goes</h2><p>x</p></div>"
+                .to_string();
+        assert_eq!(
+            fold(card.clone(), false),
+            "<details class=\"fold\"><summary>Where it goes</summary><div class=\"in\"><p>x</p></div></details>"
+        );
+        assert!(fold(card, true).contains("<details class=\"fold\" open>"));
+        assert_eq!(fold(String::new(), false), "");
+        assert_eq!(fold("<p>other</p>".into(), false), "<p>other</p>");
     }
 
     #[test]
