@@ -208,6 +208,7 @@ td.nw,th.nw{white-space:nowrap}
 .card .more{padding:.55rem .9rem;border-top:1px solid var(--line);font-size:.82rem;color:var(--muted)}
 .health{display:flex;gap:.3rem 1.2rem;flex-wrap:wrap;align-items:center;padding:.5rem .9rem;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);margin:-.4rem 0 1.2rem;font-size:.82rem;color:var(--muted)}
 .health .i{display:inline-flex;align-items:center;gap:.45rem}
+.since{color:var(--muted);font-size:.86rem;margin:-.9rem 0 1.1rem}
 .health a:first-of-type{margin-left:auto} .health a+a{margin-left:.2rem}
 .banner{display:flex;gap:.6rem 1rem;align-items:center;flex-wrap:wrap;padding:.65rem .9rem;border-radius:var(--radius);border:1px solid var(--warn-line);background:var(--warn-bg);margin-bottom:1rem;font-size:.9rem}
 @media (max-width:700px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.tiles a:nth-child(3){border-left:0}.tiles a:nth-child(n+3){border-top:1px solid var(--line)}.nrow{grid-template-columns:14px minmax(0,1fr) auto}.nrow .age{display:none}.nrow .go{grid-column:3}}

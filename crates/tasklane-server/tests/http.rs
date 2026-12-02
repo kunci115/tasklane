@@ -1409,6 +1409,48 @@ async fn the_overview_says_why_nothing_seems_to_happen() {
 }
 
 #[tokio::test]
+async fn the_overview_says_what_changed_since_the_person_last_looked() {
+    let Some(e) = env().await else { return };
+    // the first visit has nothing to compare with
+    let (_, _, first) = send(&e.app, get("/", Some(e.cookie.clone()))).await;
+    assert!(!first.contains("Since you last looked"), "{first}");
+    seed_ticket(&e, "40", "Merged while away", "merged", 1).await;
+    seed_ticket(&e, "41", "Needs a look", "awaiting_approval", 2).await;
+    // the last visit ended three hours ago
+    sqlx::query("INSERT INTO sync_state (key, value) VALUES ('seen_touch:console:admin', (extract(epoch FROM now())::bigint - 10800)::text) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, back) = send(&e.app, get("/", Some(e.cookie.clone()))).await;
+    assert!(
+        back.contains(
+            "Since you last looked, 3 h ago: 1 merged, 2 new tickets, 1 now waiting for you."
+        ),
+        "{back}"
+    );
+    // a reload during the same visit keeps the same baseline
+    let (_, _, again) = send(&e.app, get("/", Some(e.cookie.clone()))).await;
+    assert!(
+        again.contains("Since you last looked, 3 h ago: 1 merged"),
+        "{again}"
+    );
+    // and a quiet away time says so
+    sqlx::query("DELETE FROM tickets")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sync_state SET value = (extract(epoch FROM now())::bigint - 7200)::text WHERE key = 'seen_touch:console:admin'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (_, _, quiet) = send(&e.app, get("/", Some(e.cookie.clone()))).await;
+    assert!(
+        quiet.contains("Since you last looked, 2 h ago: nothing changed."),
+        "{quiet}"
+    );
+}
+
+#[tokio::test]
 async fn the_sidebar_has_four_groups_and_the_chat_groups_live_under_connections() {
     let Some(e) = env().await else { return };
     let (_, _, page) = send(&e.app, get("/", Some(e.cookie.clone()))).await;

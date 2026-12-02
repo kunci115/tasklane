@@ -1,6 +1,8 @@
 //! The overview: what needs you (riskiest first), what is moving, and the counts that link to the lists.
 
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -124,6 +126,138 @@ async fn load(st: &AppState) -> Vec<T> {
         has_diff: r.get("has_diff"),
     })
     .collect()
+}
+
+/// The free space in GB from the output of `df -Pk <dir>` (the fourth column of the last line). Cost: O(len).
+fn df_free_gb(df: &str) -> Option<u64> {
+    let kb: u64 = df.lines().last()?.split_whitespace().nth(3)?.parse().ok()?;
+    Some(kb / 1024 / 1024)
+}
+
+/// The last reading of the free space, so the page does not ask the system on every refresh.
+static DISK: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
+
+/// Free GB on the disk that holds tasklane's data, read at most every 30 seconds. `None` when it cannot be read.
+/// Cost: one `df` per half minute for the whole process.
+async fn disk_free_gb(dir: PathBuf) -> Option<u64> {
+    if let Some((at, v)) = *DISK.lock().ok()? {
+        if at.elapsed() < Duration::from_secs(30) {
+            return v;
+        }
+    }
+    let v = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("df")
+            .arg("-Pk")
+            .arg(&dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| df_free_gb(&String::from_utf8_lossy(&o.stdout)))
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Ok(mut g) = DISK.lock() {
+        *g = Some((Instant::now(), v));
+    }
+    v
+}
+
+/// The strip's words for the free space, marked when it is below the limit development waits for. Cost: O(1).
+fn disk_item(free_gb: Option<u64>, min_gb: u64) -> String {
+    match free_gb {
+        Some(gb) => format!(
+            "<span class=\"i\"><span class=\"dot{}\"></span>Disk {gb} GB free</span>",
+            if min_gb > 0 && gb < min_gb {
+                " amber"
+            } else {
+                ""
+            }
+        ),
+        None => String::new(),
+    }
+}
+
+/// What changed since the person last looked. A visit ends when half an hour passes without a page load; the
+/// baseline is the end of the previous visit and stays the same while the visit goes on. The first visit has none.
+/// Cost: one read and two writes of `sync_state`, then one count over the tickets changed since.
+async fn since_line(st: &AppState, who: &str) -> String {
+    let pool = st.orch.pool();
+    let (touch_key, since_key) = (format!("seen_touch:{who}"), format!("seen_since:{who}"));
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM sync_state WHERE key = $1 OR key = $2")
+            .bind(&touch_key)
+            .bind(&since_key)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+    let read = |k: &str| {
+        rows.iter()
+            .find(|r| r.0 == k)
+            .and_then(|r| r.1.parse::<i64>().ok())
+    };
+    let (touch, stored) = (read(&touch_key), read(&since_key));
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM now())::bigint")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+    let baseline = match touch {
+        None => None,
+        Some(t) if now - t > 1800 => Some(t),
+        Some(_) => stored,
+    };
+    let upsert = "INSERT INTO sync_state (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = now()";
+    let _ = sqlx::query(upsert)
+        .bind(&touch_key)
+        .bind(now.to_string())
+        .execute(pool)
+        .await;
+    let Some(since) = baseline else {
+        return String::new();
+    };
+    if stored != Some(since) {
+        let _ = sqlx::query(upsert)
+            .bind(&since_key)
+            .bind(since.to_string())
+            .execute(pool)
+            .await;
+    }
+    let (merged, created, asked, stopped): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE t.state = 'merged'),
+                count(*) FILTER (WHERE t.created_at > to_timestamp($1)),
+                count(*) FILTER (WHERE t.state IN ('awaiting_approval', 'needs_info', 'duplicate_proposed')),
+                count(*) FILTER (WHERE t.state = 'failed')
+         FROM tickets t JOIN services s ON s.id = t.service_id
+         WHERE t.updated_at > to_timestamp($1) AND NOT s.archived AND NOT (s.hidden OR s.external_id = ANY($2))",
+    )
+    .bind(since as f64)
+    .bind(super::repos::hidden_repos())
+    .fetch_one(pool)
+    .await
+    .unwrap_or((0, 0, 0, 0));
+    let plural = |n: i64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut parts = Vec::new();
+    if merged > 0 {
+        parts.push(format!("{merged} merged"));
+    }
+    if created > 0 {
+        parts.push(plural(created, "new ticket", "new tickets"));
+    }
+    if asked > 0 {
+        parts.push(format!("{asked} now waiting for you"));
+    }
+    if stopped > 0 {
+        parts.push(format!("{stopped} stopped"));
+    }
+    format!(
+        "<p class=\"since\">Since you last looked, {}: {}.</p>",
+        ago(now - since),
+        if parts.is_empty() {
+            "nothing changed".to_string()
+        } else {
+            parts.join(", ")
+        }
+    )
 }
 
 /// A length of time in words, for "the oldest has waited ...". Cost: O(1).
@@ -256,9 +390,14 @@ pub async fn live(st: &AppState, owner: bool) -> String {
         progress.len(),
         if failed > 0 { "bad" } else { "" }
     ));
-    // how the machinery is doing: is it running, is anything stuck in the queue, when did something last finish
+    // how the machinery is doing: is it running, is anything stuck in the queue, when did something last finish,
+    // is there room on the disk
+    let disk = disk_item(
+        disk_free_gb(st.orch.config().data_dir.clone()).await,
+        st.orch.config().min_free_disk_gb,
+    );
     h.push_str(&format!(
-        "<div class=\"health\" aria-label=\"System health\"><span class=\"i\"><span class=\"dot{}\"></span>{}</span><span class=\"i\">{}</span><span class=\"i\">{}</span>{}</div>",
+        "<div class=\"health\" aria-label=\"System health\"><span class=\"i\"><span class=\"dot{}\"></span>{}</span><span class=\"i\">{}</span><span class=\"i\">{}</span>{disk}{}</div>",
         if paused { " paused" } else { "" },
         if paused { "Paused" } else { "Running" },
         if jobs_waiting == 0 {
@@ -347,6 +486,7 @@ pub async fn home(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
         "<span class=\"live-dot\"></span>Live. This page updates by itself.",
         "<a class=\"btn\" href=\"/tickets\">Open tickets</a>",
     );
+    b.push_str(&since_line(&st, &format!("{}:{}", sess.channel, sess.reference)).await);
     if !setup.complete() {
         b.push_str(&format!(
             "<div class=\"card\" style=\"margin-bottom:1rem\"><h2>Getting started <span class=\"muted\" style=\"font-weight:400\">({} of {} done)</span></h2>{}</div>",
@@ -370,4 +510,31 @@ pub async fn overview_fragment(State(st): State<Arc<AppState>>, headers: HeaderM
         Err(r) => return r,
     };
     Html(live(&st, sess.role == "owner").await).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_free_space_is_read_from_the_fourth_column_of_df() {
+        let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/mapper/x 512000000 405000000 81920000 84% /\n";
+        assert_eq!(df_free_gb(df), Some(78));
+        assert_eq!(df_free_gb("nonsense"), None);
+        assert_eq!(df_free_gb(""), None);
+    }
+
+    #[test]
+    fn the_disk_is_marked_only_below_the_limit() {
+        assert!(
+            disk_item(Some(13), 20).contains("dot amber")
+                && disk_item(Some(13), 20).contains("Disk 13 GB free")
+        );
+        assert!(!disk_item(Some(61), 20).contains("amber"));
+        assert!(
+            !disk_item(Some(1), 0).contains("amber"),
+            "a limit of 0 is off"
+        );
+        assert_eq!(disk_item(None, 20), "");
+    }
 }
