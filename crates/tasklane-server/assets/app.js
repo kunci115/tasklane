@@ -39,6 +39,13 @@
     });
     io.observe(end);
   });
+  // a box that sends its form on Enter (Shift and Enter make a new line); a phone's Enter stays a new line
+  document.addEventListener("keydown", function (e) {
+    var box = e.target.closest && e.target.closest("[data-submit-on-enter]");
+    if (!box || e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+    if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) return;
+    if (box.form && box.value.trim() && box.form.requestSubmit) { e.preventDefault(); box.form.requestSubmit(); }
+  });
   // double submit guard: a form posts once
   document.addEventListener("submit", function (e) {
     var f = e.target;

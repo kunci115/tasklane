@@ -70,14 +70,27 @@ async fn start(st: &AppState, sess: &Session) -> Response {
             .await
             .into_response();
     }
+    // the repository of the last conversation is the one to ask about again
+    let last: Option<i64> = sqlx::query_scalar(
+        "SELECT service_id FROM conversations WHERE owner = $1 ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(who(sess))
+    .fetch_optional(st.orch.pool())
+    .await
+    .ok()
+    .flatten();
     let mut opts = String::new();
     for r in &repos {
         let id: i64 = r.get("id");
         let name: String = r.get("external_id");
-        opts.push_str(&format!("<option value=\"{id}\">{}</option>", esc(&name)));
+        opts.push_str(&format!(
+            "<option value=\"{id}\"{}>{}</option>",
+            if last == Some(id) { " selected" } else { "" },
+            esc(&name)
+        ));
     }
     b.push_str(&format!(
-        "<div class=\"card\"><form method=\"post\" action=\"/ask/new\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><div class=\"row\"><div><label for=\"rp\">Repository</label><select id=\"rp\" name=\"repo\">{opts}</select></div><div class=\"row tight\"><button class=\"btn primary\">{} New conversation</button></div></div></form></div>",
+        "<div class=\"card\"><form method=\"post\" action=\"/ask/new\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><div class=\"row\"><div><label for=\"rp\">Repository</label><select id=\"rp\" name=\"repo\">{opts}</select></div></div><div class=\"field\" style=\"margin-top:.8rem\"><label for=\"fq\">Start with a question <span class=\"muted\" style=\"font-weight:400\">(optional)</span></label><textarea id=\"fq\" name=\"text\" rows=\"2\" maxlength=\"20000\" data-submit-on-enter placeholder=\"For example: how does the export work, and where would a CSV option go?\"></textarea><div class=\"hint\">Enter sends it. Shift and Enter make a new line. Leave it empty to start a blank conversation.</div></div><div class=\"row tight\"><button class=\"btn primary\">{} New conversation</button></div></form></div>",
         sess.csrf,
         icon("chat")
     ));
@@ -373,6 +386,9 @@ async fn conversation(
 pub struct NewIn {
     csrf: String,
     repo: i64,
+    /// A first question, so a conversation starts with the asking.
+    #[serde(default)]
+    text: String,
 }
 
 pub async fn new(
@@ -388,7 +404,16 @@ pub async fn new(
         return forbidden();
     }
     match st.orch.conv_start(f.repo, &who(&sess)).await {
-        Ok(id) => redirect(&format!("/ask?c={id}")),
+        Ok(id) => {
+            // The answer is written while the conversation page loads and streams into it. If it cannot start
+            // (a question that is too long, say) the person lands in an empty conversation and can ask again.
+            if !f.text.trim().is_empty() {
+                if let Err(e) = st.orch.conv_begin(id, &who(&sess), Some(&f.text)).await {
+                    eprintln!("ask: the first question did not start: {e}");
+                }
+            }
+            redirect(&format!("/ask?c={id}"))
+        }
         Err(_) => redirect("/ask"),
     }
 }
