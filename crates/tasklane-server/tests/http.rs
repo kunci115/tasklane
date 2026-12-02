@@ -7342,6 +7342,76 @@ async fn being_asked_about_risk_is_a_per_repository_choice_that_is_off_by_defaul
 }
 
 #[tokio::test]
+async fn a_conversation_can_start_with_its_first_question_and_the_last_repository_is_chosen_again()
+{
+    let Some(e) = env().await else { return };
+    let c = Some(e.cookie.clone());
+    let id: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let other: i64 =
+        sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/watched'")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    let (_, _, page) = send(&e.app, get("/ask", c.clone())).await;
+    assert!(
+        page.contains("name=\"text\"") && page.contains("data-submit-on-enter"),
+        "{page}"
+    );
+    assert!(
+        !page.contains(" selected"),
+        "no conversation yet: nothing is chosen"
+    );
+    // a conversation that begins with a question; an empty one still begins empty
+    let (st, h, _) = send(
+        &e.app,
+        form(
+            "/ask/new",
+            format!("csrf={}&repo={other}&text=How+does+export+work", e.csrf),
+            c.clone(),
+        ),
+    )
+    .await;
+    assert!(st.is_redirection());
+    let conv: i64 = sqlx::query_scalar("SELECT id FROM conversations ORDER BY id DESC LIMIT 1")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert!(h
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .ends_with(&format!("c={conv}")));
+    let (st, _, _) = send(
+        &e.app,
+        form(
+            "/ask/new",
+            format!("csrf={}&repo={id}&text=", e.csrf),
+            c.clone(),
+        ),
+    )
+    .await;
+    assert!(st.is_redirection());
+    let blank: i64 = sqlx::query_scalar("SELECT count(*) FROM conversations")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        blank, 2,
+        "an empty question still starts a blank conversation"
+    );
+    // the repository of the latest conversation is the one chosen on the start page
+    let (_, _, page) = send(&e.app, get("/ask", c.clone())).await;
+    assert!(
+        page.contains(&format!("<option value=\"{id}\" selected>")),
+        "{page}"
+    );
+}
+
+#[tokio::test]
 async fn asking_instead_of_assuming_is_a_per_repository_choice_that_is_off_by_default() {
     let Some(e) = env().await else { return };
     let id: i64 = sqlx::query_scalar("SELECT id FROM services WHERE external_id = 'org/repo'")
