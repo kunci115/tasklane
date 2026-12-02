@@ -96,10 +96,10 @@ Served by the daemon itself, responsive (laptop, tablet, phone), light and dark,
 
 | | |
 |---|---|
-| ![Overview: what needs a person, what is working, the pipeline](docs/screenshots/overview.png) | ![Approve a change](docs/screenshots/approve-a-change.png) |
-| **Overview:** what needs a person, what the agents are doing now, and the pipeline of every ticket. | **A decision:** the plan, the exact diff, why a person is needed, approve or reject. |
+| ![Overview: what needs a person, what is in progress, and how the machinery is doing](docs/screenshots/overview.png) | ![Approve a change](docs/screenshots/approve-a-change.png) |
+| **Overview:** what needs a person (the riskiest first), what is in progress, and counts that link to the lists. | **A decision:** the plan, the exact diff, why a person is needed, approve or reject. |
 | ![tasklane live 3D map of AI agents working on GitHub issues](docs/screenshots/live-map.png) | ![Office view: every AI agent at a desk, with a card saying what it is doing](docs/screenshots/office.png) |
-| **Live map, galaxy:** a 3D map you can turn and zoom. Agents on one tier, repositories on another; agents glow while they work. | **Live map, office:** every agent has a desk and sits down when it is given a task; its card says what it is doing this moment. |
+| **Live map, galaxy:** a 3D map you can turn and zoom. Agents on one tier, repositories on another; blue marks a run in progress, amber what waits for a person. | **Live map, office:** every agent has a desk and sits down when it is given a task; its card says what it is doing this moment. |
 | ![tasklane replay of agent activity](docs/screenshots/replay.png) | ![Ask the AI about a repository](docs/screenshots/ask.png) |
 | **Replay:** play back the last hours at up to 1200x. Idle time is skipped. | **Ask the AI:** a conversation per repository that streams its answer, can use the repository's tools, and can turn into an issue. |
 | ![Repositories](docs/screenshots/repositories.png) | ![Knowledge: notes, documents and tools for the agents, with an optional GBrain tool](docs/screenshots/knowledge.png) |
