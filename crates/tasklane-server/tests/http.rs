@@ -6131,6 +6131,43 @@ async fn the_merge_button_appears_only_for_an_approved_commit_in_a_switched_on_r
 }
 
 #[tokio::test]
+async fn the_map_takes_its_colours_from_the_page_and_offers_its_tickets_as_a_list() {
+    let Some(e) = env().await else { return };
+    let (_, _, js) = send(&e.app, get("/static/map.js", None)).await;
+    assert!(
+        js.contains("readPalette") && js.contains("stateColor"),
+        "the colours come from the tokens"
+    );
+    for neon in [
+        "#00e5ff",
+        "#ff2e93",
+        "#39ffb6",
+        "rgba(0,229,255",
+        "rgba(255,46,147",
+    ] {
+        assert!(!js.contains(neon), "{neon} is back in map.js");
+    }
+    let (_, _, page) = send(&e.app, get("/map", Some(e.cookie.clone()))).await;
+    assert!(
+        page.contains("id=\"maplist-ul\"") && page.contains("Open tickets as a list"),
+        "{page}"
+    );
+    // a ticket links to its place on the map, and the Overview links to the map
+    let t = seed_ticket(&e, "30", "On the map", "developing", 1).await;
+    let (_, _, ticket) = send(
+        &e.app,
+        get(&format!("/tickets/{t}"), Some(e.cookie.clone())),
+    )
+    .await;
+    assert!(
+        ticket.contains(&format!("href=\"/map?ticket={t}\"")) && ticket.contains("Show on map"),
+        "{ticket}"
+    );
+    let (_, _, frag) = send(&e.app, get("/fragments/overview", Some(e.cookie.clone()))).await;
+    assert!(frag.contains("href=\"/map\">Live map</a>"), "{frag}");
+}
+
+#[tokio::test]
 async fn the_live_map_ties_pull_requests_to_their_repository_ticket_and_review() {
     let Some(e) = env().await else { return };
     let tid = seed_ticket(&e, "7", "Ours", "ci_running", 1).await;

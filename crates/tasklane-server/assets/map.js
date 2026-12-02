@@ -12,17 +12,38 @@
   var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   var DPR = Math.min(window.devicePixelRatio || 1, 2), W = 0, H = 0;
 
+  // Colours come from the page's CSS tokens (readPalette), so the map follows the light and the dark theme.
+  var PAL = { dark: true, blend: "lighter", glowK: 1 };
   var AGENTS = [
-    { key: "triage", label: "Triage agent", color: "#00e5ff", letter: "T" },
-    { key: "develop", label: "Developer agent", color: "#ff8a3d", letter: "D" },
-    { key: "review", label: "Reviewer agent", color: "#b36bff", letter: "R" },
-    { key: "ci", label: "CI", color: "#39ffb6", letter: "C" },
-    { key: "runner", label: "PR and merge", color: "#4d7cff", letter: "P" },
-    { key: "you", label: "You (approvals)", color: "#ffb800", letter: "Y" }
+    { key: "triage", label: "Triage agent", letter: "T" },
+    { key: "develop", label: "Developer agent", letter: "D" },
+    { key: "review", label: "Reviewer agent", letter: "R" },
+    { key: "ci", label: "CI", letter: "C" },
+    { key: "runner", label: "PR and merge", letter: "P" },
+    { key: "you", label: "You (approvals)", letter: "Y" }
   ];
-  var STATE_COLOR = { new: "#38bdf8", needs_info: "#ffb800", duplicate_proposed: "#ffb800", triaged: "#38bdf8", awaiting_approval: "#ffb800",
-    queued: "#38bdf8", developing: "#ff8a3d", rescoring: "#ff8a3d", pr_open: "#38bdf8", ci_running: "#39ffb6", reviewing: "#b36bff",
-    merge_ready: "#39ffb6", merged: "#2ee6a8", failed: "#ff3b6b", stopped: "#ffb800" };
+  // What a colour means: blue = a run is going on, amber = waits for a person, red = failed, green = merged,
+  // grey = waits for the system. An agent is told apart by its letter and its name, not by a colour of its own.
+  var WORKING = { developing: 1, rescoring: 1, ci_running: 1, reviewing: 1 };
+  var PERSON = { needs_info: 1, duplicate_proposed: 1, awaiting_approval: 1, stopped: 1 };
+  function stateColor(s) { return s === "failed" ? PAL.bad : s === "merged" ? PAL.ok : PERSON[s] ? PAL.warn : WORKING[s] ? PAL.work : PAL.idle; }
+  function agentColor(def, live) { return def.key === "you" ? PAL.warn : (live ? PAL.work : PAL.agent); }
+  function classColor(c) { return c === "full" ? PAL.ok : c === "triage" ? PAL.work : c === "watch" ? PAL.idle : c === "people" ? PAL.warn : PAL.agent; }
+  function rgba(hex, a) { var n = parseInt(hex.slice(1), 16); return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")"; }
+  var DARK = { bg1: "#16181d", bg2: "#1c1f25", ink: "#e8eaee", muted: "#a6adb8", work: "#8ea6ff", idle: "#788190", warn: "#f0b44f", bad: "#ff8a80", ok: "#5cc58f", violet: "#b7a2ff" };
+  var focusId = (new URLSearchParams(location.search).get("ticket") || "").replace(/[^0-9]/g, "");
+  function readPalette() {
+    var cs = getComputedStyle(document.documentElement);
+    function tok(name, fallback) { var v = cs.getPropertyValue(name).trim(); return /^#[0-9a-fA-F]{6}$/.test(v) ? v : fallback; }
+    PAL.bg1 = tok("--bg", DARK.bg1); PAL.bg2 = tok("--panel", DARK.bg2); PAL.node = PAL.bg2; PAL.chip = PAL.bg2;
+    PAL.ink = tok("--ink", DARK.ink); PAL.muted = tok("--muted", DARK.muted); PAL.agent = PAL.muted; PAL.work = tok("--accent", DARK.work);
+    PAL.idle = tok("--faint", DARK.idle); PAL.warn = tok("--warn", DARK.warn); PAL.bad = tok("--bad", DARK.bad); PAL.ok = tok("--ok", DARK.ok); PAL.violet = tok("--violet", DARK.violet);
+    var n = parseInt(PAL.bg1.slice(1), 16), lum = (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
+    // additive light only works on a dark ground; on a light one the glow is quieter and drawn normally
+    PAL.dark = lum < 0.5; PAL.blend = PAL.dark ? "lighter" : "source-over"; PAL.glowK = PAL.dark ? 1 : 0.35;
+    PR_COLOR = { open: PAL.violet, reviewing: PAL.work, approve: PAL.ok, changes: PAL.warn, escalate: PAL.warn, failed: PAL.bad };
+    buildLegend();
+  }
   var STATE_LABEL = { new: "New", needs_info: "Waiting for the reporter", duplicate_proposed: "Possible duplicate", triaged: "Planned", awaiting_approval: "Needs you",
     queued: "Queued", developing: "Developing", rescoring: "Checking the change", pr_open: "Pull request opened", ci_running: "CI running", reviewing: "In review",
     merge_ready: "Ready to merge", merged: "Merged", failed: "Failed", stopped: "Stopped" };
@@ -74,7 +95,7 @@
   }
 
   var repos = {}, tickets = {}, agents = {}, pulses = [], busyNow = {}, paused = false, prs = {};
-  var PR_COLOR = { open: "#a78bfa", reviewing: "#00e5ff", approve: "#39ffb6", changes: "#ffb800", escalate: "#ff7ab6", failed: "#ff3b6b" };
+  var PR_COLOR = {};
   var PR_LABEL = { open: "open", reviewing: "being reviewed by the AI", approve: "AI: no changes needed", changes: "AI: changes asked", escalate: "AI: needs a person", failed: "AI review failed" };
   var core = { x: 0, y: 0, z: 40 };
   var mode = "live", replay = null, viewOff = false, rafId = 0;
@@ -105,14 +126,14 @@
   // Things of one class sit together on one tier: the agents on the upper tier (AI agents, automation,
   // people), the repositories on the lower tier (by how much tasklane may do in them).
   var AGENT_CLASSES = [
-    { name: "AGENTS · AI", color: "#00e5ff", keys: ["triage", "develop", "review"] },
-    { name: "AGENTS · AUTOMATION", color: "#39ffb6", keys: ["ci", "runner"] },
-    { name: "AGENTS · PEOPLE", color: "#ffb800", keys: ["you"] }
+    { name: "AI agents", cls: "ai", keys: ["triage", "develop", "review"] },
+    { name: "Automation", cls: "auto", keys: ["ci", "runner"] },
+    { name: "People", cls: "people", keys: ["you"] }
   ];
   var REPO_CLASSES = [
-    { name: "REPOS · FULL", color: "#39ffb6", modes: ["full"] },
-    { name: "REPOS · TRIAGE", color: "#00e5ff", modes: ["triage"] },
-    { name: "REPOS · WATCH ONLY", color: "#56677f", modes: ["watch"] }
+    { name: "Full mode", cls: "full", modes: ["full"] },
+    { name: "Triage mode", cls: "triage", modes: ["triage"] },
+    { name: "Watch only", cls: "watch", modes: ["watch"] }
   ];
   var tiers = { agents: { r: 340, z: 150, arcs: [] }, repos: { r: 190, z: -70, arcs: [] } };
   function placeRing(groups, r, z) {
@@ -124,7 +145,7 @@
       if (!g.items.length) return;
       var a0 = a;
       g.items.forEach(function (o) { o.x = Math.cos(a) * r; o.y = Math.sin(a) * r; o.z = z; a += step; });
-      arcs.push({ name: g.name, color: g.color, a0: a0 - step * 0.35, a1: a - step * 0.65 });
+      arcs.push({ name: g.name, cls: g.cls, a0: a0 - step * 0.35, a1: a - step * 0.65 });
       a += step; // an empty slot between classes
     });
     return arcs;
@@ -133,14 +154,14 @@
     var list = Object.keys(repos).map(function (k) { return repos[k]; });
     list.sort(function (p, q) { return String(p.name).localeCompare(String(q.name)); });
     var groups = REPO_CLASSES.map(function (c) {
-      return { name: c.name, color: c.color, items: list.filter(function (r) { return c.modes.indexOf(r.mode) >= 0 || (c.modes[0] === "watch" && ["full", "triage"].indexOf(r.mode) < 0); }) };
+      return { name: c.name, cls: c.cls, items: list.filter(function (r) { return c.modes.indexOf(r.mode) >= 0 || (c.modes[0] === "watch" && ["full", "triage"].indexOf(r.mode) < 0); }) };
     });
     var slots = list.length + groups.filter(function (g) { return g.items.length; }).length;
     tiers.repos.r = Math.max(170, slots * 46 / (Math.PI * 2));
     tiers.agents.r = Math.max(340, tiers.repos.r + 170);
     tiers.repos.arcs = placeRing(groups, tiers.repos.r, tiers.repos.z);
     var ag = AGENT_CLASSES.map(function (c) {
-      return { name: c.name, color: c.color, items: c.keys.map(function (k) {
+      return { name: c.name, cls: c.cls, items: c.keys.map(function (k) {
         var def = AGENTS.filter(function (d) { return d.key === k; })[0];
         return agents[k] || (agents[k] = { def: def, busy: 0, x: 0, y: 0, z: 0 });
       }) };
@@ -175,14 +196,14 @@
       if (!o) { var r = repos[x.repo] || { x: 0, y: 0, z: 0 }; o = prs[x.key] = { key: x.key, x: r.x, y: r.y, z: r.z, tx: r.x, ty: r.y, tz: r.z, alpha: 0, seed: hash(x.num * 1 + x.repo) }; }
       var changed = o.state && o.state !== x.state;
       o.repo = x.repo; o.num = x.num; o.title = x.title; o.author = x.author; o.ours = x.ours; o.ticket = x.ticket; o.url = x.url; o.state = x.state; keep[x.key] = 1;
-      if (changed) ripple(o, PR_COLOR[x.state] || "#a78bfa", 40, 1000);
+      if (changed) ripple(o, PR_COLOR[x.state] || PAL.violet, 40, 1000);
     });
     Object.keys(prs).forEach(function (k) { if (!keep[k]) delete prs[k]; });
     events.forEach(function (e) {
       var id = e.key + "|" + e.action + "|" + e.secs, o = prs[e.key];
       if (seenEvents[id]) return; seenEvents[id] = 1;
       if (!o) return;
-      if (e.action === "pull.merged") { burst(o, "#39ffb6"); pulse(o, "runner"); } else pulse(o, "review");
+      if (e.action === "pull.merged") { burst(o, PAL.ok); pulse(o, "runner"); } else pulse(o, "review");
     });
   }
   function prTarget(o, now) {
@@ -201,7 +222,7 @@
   }
   function pulse(t, agentKey) {
     if (!agentKey || !agents[agentKey] || reduce) return;
-    pulses.push({ id: t.id, o: t, agent: agentKey, t0: performance.now(), dur: mode === "replay" ? 700 : 1100, color: agents[agentKey].def.color });
+    pulses.push({ id: t.id, o: t, agent: agentKey, t0: performance.now(), dur: mode === "replay" ? 700 : 1100, color: agentColor(agents[agentKey].def, true) });
     agents[agentKey].flash = performance.now();
   }
 
@@ -228,7 +249,7 @@
         var key = e.ticket + "|" + e.action + "|" + (now - e.secs);
         if (!seenEvents[key]) { seenEvents[key] = 1; var t = tickets[e.ticket]; if (t) pulse(t, actionAgent(e.action)); }
       });
-      updateNow();
+      updateNow(); updateList();
     }).catch(function () {});
   }
 
@@ -266,6 +287,16 @@
   }
 
   // ---------------------------------------------------------------- panel and legend
+  // The open tickets as links: the way to reach a ticket without the pointer, and what a screen reader reads.
+  function updateList() {
+    var ul = document.getElementById("maplist-ul"); if (!ul) return;
+    while (ul.firstChild) ul.removeChild(ul.firstChild);
+    Object.keys(tickets).map(function (k) { return tickets[k]; }).filter(function (t) { return !isClosed(t.state); }).slice(0, 60).forEach(function (t) {
+      var li = document.createElement("li"), a = document.createElement("a");
+      a.href = "/tickets/" + parseInt(t.id, 10); a.textContent = t.title + " (" + (STATE_LABEL[t.state] || t.state) + ")"; li.appendChild(a); ul.appendChild(li);
+    });
+    if (!ul.firstChild) { var e = document.createElement("li"); e.textContent = "No open tickets."; ul.appendChild(e); }
+  }
   function updateNow() {
     while (nowList.firstChild) nowList.removeChild(nowList.firstChild);
     var any = false;
@@ -276,7 +307,7 @@
       rows.forEach(function (title) {
         any = true;
         var row = document.createElement("div"); row.className = "nowrow";
-        var dot = document.createElement("i"); dot.style.background = a.color; row.appendChild(dot);
+        var dot = document.createElement("i"); dot.style.background = agentColor(a, true); row.appendChild(dot);
         var s1 = document.createElement("strong"); s1.textContent = a.label; row.appendChild(s1);
         var s2 = document.createElement("span"); s2.textContent = title; row.appendChild(s2);
         nowList.appendChild(row);
@@ -284,13 +315,15 @@
     });
     if (!any) { var e = document.createElement("div"); e.textContent = paused && mode === "live" ? "Work is paused." : (mode === "live" ? "Nothing running." : "Nobody active at this moment."); nowList.appendChild(e); }
   }
-  AGENTS.concat([{ label: "Needs you", color: "#fbbf24" }, { label: "Failed", color: "#f87171" }, { label: "Merged", color: "#34d399" }, { label: "Pull request", color: "#a78bfa" }]).forEach(function (a) {
-    var s = document.createElement("span"); s.className = "lg"; var i = document.createElement("i"); i.style.background = a.color; s.appendChild(i); s.appendChild(document.createTextNode(a.label)); legend.appendChild(s);
-  });
+  function buildLegend() {
+    while (legend.firstChild) legend.removeChild(legend.firstChild);
+    [["Working", PAL.work], ["Waits for the system", PAL.idle], ["Needs you", PAL.warn], ["Failed", PAL.bad], ["Merged", PAL.ok], ["Pull request", PAL.violet]].forEach(function (a) {
+      var s = document.createElement("span"); s.className = "lg"; var i = document.createElement("i"); i.style.background = a[1]; s.appendChild(i); s.appendChild(document.createTextNode(a[0])); legend.appendChild(s);
+    });
+  }
 
   // ---------------------------------------------------------------- effects
-  var ripples = [], sparks = [], dust = [], hover = null;
-  for (var di = 0; di < 70; di++) dust.push({ x: hash(di + 5), y: hash(di + 61), vx: (hash(di + 9) - .5) * .012, vy: (hash(di + 13) - .5) * .012, r: .6 + hash(di + 3) * 1.4 });
+  var ripples = [], sparks = [], hover = null;
   // a ripple is a ring that spreads over the ground plane around a point of the world
   function ripple(o, color, max, dur) { if (reduce) return; ripples.push({ x: o.x, y: o.y, z: o.z || 0, color: color, max: max || 46, t0: performance.now(), dur: dur || 1100 }); }
   function burst(o, color) {
@@ -300,10 +333,10 @@
   }
   // effects that follow a ticket's change of state
   function stateEffect(t, state) {
-    var c = STATE_COLOR[state] || "#38bdf8";
-    if (state === "merged") burst(t, "#39ffb6");
-    else if (state === "failed") { ripple(t, "#ff3b6b", 60, 1200); setTimeout(function () { ripple(t, "#ff3b6b", 60, 1200); }, 260); }
-    else if (state === "awaiting_approval") ripple(t, "#ffb800", 56, 1300);
+    var c = stateColor(state);
+    if (state === "merged") burst(t, PAL.ok);
+    else if (state === "failed") ripple(t, PAL.bad, 60, 1200);
+    else if (state === "awaiting_approval") ripple(t, PAL.warn, 56, 1300);
     else ripple(t, c, 38, 900);
   }
 
@@ -313,10 +346,10 @@
     var w = ctx.measureText(text).width + 16, h = 22, r = 11;
     taken.push([x - w / 2, y - h / 2, x + w / 2, y + h / 2]);
     ctx.globalAlpha = alpha === undefined ? 1 : alpha;
-    ctx.fillStyle = "rgba(4,7,14,.86)"; ctx.strokeStyle = color; ctx.lineWidth = 1.2;
+    ctx.fillStyle = rgba(PAL.chip, .92); ctx.strokeStyle = color; ctx.lineWidth = 1.2;
     ctx.beginPath(); ctx.moveTo(x - w / 2 + r, y - h / 2); ctx.arcTo(x + w / 2, y - h / 2, x + w / 2, y + h / 2, r); ctx.arcTo(x + w / 2, y + h / 2, x - w / 2, y + h / 2, r);
     ctx.arcTo(x - w / 2, y + h / 2, x - w / 2, y - h / 2, r); ctx.arcTo(x - w / 2, y - h / 2, x + w / 2, y - h / 2, r); ctx.closePath(); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = "#e6f4ff"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(text, x, y + 1);
+    ctx.fillStyle = PAL.ink; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(text, x, y + 1);
     ctx.globalAlpha = 1;
   }
   // Class names are drawn after everything else and only where nothing is in the way, so they
@@ -324,18 +357,19 @@
   var taken = [], pendingTags = [];
   function tag(text, x, y, color) { pendingTags.push([text, x, y, color]); }
   function drawTags() {
-    ctx.font = "700 10px 'JetBrains Mono', ui-monospace, Menlo, monospace"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.font = "500 11px Inter, ui-sans-serif, system-ui, sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
     pendingTags.forEach(function (t) {
-      var w = t[0].length * 8.2 + 8, box = [t[1] - w / 2, t[2] - 8, t[1] + w / 2, t[2] + 8];
+      var w = t[0].length * 6.4 + 8, box = [t[1] - w / 2, t[2] - 8, t[1] + w / 2, t[2] + 8];
       var clash = taken.some(function (b) { return box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1]; });
       if (clash) return;
       taken.push(box);
       ctx.fillStyle = t[3]; ctx.globalAlpha = .9;
-      if ("letterSpacing" in ctx) { ctx.letterSpacing = "2px"; ctx.fillText(t[0], t[1], t[2]); ctx.letterSpacing = "0px"; } else ctx.fillText(t[0], t[1], t[2]);
+      ctx.fillText(t[0], t[1], t[2]);
       ctx.globalAlpha = 1;
     });
   }
   function glow(x, y, r, color, a) {
+    a = a * PAL.glowK;
     var g = ctx.createRadialGradient(x, y, 0, x, y, r); g.addColorStop(0, color + Math.round(Math.max(0, Math.min(1, a)) * 255).toString(16).padStart(2, "0")); g.addColorStop(1, color + "00");
     ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
   }
@@ -358,6 +392,8 @@
   }
   var last = performance.now();
   function frame(now) {
+    // with reduced motion the map is drawn a few times a second, not sixty
+    if (reduce && now - last < 250) { rafId = viewOff ? 0 : requestAnimationFrame(frame); return; }
     var dt = Math.min(0.1, (now - last) / 1000); last = now;
     if (mode === "replay" && replay && replay.playing) {
       replay.vt += dt * replay.speed;
@@ -371,36 +407,33 @@
     }
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     ctx.globalCompositeOperation = "source-over";
-    var bg = ctx.createRadialGradient(W / 2, H / 2, 20, W / 2, H / 2, Math.max(W, H) * 0.72); bg.addColorStop(0, "#08121f"); bg.addColorStop(1, "#03050a");
+    var bg = ctx.createRadialGradient(W / 2, H / 2, 20, W / 2, H / 2, Math.max(W, H) * 0.72); bg.addColorStop(0, PAL.bg2); bg.addColorStop(1, PAL.bg1);
     ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
-    // drifting dust, far behind everything
-    ctx.fillStyle = "rgba(120,235,255,.30)";
-    dust.forEach(function (d) { if (!reduce) { d.x += d.vx * dt; d.y += d.vy * dt; if (d.x < 0) d.x += 1; if (d.x > 1) d.x -= 1; if (d.y < 0) d.y += 1; if (d.y > 1) d.y -= 1; } ctx.fillRect(d.x * W, d.y * H, d.r, d.r); });
 
     // ground grid
     var G = 560, FLOOR = -170;
     ctx.lineWidth = 1;
     for (var gi = -G; gi <= G; gi += 80) {
-      var e = Math.abs(gi) / G; ctx.strokeStyle = "rgba(0,229,255," + (0.085 * (1 - e * 0.7)).toFixed(3) + ")";
+      var e = Math.abs(gi) / G; ctx.strokeStyle = rgba(PAL.ink, 0.07 * (1 - e * 0.7));
       var p1 = proj(gi, -G, FLOOR), p2 = proj(gi, G, FLOOR); ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
       p1 = proj(-G, gi, FLOOR); p2 = proj(G, gi, FLOOR); ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
     }
     taken.length = 0; pendingTags.length = 0;
     // the two tiers: a faint plate, its rim, and an arc and a name for each class
-    [["agents", "AGENTS", "#00e5ff"], ["repos", "REPOSITORIES", "#39ffb6"]].forEach(function (td) {
+    [["agents", "Agents", PAL.muted], ["repos", "Repositories", PAL.muted]].forEach(function (td) {
       var T = tiers[td[0]], c = proj(0, 0, T.z);
       ctx.beginPath(); ringPath(0, 0, T.z, T.r + 40, 0, 6.2832); ctx.closePath();
       ctx.fillStyle = td[2] + "0d"; ctx.fill(); ctx.strokeStyle = td[2] + "40"; ctx.lineWidth = 1; ctx.stroke();
       ctx.setLineDash([2, 6]); ctx.beginPath(); ringPath(0, 0, T.z, T.r - 40, 0, 6.2832); ctx.strokeStyle = td[2] + "22"; ctx.stroke(); ctx.setLineDash([]);
       T.arcs.forEach(function (A) {
-        ctx.beginPath(); ringPath(0, 0, T.z, T.r + 40, A.a0, A.a1); ctx.strokeStyle = A.color; ctx.lineWidth = 3; ctx.globalAlpha = .85; ctx.stroke(); ctx.globalAlpha = 1;
+        ctx.beginPath(); ringPath(0, 0, T.z, T.r + 40, A.a0, A.a1); ctx.strokeStyle = classColor(A.cls); ctx.lineWidth = 3; ctx.globalAlpha = .85; ctx.stroke(); ctx.globalAlpha = 1;
         var m = (A.a0 + A.a1) / 2, lp = proj(Math.cos(m) * (T.r + 80), Math.sin(m) * (T.r + 80), T.z);
-        tag(A.name, lp.x, lp.y, A.color);
+        tag(A.name, lp.x, lp.y, classColor(A.cls));
       });
           });
     // the axis that ties the tiers to the core
     var ax0 = proj(0, 0, tiers.repos.z), ax1 = proj(0, 0, tiers.agents.z);
-    ctx.strokeStyle = "rgba(255,46,147,.25)"; ctx.setLineDash([3, 5]); ctx.beginPath(); ctx.moveTo(ax0.x, ax0.y); ctx.lineTo(ax1.x, ax1.y); ctx.stroke(); ctx.setLineDash([]);
+    ctx.strokeStyle = rgba(PAL.ink, .22); ctx.setLineDash([3, 5]); ctx.beginPath(); ctx.moveTo(ax0.x, ax0.y); ctx.lineTo(ax1.x, ax1.y); ctx.stroke(); ctx.setLineDash([]);
 
     var tl = Object.keys(tickets).map(function (k) { return tickets[k]; });
     // move tickets first so every later layer uses this frame's positions
@@ -408,7 +441,7 @@
       ticketTarget(t, now); var k = Math.min(1, dt * 3);
       t.x += (t.tx - t.x) * k; t.y += (t.ty - t.y) * k; t.z += (t.tz - t.z) * k;
       t.alpha = Math.min(1, t.alpha + dt * 2);
-      if (t.fx === undefined) { t.fx = 1; if (t.alpha < 1 && t.state && !isClosed(t.state)) ripple(t, STATE_COLOR[t.state] || "#38bdf8", 40, 1000); }
+      if (t.fx === undefined) { t.fx = 1; if (t.alpha < 1 && t.state && !isClosed(t.state)) ripple(t, stateColor(t.state), 40, 1000); }
       t.P = proj(t.x, t.y, t.z);
     });
     var pl = Object.keys(prs).map(function (k) { return prs[k]; });
@@ -424,46 +457,46 @@
 
     // links: core -> repos
     ctx.lineWidth = 1;
-    repoList.forEach(function (r) { ctx.strokeStyle = "rgba(0,229,255,.18)"; ctx.beginPath(); ctx.moveTo(core.P.x, core.P.y); ctx.lineTo(r.P.x, r.P.y); ctx.stroke(); });
+    repoList.forEach(function (r) { ctx.strokeStyle = rgba(PAL.ink, .16); ctx.beginPath(); ctx.moveTo(core.P.x, core.P.y); ctx.lineTo(r.P.x, r.P.y); ctx.stroke(); });
     // repo -> ticket threads, and the flowing data line from each assigned ticket to its agent
     tl.forEach(function (t) {
       var r = repos[t.repo], ag = isClosed(t.state) ? null : agentFor(t.state);
-      if (r && r.P) { ctx.strokeStyle = "rgba(0,229,255,.08)"; ctx.beginPath(); ctx.moveTo(r.P.x, r.P.y); ctx.lineTo(t.P.x, t.P.y); ctx.stroke(); }
+      if (r && r.P) { ctx.strokeStyle = rgba(PAL.ink, .08); ctx.beginPath(); ctx.moveTo(r.P.x, r.P.y); ctx.lineTo(t.P.x, t.P.y); ctx.stroke(); }
       if (ag && agents[ag]) {
-        var A = agents[ag], col = A.def.color, hot = hover && (hover.o === t || hover.o === A);
+        var A = agents[ag], col = agentColor(A.def, true), hot = hover && (hover.o === t || hover.o === A);
         ctx.strokeStyle = col + (hot ? "cc" : "55"); ctx.lineWidth = hot ? 1.8 : 1.2;
         ctx.setLineDash([5, 7]); ctx.lineDashOffset = reduce ? 0 : -now / 40;
         ctx.beginPath(); ctx.moveTo(t.P.x, t.P.y); ctx.lineTo(A.P.x, A.P.y); ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth = 1;
         if (!reduce) { // a bead of light travelling along the line
           var k = ((now / 1700) + hash(t.id)) % 1, px = t.P.x + (A.P.x - t.P.x) * k, py = t.P.y + (A.P.y - t.P.y) * k;
-          ctx.globalCompositeOperation = "lighter"; glow(px, py, 9, col, .85); ctx.globalCompositeOperation = "source-over";
+          ctx.globalCompositeOperation = PAL.blend; glow(px, py, 9, col, .85); ctx.globalCompositeOperation = "source-over";
         }
       }
     });
     // repo -> pull request threads; a pull request tasklane opened is tied to its ticket; one the AI is
     // reading is tied to the review agent with a flowing line, like a ticket in someone's hands
     pl.forEach(function (o) {
-      var r = repos[o.repo], tk = o.ticket && tickets[o.ticket], col = PR_COLOR[o.state] || "#a78bfa";
-      if (r && r.P) { ctx.strokeStyle = "rgba(167,139,250,.14)"; ctx.beginPath(); ctx.moveTo(r.P.x, r.P.y); ctx.lineTo(o.P.x, o.P.y); ctx.stroke(); }
-      if (tk && tk.P) { ctx.strokeStyle = "rgba(255,184,0,.35)"; ctx.setLineDash([2, 4]); ctx.beginPath(); ctx.moveTo(tk.P.x, tk.P.y); ctx.lineTo(o.P.x, o.P.y); ctx.stroke(); ctx.setLineDash([]); }
+      var r = repos[o.repo], tk = o.ticket && tickets[o.ticket], col = PR_COLOR[o.state] || PAL.violet;
+      if (r && r.P) { ctx.strokeStyle = rgba(PAL.violet, .3); ctx.beginPath(); ctx.moveTo(r.P.x, r.P.y); ctx.lineTo(o.P.x, o.P.y); ctx.stroke(); }
+      if (tk && tk.P) { ctx.strokeStyle = rgba(PAL.warn, .45); ctx.setLineDash([2, 4]); ctx.beginPath(); ctx.moveTo(tk.P.x, tk.P.y); ctx.lineTo(o.P.x, o.P.y); ctx.stroke(); ctx.setLineDash([]); }
       if (o.state === "reviewing" && agents.review && agents.review.P) {
         var A = agents.review, hot = hover && (hover.o === o || hover.o === A);
-        ctx.strokeStyle = A.def.color + (hot ? "cc" : "88"); ctx.lineWidth = hot ? 1.8 : 1.4; ctx.setLineDash([5, 7]); ctx.lineDashOffset = reduce ? 0 : -now / 40;
+        ctx.strokeStyle = agentColor(A.def, true) + (hot ? "cc" : "88"); ctx.lineWidth = hot ? 1.8 : 1.4; ctx.setLineDash([5, 7]); ctx.lineDashOffset = reduce ? 0 : -now / 40;
         ctx.beginPath(); ctx.moveTo(o.P.x, o.P.y); ctx.lineTo(A.P.x, A.P.y); ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth = 1;
-        if (!reduce) { var kk = ((now / 1500) + o.seed) % 1, px = o.P.x + (A.P.x - o.P.x) * kk, py = o.P.y + (A.P.y - o.P.y) * kk; ctx.globalCompositeOperation = "lighter"; glow(px, py, 9, A.def.color, .9); ctx.globalCompositeOperation = "source-over"; }
+        if (!reduce) { var kk = ((now / 1500) + o.seed) % 1, px = o.P.x + (A.P.x - o.P.x) * kk, py = o.P.y + (A.P.y - o.P.y) * kk; ctx.globalCompositeOperation = PAL.blend; glow(px, py, 9, agentColor(A.def, true), .9); ctx.globalCompositeOperation = "source-over"; }
       }
     });
     // pulses leave a comet tail
     var ended = [];
     pulses = pulses.filter(function (p) { var live = now - p.t0 < p.dur; if (!live) ended.push(p); return live; });
     ended.forEach(function (p) { var a = agents[p.agent]; if (a) ripple(a, p.color, 52, 900); });
-    ctx.globalCompositeOperation = "lighter";
+    ctx.globalCompositeOperation = PAL.blend;
     pulses.forEach(function (p) {
       var t = p.o || tickets[p.id], a = agents[p.agent]; if (!t || !a) return;
       var k = (now - p.t0) / p.dur, q = proj(t.x + (a.x - t.x) * k, t.y + (a.y - t.y) * k, t.z + (a.z - t.z) * k), x = q.x, y = q.y;
       p.trail = p.trail || []; p.trail.push([x, y]); if (p.trail.length > 16) p.trail.shift();
       for (var i = 0; i < p.trail.length; i++) { var f = i / p.trail.length; glow(p.trail[i][0], p.trail[i][1], 4 + 9 * f, p.color, .55 * f); }
-      glow(x, y, 20, p.color, .95); ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(x, y, 2.8, 0, 7); ctx.fill();
+      glow(x, y, 20, p.color, .95); ctx.fillStyle = PAL.dark ? "#fff" : PAL.ink; ctx.beginPath(); ctx.arc(x, y, 2.8, 0, 7); ctx.fill();
     });
     ctx.globalCompositeOperation = "source-over";
 
@@ -472,22 +505,20 @@
     // the core: heartbeat rings spread over the ground, then the disc
     items.push({ c: core.P.c, f: function () {
       var P = core.P, u = P.s;
-      if (!reduce) for (var h = 0; h < 2; h++) { var hk = ((now / 3200) + h * .5) % 1; ctx.strokeStyle = "rgba(255,46,147," + (0.34 * (1 - hk)).toFixed(3) + ")"; ctx.lineWidth = 1.5; ctx.beginPath(); ringPath(core.x, core.y, core.z, 20 + hk * 90, 0, 6.2832); ctx.stroke(); }
-      ctx.globalCompositeOperation = "lighter"; glow(P.x, P.y, 90 * u, "#ff2e93", .42); ctx.globalCompositeOperation = "source-over";
-      ctx.fillStyle = "#ff2e93"; ctx.beginPath(); ctx.arc(P.x, P.y, 19 * u, 0, 7); ctx.fill();
-      ctx.strokeStyle = "rgba(255,255,255,.35)"; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(P.x, P.y, 24 * u, 0, 7); ctx.stroke();
-      ctx.fillStyle = "#1a0410"; ctx.font = "700 " + Math.max(10, 16 * u) + "px 'JetBrains Mono', monospace"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText("t", P.x, P.y + 1);
-      ctx.fillStyle = "rgba(230,244,255,.7)"; ctx.font = "500 11px 'JetBrains Mono', ui-monospace, monospace"; ctx.fillText(paused && mode === "live" ? "tasklane · paused" : "tasklane", P.x, P.y + 40 * u);
+      if (!reduce) for (var h = 0; h < 2; h++) { var hk = ((now / 3200) + h * .5) % 1; ctx.strokeStyle = rgba(PAL.ink, (0.22 * (1 - hk)).toFixed(3)); ctx.lineWidth = 1.5; ctx.beginPath(); ringPath(core.x, core.y, core.z, 20 + hk * 90, 0, 6.2832); ctx.stroke(); }
+      ctx.fillStyle = PAL.ink; ctx.beginPath(); ctx.arc(P.x, P.y, 19 * u, 0, 7); ctx.fill();
+      ctx.fillStyle = PAL.bg2; ctx.font = "700 " + Math.max(10, 16 * u) + "px 'JetBrains Mono', monospace"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText("t", P.x, P.y + 1);
+      ctx.fillStyle = PAL.muted; ctx.font = "500 11px Inter, ui-sans-serif, system-ui, sans-serif"; ctx.fillText(paused && mode === "live" ? "tasklane \u00b7 paused" : "tasklane", P.x, P.y + 40 * u);
     } });
     // repositories: a ring that fills with how much is open
     var showNames = repoList.length <= 10 || cam.zoom > 1.5;
     repoList.forEach(function (r) {
       items.push({ c: r.P.c, f: function () {
-        var P = r.P, u = P.s, F = fog(P), col = r.mode === "full" ? "#39ffb6" : (r.mode === "triage" ? "#00e5ff" : "#56677f"), hot = hover && hover.o === r;
+        var P = r.P, u = P.s, F = fog(P), col = r.mode === "full" ? PAL.ok : (r.mode === "triage" ? PAL.work : PAL.idle), hot = hover && hover.o === r;
         ctx.globalAlpha = F;
-        ctx.globalCompositeOperation = "lighter"; glow(P.x, P.y, (hot ? 58 : 44) * u, col, hot ? .4 : .26); ctx.globalCompositeOperation = "source-over";
+        ctx.globalCompositeOperation = PAL.blend; glow(P.x, P.y, (hot ? 58 : 44) * u, col, hot ? .3 : .12); ctx.globalCompositeOperation = "source-over";
         taken.push([P.x - 24 * u, P.y - 24 * u, P.x + 24 * u, P.y + 24 * u]);
-        ctx.fillStyle = "#050812"; ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(P.x, P.y, 16 * u, 0, 7); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = PAL.node; ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(P.x, P.y, 16 * u, 0, 7); ctx.fill(); ctx.stroke();
         var frac = Math.min(1, (r.open || 0) / 10);
         if (frac > 0) { ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.lineCap = "round"; ctx.beginPath(); ctx.arc(P.x, P.y, 23 * u, -Math.PI / 2, -Math.PI / 2 + frac * 6.283); ctx.stroke(); ctx.lineCap = "butt"; }
         ctx.globalAlpha = 1;
@@ -500,44 +531,45 @@
       items.push({ c: a.P.c, f: function () {
         var P = a.P, u = P.s, F = fog(P);
         var live = mode === "live" ? (busyNow[def.key] || []).length > 0 : (a.replayUntil || 0) > now;
+        var dc = agentColor(def, live);
         var flash = a.flash ? Math.max(0, 1 - (now - a.flash) / 900) : 0, pk = live ? 0.5 + 0.5 * Math.sin(now / 260) : 0, hot = hover && hover.o === a;
         ctx.globalAlpha = F;
-        ctx.globalCompositeOperation = "lighter"; glow(P.x, P.y, (40 + pk * 18 + flash * 22 + (hot ? 10 : 0)) * u, def.color, live ? .6 : .18 + flash * .4); ctx.globalCompositeOperation = "source-over";
+        ctx.globalCompositeOperation = PAL.blend; glow(P.x, P.y, (40 + pk * 18 + flash * 22 + (hot ? 10 : 0)) * u, dc, live ? .5 : .06 + flash * .3); ctx.globalCompositeOperation = "source-over";
         if (live && !reduce) {
-          ctx.setLineDash([3, 6]); ctx.lineDashOffset = -now / 60; ctx.strokeStyle = def.color + "99"; ctx.lineWidth = 1.4; ctx.beginPath(); ringPath(a.x, a.y, a.z, 34, 0, 6.2832); ctx.stroke(); ctx.setLineDash([]);
+          ctx.setLineDash([3, 6]); ctx.lineDashOffset = -now / 60; ctx.strokeStyle = dc + "99"; ctx.lineWidth = 1.4; ctx.beginPath(); ringPath(a.x, a.y, a.z, 34, 0, 6.2832); ctx.stroke(); ctx.setLineDash([]);
           ctx.save(); ctx.translate(P.x, P.y); ctx.rotate(now / 1400);
           var sw = ctx.createConicGradient ? ctx.createConicGradient(0, 0, 0) : null;
-          if (sw) { sw.addColorStop(0, def.color + "00"); sw.addColorStop(.12, def.color + "66"); sw.addColorStop(.13, def.color + "00"); ctx.fillStyle = sw; ctx.beginPath(); ctx.arc(0, 0, 34 * u, 0, 7); ctx.fill(); }
+          if (sw) { sw.addColorStop(0, dc + "00"); sw.addColorStop(.12, dc + "66"); sw.addColorStop(.13, dc + "00"); ctx.fillStyle = sw; ctx.beginPath(); ctx.arc(0, 0, 34 * u, 0, 7); ctx.fill(); }
           ctx.restore();
         }
         taken.push([P.x - 30 * u, P.y - 30 * u, P.x + 30 * u, P.y + 30 * u]);
-        ctx.fillStyle = "#050812"; ctx.strokeStyle = def.color; ctx.lineWidth = live ? 3 : 1.8; ctx.beginPath(); ctx.arc(P.x, P.y, 22 * u, 0, 7); ctx.fill(); ctx.stroke();
-        ctx.fillStyle = def.color; ctx.font = "700 " + Math.max(10, 16 * u) + "px 'JetBrains Mono', monospace"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(def.letter, P.x, P.y + 1);
+        ctx.fillStyle = PAL.node; ctx.strokeStyle = dc; ctx.lineWidth = live ? 3 : 1.8; ctx.beginPath(); ctx.arc(P.x, P.y, 22 * u, 0, 7); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = dc; ctx.font = "700 " + Math.max(10, 16 * u) + "px 'JetBrains Mono', monospace"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(def.letter, P.x, P.y + 1);
         ctx.globalAlpha = 1;
-        chip(def.label, P.x, P.y + 42 * u, def.color, live, F);
+        chip(def.label, P.x, P.y + 42 * u, dc, live, F);
       } });
     });
     // tickets: breathing glow, a ring on the ones that need a person, a glitch on the ones that failed
     tl.forEach(function (t) {
       items.push({ c: t.P.c, f: function () {
-        var P = t.P, u = P.s, col = STATE_COLOR[t.state] || "#56677f", closed = isClosed(t.state), hot = hover && hover.o === t;
+        var P = t.P, u = P.s, col = stateColor(t.state), closed = isClosed(t.state), hot = hover && hover.o === t;
         var x = P.x, y = P.y, a = t.alpha * (closed ? 0.55 : 1) * fog(P), br = reduce ? 0 : Math.sin(now / 520 + t.id) * .5 + .5;
-        if (t.state === "failed" && !reduce) { x += (Math.random() - .5) * 1.6; if (Math.random() < .08) a *= .35; }
-        ctx.globalCompositeOperation = "lighter"; ctx.globalAlpha = a;
-        glow(x, y, ((closed ? 11 : 18 + br * 5) + (hot ? 9 : 0)) * u, col, .55);
+        ctx.globalCompositeOperation = PAL.blend; ctx.globalAlpha = a;
+        glow(x, y, ((closed ? 11 : 18 + br * 5) + (hot ? 9 : 0)) * u, col, closed ? .12 : .32);
         ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, ((closed ? 3.4 : (t.level === 3 ? 7.5 : (t.level === 2 ? 6.3 : 5.2))) + (hot ? 1.6 : 0)) * u, 0, 7); ctx.fill();
         if (t.state === "awaiting_approval" || t.state === "failed") { ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(x, y, (10 + (reduce ? 0 : 3 * Math.sin(now / 300))) * u, 0, 7); ctx.stroke(); }
+        if (focusId && String(t.id) === focusId) { ctx.strokeStyle = PAL.ink; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 16 * u, 0, 7); ctx.stroke(); }
         ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over";
       } });
     });
     // open pull requests: a diamond, violet until the AI has looked, then coloured by what it said
     pl.forEach(function (o) {
       items.push({ c: o.P.c, f: function () {
-        var P = o.P, u = P.s, col = PR_COLOR[o.state] || "#a78bfa", hot = hover && hover.o === o, a = o.alpha * fog(P), br = reduce ? 0 : Math.sin(now / 420 + o.seed * 9) * .5 + .5;
+        var P = o.P, u = P.s, col = PR_COLOR[o.state] || PAL.violet, hot = hover && hover.o === o, a = o.alpha * fog(P), br = reduce ? 0 : Math.sin(now / 420 + o.seed * 9) * .5 + .5;
         var rr = (7 + (o.state === "reviewing" ? br * 2.5 : 0) + (hot ? 2 : 0)) * u;
-        ctx.globalAlpha = a; ctx.globalCompositeOperation = "lighter"; glow(P.x, P.y, (o.state === "reviewing" ? 26 + br * 8 : 17) * u, col, .5); ctx.globalCompositeOperation = "source-over";
+        ctx.globalAlpha = a; ctx.globalCompositeOperation = PAL.blend; glow(P.x, P.y, (o.state === "reviewing" ? 26 + br * 8 : 17) * u, col, o.state === "reviewing" ? .4 : .15); ctx.globalCompositeOperation = "source-over";
         taken.push([P.x - rr, P.y - rr, P.x + rr, P.y + rr]);
-        ctx.fillStyle = "#050812"; ctx.strokeStyle = col; ctx.lineWidth = 1.8; ctx.beginPath(); ctx.moveTo(P.x, P.y - rr); ctx.lineTo(P.x + rr, P.y); ctx.lineTo(P.x, P.y + rr); ctx.lineTo(P.x - rr, P.y); ctx.closePath(); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = PAL.node; ctx.strokeStyle = col; ctx.lineWidth = 1.8; ctx.beginPath(); ctx.moveTo(P.x, P.y - rr); ctx.lineTo(P.x + rr, P.y); ctx.lineTo(P.x, P.y + rr); ctx.lineTo(P.x - rr, P.y); ctx.closePath(); ctx.fill(); ctx.stroke();
         if (o.ours) { ctx.fillStyle = col; ctx.beginPath(); ctx.arc(P.x, P.y, 1.8 * u, 0, 7); ctx.fill(); }
         ctx.globalAlpha = 1;
         if (hot || cam.zoom > 1.9) chip("#" + o.num, P.x, P.y - 18 * u, col, hot, a);
@@ -547,14 +579,12 @@
     drawTags();
 
     // ripples spread over the ground; sparks fly in space
-    ctx.globalCompositeOperation = "lighter";
+    ctx.globalCompositeOperation = PAL.blend;
     ripples = ripples.filter(function (r) { return now - r.t0 < r.dur; });
     ripples.forEach(function (r) { var k = (now - r.t0) / r.dur; ctx.strokeStyle = r.color + Math.round((1 - k) * 200).toString(16).padStart(2, "0"); ctx.lineWidth = 2 * (1 - k) + .5; ctx.beginPath(); ringPath(r.x, r.y, r.z, 4 + k * r.max, 0, 6.2832); ctx.stroke(); });
     sparks = sparks.filter(function (p) { return p.age < p.life; });
     sparks.forEach(function (p) { p.age += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt; p.vx *= .96; p.vy *= .96; p.vz *= .96; var f = 1 - p.age / p.life, q = proj(p.x, p.y, p.z); glow(q.x, q.y, (7 * f + 2) * Math.max(.6, q.s * 1.2), p.color, .9 * f); });
     ctx.globalCompositeOperation = "source-over";
-    // a scan line sweeping down the screen
-    if (!reduce) { var sy = ((now / 6500) % 1) * (H + 80) - 40, sg = ctx.createLinearGradient(0, sy - 40, 0, sy + 40); sg.addColorStop(0, "rgba(0,229,255,0)"); sg.addColorStop(.5, "rgba(0,229,255,.06)"); sg.addColorStop(1, "rgba(0,229,255,0)"); ctx.fillStyle = sg; ctx.fillRect(0, sy - 40, W, 80); }
     rafId = viewOff ? 0 : requestAnimationFrame(frame);
   }
 
@@ -659,8 +689,12 @@
   window.addEventListener("resize", resize);
   document.addEventListener("tasklane:view", function (e) {
     viewOff = e.detail === "office";
+    var ml = document.getElementById("maplist"); if (ml) ml.hidden = viewOff;
     if (!viewOff && !rafId) { last = performance.now(); resize(); pollLive(); rafId = requestAnimationFrame(frame); }
   });
+  readPalette();
+  new MutationObserver(readPalette).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  if (window.matchMedia) { var mq = window.matchMedia("(prefers-color-scheme: dark)"); if (mq.addEventListener) mq.addEventListener("change", readPalette); }
   layout(); resize(); pollLive(); setInterval(pollLive, 3000); rafId = requestAnimationFrame(frame);
   var rep = document.getElementById("mp-speed"); if (rep) rep.value = "60";
 })();

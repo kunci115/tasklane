@@ -40,7 +40,7 @@ pub async fn page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
     };
     let mut b = head(
         "Live map",
-        "Repositories, tickets and the agents working on them. Glowing agents are busy right now.",
+        "Repositories, tickets and the agents working on them. Blue means a run is going on, amber waits for a person, red failed, green merged.",
         "<div class=\"seg\" role=\"group\" aria-label=\"View\"><button type=\"button\" data-map-view=\"galaxy\" aria-pressed=\"true\">Galaxy</button><button type=\"button\" data-map-view=\"office\" aria-pressed=\"false\">Office</button></div> <div class=\"seg\" id=\"mapmodes\" role=\"group\" aria-label=\"Mode\"><button type=\"button\" data-map-mode=\"live\" aria-pressed=\"true\">Live</button><button type=\"button\" data-map-mode=\"replay\" aria-pressed=\"false\">Replay</button></div>",
     );
     b.push_str(&format!(
@@ -52,6 +52,7 @@ pub async fn page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respon
 <input id=\"mp-slider\" type=\"range\" min=\"0\" max=\"1000\" value=\"0\" aria-label=\"Time\"><span id=\"mp-clock\" class=\"small muted mono\">--</span>\
 <select id=\"mp-speed\" aria-label=\"Speed\"><option value=\"1\">1x</option><option value=\"10\">10x</option><option value=\"60\" selected>60x</option><option value=\"300\">300x</option><option value=\"1200\">1200x</option></select>\
 <select id=\"mp-range\" aria-label=\"Range\"><option value=\"1\">last hour</option><option value=\"6\">last 6 hours</option><option value=\"24\" selected>last 24 hours</option><option value=\"168\">last 7 days</option></select></div></div>\
+<details class=\"fold\" id=\"maplist\"><summary>Open tickets as a list</summary><div class=\"in\"><ul id=\"maplist-ul\"></ul></div></details>\
 <p class=\"hint\" id=\"hint-galaxy\">Drag to turn the map, scroll or pinch to zoom, right-drag or Shift-drag to move it, double-click to reset. Click a ticket to open it, a diamond to open the pull request on GitHub. Dots are tickets coloured by state; diamonds are open pull requests, tied to their repository and, when tasklane opened them, to their ticket. A line from a dot or a diamond to an agent means that agent has it. Agents sit on the upper tier, repositories on the lower one, grouped by kind.</p>{office}<script src=\"/static/map.js?v={key}\" defer></script><script src=\"/static/office.js?v={key}\" defer></script>",
         icon("play"),
         office = OFFICE_SHELL,

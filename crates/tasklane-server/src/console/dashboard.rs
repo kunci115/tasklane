@@ -274,7 +274,7 @@ pub async fn live(st: &AppState, owner: bool) -> String {
             Some(s) => format!("Last merge {}", ago(s)),
             None => "No merge yet".to_string(),
         },
-        if owner { "<a href=\"/health\">Health &amp; setup</a>" } else { "" }
+        if owner { "<a href=\"/map\">Live map</a><a href=\"/health\">Health &amp; setup</a>" } else { "<a href=\"/map\">Live map</a>" }
     ));
     // needs you
     h.push_str(&format!(

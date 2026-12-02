@@ -1110,6 +1110,10 @@ pub async fn detail(
             icon("external")
         ));
     }
+    actions.push_str(&format!(
+        "<a class=\"btn\" href=\"/map?ticket={id}\">{} Show on map</a>",
+        icon("network")
+    ));
     if !pr_link.is_empty() {
         actions.push_str(&format!(
             "<a class=\"btn\" href=\"{}\" target=\"_blank\" rel=\"noopener\">{} Pull request</a>",
