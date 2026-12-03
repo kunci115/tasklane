@@ -436,11 +436,11 @@
     if (shape === "spiral") {
       var R0 = tiers.agents.r + 60, zm = (tiers.agents.z + tiers.repos.z) / 2;
       for (var arm = 0; arm < 2; arm++) {
-        for (var k = 0; k < 90; k++) {
-          var u = k / 90, ang = u * 3.6 + arm * Math.PI, rad = 30 + u * R0, jit = (hash(arm * 100 + k) - 0.5) * 26 * (0.4 + u);
+        for (var k = 0; k < 160; k++) {
+          var u = k / 160, ang = u * 3.6 + arm * Math.PI, rad = 30 + u * R0, jit = (hash(arm * 100 + k) - 0.5) * 26 * (0.4 + u);
           var pp = proj(Math.cos(ang) * rad + jit, Math.sin(ang) * rad + jit * 0.7, zm - 60);
-          ctx.fillStyle = rgba(PAL.dark ? PAL.ink : PAL.muted, (0.05 + 0.2 * (1 - u)) * fog(pp));
-          var dsz = (1 + hash(k + arm * 9) * 1.6) * Math.min(1.6, pp.s * 1.2); ctx.fillRect(pp.x, pp.y, dsz, dsz);
+          ctx.fillStyle = rgba(PAL.dark ? PAL.ink : PAL.muted, (0.14 + 0.5 * (1 - u)) * fog(pp));
+          var dsz = (1.2 + hash(k + arm * 9) * 2) * Math.min(1.8, pp.s * 1.3); ctx.fillRect(pp.x, pp.y, dsz, dsz);
         }
       }
     }
