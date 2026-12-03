@@ -32,15 +32,28 @@
   function rgba(hex, a) { var n = parseInt(hex.slice(1), 16); return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")"; }
   var DARK = { bg1: "#16181d", bg2: "#1c1f25", ink: "#e8eaee", muted: "#a6adb8", work: "#8ea6ff", idle: "#788190", warn: "#f0b44f", bad: "#ff8a80", ok: "#5cc58f", violet: "#b7a2ff" };
   var focusId = (new URLSearchParams(location.search).get("ticket") || "").replace(/[^0-9]/g, "");
+  // Looks the person can choose. "calm" follows the page's own tokens; the others bring their own colours and ground.
+  var LOOKS = {
+    calm: null,
+    galaxy: { bg1: "#04050d", bg2: "#171340", ink: "#eceeff", muted: "#a3a9dc", work: "#5fd6ff", idle: "#7f86bd", warn: "#ffc857", bad: "#ff6b8b", ok: "#4de2b0", violet: "#b693ff", stars: 1, nebula: ["#7b3fe4", "#1f86e8", "#d03f95"] },
+    blueprint: { bg1: "#0a2745", bg2: "#12426f", ink: "#e8f3ff", muted: "#9fc6ea", work: "#86d8ff", idle: "#7aa3cc", warn: "#ffd36b", bad: "#ff9393", ok: "#82e3b4", violet: "#c6b9ff", paper: 1 },
+    sunset: { bg1: "#180d1f", bg2: "#40203f", ink: "#fff0e2", muted: "#dbadbd", work: "#ffa862", idle: "#aa8396", warn: "#ffd56e", bad: "#ff7070", ok: "#94dea3", violet: "#e8a0ff", stars: 1, nebula: ["#ff7a45", "#c0398a", "#5a2bb5"] }
+  };
+  var look = "calm", shape = "rings";
+  try { look = localStorage.getItem("tasklane.maplook") || "calm"; shape = localStorage.getItem("tasklane.mapshape") || "rings"; } catch (e) { /* private mode */ }
+  if (!LOOKS.hasOwnProperty(look)) look = "calm";
+  if (shape !== "spiral") shape = "rings";
   function readPalette() {
     var cs = getComputedStyle(document.documentElement);
     function tok(name, fallback) { var v = cs.getPropertyValue(name).trim(); return /^#[0-9a-fA-F]{6}$/.test(v) ? v : fallback; }
     PAL.bg1 = tok("--bg", DARK.bg1); PAL.bg2 = tok("--panel", DARK.bg2); PAL.node = PAL.bg2; PAL.chip = PAL.bg2;
     PAL.ink = tok("--ink", DARK.ink); PAL.muted = tok("--muted", DARK.muted); PAL.agent = PAL.muted; PAL.work = tok("--accent", DARK.work);
     PAL.idle = tok("--faint", DARK.idle); PAL.warn = tok("--warn", DARK.warn); PAL.bad = tok("--bad", DARK.bad); PAL.ok = tok("--ok", DARK.ok); PAL.violet = tok("--violet", DARK.violet);
+    var LK = LOOKS[look]; PAL.stars = 0; PAL.nebula = null; PAL.paper = 0;
+    if (LK) { Object.keys(LK).forEach(function (k) { PAL[k] = LK[k]; }); PAL.node = PAL.bg2; PAL.chip = PAL.bg2; PAL.agent = PAL.muted; }
     var n = parseInt(PAL.bg1.slice(1), 16), lum = (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
     // additive light only works on a dark ground; on a light one the glow is quieter and drawn normally
-    PAL.dark = lum < 0.5; PAL.blend = PAL.dark ? "lighter" : "source-over"; PAL.glowK = PAL.dark ? 1 : 0.35;
+    PAL.dark = lum < 0.5; PAL.blend = PAL.dark && !PAL.paper ? "lighter" : "source-over"; PAL.glowK = PAL.paper ? 0.4 : (PAL.dark ? 1 : 0.35);
     PR_COLOR = { open: PAL.violet, reviewing: PAL.work, approve: PAL.ok, changes: PAL.warn, escalate: PAL.warn, failed: PAL.bad };
     buildLegend();
   }
@@ -144,7 +157,11 @@
     groups.forEach(function (g) {
       if (!g.items.length) return;
       var a0 = a;
-      g.items.forEach(function (o) { o.x = Math.cos(a) * r; o.y = Math.sin(a) * r; o.z = z; a += step; });
+      g.items.forEach(function (o) {
+        // in the spiral shape the radius grows along the arm, so the ring becomes the turn of a galaxy
+        var rr = shape === "spiral" ? r * (0.7 + 0.3 * ((a + Math.PI / 2) / (Math.PI * 2))) : r;
+        o.x = Math.cos(a) * rr; o.y = Math.sin(a) * rr; o.z = z; a += step;
+      });
       arcs.push({ name: g.name, cls: g.cls, a0: a0 - step * 0.35, a1: a - step * 0.65 });
       a += step; // an empty slot between classes
     });
@@ -391,6 +408,44 @@
     }
   }
   var last = performance.now();
+  // ---------------------------------------------------------------- the ground of the chosen look
+  /** Nebula clouds, stars, a blueprint grid and (in the spiral shape) the arms of the galaxy. Cost: O(stars + arm dots), under 400. */
+  function drawBackdrop(now) {
+    if (PAL.nebula) {
+      ctx.globalCompositeOperation = "source-over";
+      PAL.nebula.forEach(function (c, i) {
+        var bx = W * (0.25 + 0.5 * hash(i * 7 + 1)) + Math.sin(cam.yaw + i * 2) * 40, by = H * (0.25 + 0.5 * hash(i * 5 + 3)), br = Math.max(W, H) * (0.42 + 0.12 * i);
+        var gr = ctx.createRadialGradient(bx, by, 0, bx, by, br); gr.addColorStop(0, rgba(c, 0.30)); gr.addColorStop(1, rgba(c, 0));
+        ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+      });
+    }
+    if (PAL.stars) {
+      var tw = reduce ? 0 : now / 900;
+      for (var i = 0; i < 150; i++) {
+        var sx = hash(i * 3 + 1) * W, sy = hash(i * 3 + 2) * H, sz = hash(i * 3 + 3), a = 0.25 + 0.55 * hash(i + 40);
+        if (!reduce && i % 4 === 0) a *= 0.65 + 0.35 * Math.sin(tw + i);
+        ctx.fillStyle = rgba(sz > 0.9 ? PAL.work : PAL.ink, a * (sz > 0.9 ? 0.9 : 0.7));
+        var q = sz > 0.93 ? 2 : 1; ctx.fillRect((((Math.round(sx - cam.yaw * 6 * sz) % W) + W) % W), sy, q, q);
+      }
+    }
+    if (PAL.paper) {
+      ctx.lineWidth = 1;
+      for (var gx = 0; gx < W; gx += 24) { ctx.strokeStyle = rgba(PAL.ink, gx % 120 === 0 ? 0.13 : 0.055); ctx.beginPath(); ctx.moveTo(gx + .5, 0); ctx.lineTo(gx + .5, H); ctx.stroke(); }
+      for (var gy = 0; gy < H; gy += 24) { ctx.strokeStyle = rgba(PAL.ink, gy % 120 === 0 ? 0.13 : 0.055); ctx.beginPath(); ctx.moveTo(0, gy + .5); ctx.lineTo(W, gy + .5); ctx.stroke(); }
+    }
+    if (shape === "spiral") {
+      var R0 = tiers.agents.r + 60, zm = (tiers.agents.z + tiers.repos.z) / 2;
+      for (var arm = 0; arm < 2; arm++) {
+        for (var k = 0; k < 90; k++) {
+          var u = k / 90, ang = u * 3.6 + arm * Math.PI, rad = 30 + u * R0, jit = (hash(arm * 100 + k) - 0.5) * 26 * (0.4 + u);
+          var pp = proj(Math.cos(ang) * rad + jit, Math.sin(ang) * rad + jit * 0.7, zm - 60);
+          ctx.fillStyle = rgba(PAL.dark ? PAL.ink : PAL.muted, (0.05 + 0.2 * (1 - u)) * fog(pp));
+          var dsz = (1 + hash(k + arm * 9) * 1.6) * Math.min(1.6, pp.s * 1.2); ctx.fillRect(pp.x, pp.y, dsz, dsz);
+        }
+      }
+    }
+  }
+
   function frame(now) {
     // with reduced motion the map is drawn a few times a second, not sixty
     if (reduce && now - last < 250) { rafId = viewOff ? 0 : requestAnimationFrame(frame); return; }
@@ -409,6 +464,7 @@
     ctx.globalCompositeOperation = "source-over";
     var bg = ctx.createRadialGradient(W / 2, H / 2, 20, W / 2, H / 2, Math.max(W, H) * 0.72); bg.addColorStop(0, PAL.bg2); bg.addColorStop(1, PAL.bg1);
     ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+    drawBackdrop(now);
 
     // ground grid
     var G = 560, FLOOR = -170;
@@ -692,6 +748,9 @@
     var ml = document.getElementById("maplist"); if (ml) ml.hidden = viewOff;
     if (!viewOff && !rafId) { last = performance.now(); resize(); pollLive(); rafId = requestAnimationFrame(frame); }
   });
+  var sel = document.getElementById("maplook"), shs = document.getElementById("mapshape");
+  if (sel) { sel.value = look; sel.addEventListener("change", function () { look = LOOKS.hasOwnProperty(sel.value) ? sel.value : "calm"; try { localStorage.setItem("tasklane.maplook", look); } catch (e) { /* private mode */ } readPalette(); document.dispatchEvent(new CustomEvent("tasklane:look", { detail: look })); }); }
+  if (shs) { shs.value = shape; shs.addEventListener("change", function () { shape = shs.value === "spiral" ? "spiral" : "rings"; try { localStorage.setItem("tasklane.mapshape", shape); } catch (e) { /* private mode */ } layout(); }); }
   readPalette();
   new MutationObserver(readPalette).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   if (window.matchMedia) { var mq = window.matchMedia("(prefers-color-scheme: dark)"); if (mq.addEventListener) mq.addEventListener("change", readPalette); }

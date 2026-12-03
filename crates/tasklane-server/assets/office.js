@@ -30,7 +30,23 @@
   var ICONS = { Read: "look", Grep: "look", Glob: "look", LS: "look", Edit: "edit", MultiEdit: "edit", Write: "edit", NotebookEdit: "edit", Bash: "run",
     WebFetch: "web", WebSearch: "web", Task: "think", TodoWrite: "think" };
   var SKIN = ["#f1c9a5", "#e2ae84", "#c98e63", "#9a6540", "#6b4328"];
+  var PANTS = ["#2d3a57", "#3b3f4d", "#6b5a45", "#34506b"];
   var HAIR = ["#16161d", "#2f2118", "#5b3a1e", "#b98a45", "#7d828f", "#7c2d2d"];
+
+  // The look of the room, chosen next to the map (the same names as the galaxy). "calm" is the original night-blue office,
+  // lit by the page's own clock; the others fix the time of day as well.
+  var THEMES = {
+    calm: { part: null, floor: "#161f38", tile: "#ffffff", tileA: 0.025, wall: "#1d2742", wallTop: "#26335a", wallBot: "#10172b", wallLn: "#33415f", low: "#222d4d", lowHi: "#2f3d63",
+      chair: "#2a3452", chairHi: "#3c4a70", chairDk: "#1c2540", wood: "#9a7752", woodHi: "#b48d63", woodFront: "#6b5037", woodDk: "#4a3826", carpet: 0.11 },
+    galaxy: { part: "night", floor: "#0d0a22", tile: "#8f7bff", tileA: 0.04, wall: "#191340", wallTop: "#2b2266", wallBot: "#0b0818", wallLn: "#3b3187", low: "#231c55", lowHi: "#352c7a",
+      chair: "#33296e", chairHi: "#4a3d9a", chairDk: "#1e1744", wood: "#6e5a8a", woodHi: "#8a74ab", woodFront: "#4d3d66", woodDk: "#33274a", carpet: 0.14 },
+    blueprint: { part: "day", floor: "#cfd8e6", tile: "#ffffff", tileA: 0.4, wall: "#eef2f9", wallTop: "#ffffff", wallBot: "#b8c4d8", wallLn: "#c3cee0", low: "#b2bfd4", lowHi: "#c7d1e2",
+      chair: "#53648a", chairHi: "#6f81a8", chairDk: "#3a4868", wood: "#d2a874", woodHi: "#e3bd8a", woodFront: "#a47d4e", woodDk: "#7a5a36", carpet: 0.2 },
+    sunset: { part: "dusk", floor: "#33202b", tile: "#ffb48a", tileA: 0.035, wall: "#4a2a38", wallTop: "#6b3b4d", wallBot: "#2a1620", wallLn: "#7a4a5c", low: "#5a3345", lowHi: "#744358",
+      chair: "#7a3f4f", chairHi: "#97586a", chairDk: "#4f2531", wood: "#b57b4c", woodHi: "#cf9560", woodFront: "#845733", woodDk: "#5c3b22", carpet: 0.14 }
+  };
+  var TH = THEMES.calm;
+  function applyLook(name) { TH = THEMES.hasOwnProperty(name) ? THEMES[name] : THEMES.calm; WOOD = TH.wood; WOOD_HI = TH.woodHi; WOOD_FRONT = TH.woodFront; WOOD_DK = TH.woodDk; }
 
   // ------------------------------------------------------------------ pure logic
   /** The place of the office a ticket in this state belongs to, or null. Cost: O(1). */
@@ -64,7 +80,8 @@
   function look(role, i) {
     var h = hashStr(role + ":" + i);
     return {
-      skin: SKIN[h % 5], hair: HAIR[(h >>> 3) % 6], style: (h >>> 6) % 3,
+      skin: SKIN[h % 5], hair: HAIR[(h >>> 3) % 6], style: (h >>> 6) % 4, pants: PANTS[(h >>> 12) % 4],
+      fit: role === "review" ? 1 : (role === "develop" ? 2 : (role === "triage" ? ((h >>> 14) % 2 ? 1 : 0) : 0)),
       acc: role === "triage" || role === "runner" ? 2 : (role === "review" ? 1 : (h >>> 9) % 2),
       shirt: ROLE[role].color
     };
@@ -298,17 +315,17 @@
   }
 
   // ---- the time of day, from the page's own clock
-  function daypart() { var h = new Date().getHours(); return h < 6 || h >= 19 ? "night" : (h < 8 || h >= 17 ? "dusk" : "day"); }
+  function daypart() { if (TH.part) return TH.part; var h = new Date().getHours(); return h < 6 || h >= 19 ? "night" : (h < 8 || h >= 17 ? "dusk" : "day"); }
 
   // ---- the fixed part of the room, drawn once per size
   /** Floor, walls, windows, carpets and low walls. Cost: O(room area / tile) = O(1) for a fixed room. */
   function drawStatic() {
     var sctx = statCv.getContext("2d"); g = sctx;
     sctx.clearRect(0, 0, statCv.width, statCv.height);
-    R("#161f38", 0, 0, W, H);
-    for (var ty = 2; ty < H / 16; ty++) for (var tx = 0; tx < W / 16; tx++) { if ((tx + ty) % 2) RA("#ffffff", 0.025, tx * 16, ty * 16, 16, 16); }
+    R(TH.floor, 0, 0, W, H);
+    for (var ty = 2; ty < H / 16; ty++) for (var tx = 0; tx < W / 16; tx++) { if ((tx + ty) % 2) RA(TH.tile, TH.tileA, tx * 16, ty * 16, 16, 16); }
     // the wall along the top
-    R("#1d2742", 0, 0, W, 32); R("#26335a", 0, 0, W, 2); R("#10172b", 0, 29, W, 3); R("#33415f", 0, 28, W, 1);
+    R(TH.wall, 0, 0, W, 32); R(TH.wallTop, 0, 0, W, 2); R(TH.wallBot, 0, 29, W, 3); R(TH.wallLn, 0, 28, W, 1);
     var dp = daypart();
     for (var wi = 0; wi < 7; wi++) {
       var wx = 14 + wi * 90;
@@ -323,7 +340,7 @@
     // carpets: one tint per part of the office
     Object.keys(L.stations).forEach(function (k) {
       var s = L.stations[k], h = s.row === "A" ? 120 : 124, y0 = s.row === "A" ? 36 : 160;
-      RA(ZONE_COLOR[k], 0.11, s.x0 + 3, y0, s.w - 6, h);
+      RA(ZONE_COLOR[k], TH.carpet, s.x0 + 3, y0, s.w - 6, h);
       RA(ZONE_COLOR[k], 0.3, s.x0 + 3, y0, s.w - 6, 1); RA(ZONE_COLOR[k], 0.3, s.x0 + 3, y0 + h - 1, s.w - 6, 1);
       RA(ZONE_COLOR[k], 0.3, s.x0 + 3, y0, 1, h); RA(ZONE_COLOR[k], 0.3, s.x0 + s.w - 4, y0, 1, h);
     });
@@ -338,7 +355,7 @@
     var gaps = [L.stations.ci.x0, L.stations.review.x0, L.stations.runner.x0];
     for (var gx = 0; gx < W; gx += 4) {
       if (gaps.some(function (a) { return Math.abs(a - gx) < 14; })) continue;
-      R("#222d4d", gx, 156, 4, 4); R("#2f3d63", gx, 156, 4, 1);
+      R(TH.low, gx, 156, 4, 4); R(TH.lowHi, gx, 156, 4, 1);
     }
     // the door that new tickets come in through
     R("#0d1424", 0, 92, 9, 36); R("#2a3452", 1, 94, 7, 32); R("#3c4a70", 1, 94, 7, 1); R("#ffb800", 6, 110, 1, 2); RA("#ffffff", 0.06, 0, 128, 14, 2);
@@ -357,82 +374,124 @@
   }
 
   // ---- the people
-  var C_DARK = "#14171f", C_PANTS = "#2b3a5c", C_SHOE = "#0f1219";
-  /**
-   * One person standing or walking, seen from the front, the back or the side, as a few dozen rectangles.
-   * (x, y) is the middle of the feet. Cost: O(1).
-   */
+  // Small vector figures (head, hair, neck, torso with an outfit, arms, legs, trainers) instead of blocks, so they read as
+  // colleagues and not as game sprites. The origin of a figure is the middle of its feet; y grows downwards, so y < 0 is up.
+  var C_DARK = "#1b1d27";
+  function rrect(x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+  function fillRR(c, x, y, w, h, r) { g.fillStyle = c; rrect(x, y, w, h, r); g.fill(); }
+  function fillEl(c, x, y, rx, ry) { g.fillStyle = c; g.beginPath(); g.ellipse(x, y, rx, ry, 0, 0, 6.2832); g.fill(); }
+  function stroke(c, w, x0, y0, x1, y1) { g.strokeStyle = c; g.lineWidth = w; g.lineCap = "round"; g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke(); }
+  /** Runs fn with the origin at (x, y) in logical pixels, mirrored when flip is set. Cost: O(1). */
+  function at(x, y, flip, fn) { g.save(); g.translate(x * S, y * S); g.scale(flip ? -S : S, S); fn(); g.restore(); }
+
+  /** The hair behind and on top of the head. (cx, cy) is the middle of the head. Cost: O(1). */
+  function hairBack(lk, cy, side) {
+    if (lk.style === 1) fillRR(lk.hair, -4.9, cy - 2.4, 9.8, side ? 9 : 10.5, 3.2);          // long, down to the shoulders
+  }
+  function hairTop(lk, cx, cy, side, back) {
+    g.fillStyle = lk.hair;
+    g.beginPath(); g.ellipse(cx - (side ? 0.5 : 0), cy - 1.1, side ? 4.5 : 4.6, back ? 4.7 : 3.7, 0, Math.PI, 0); g.closePath(); g.fill();
+    if (back) { fillEl(lk.hair, cx, cy, 4.5, 4.7); }
+    if (lk.style === 0) { if (!side && !back) { fillEl(lk.hair, cx - 3.9, cy - 1, 1.2, 2.3); fillEl(lk.hair, cx + 3.9, cy - 1, 1.2, 2.3); } }
+    if (lk.style === 2) fillEl(lk.hair, cx, cy - 5.4, 2.1, 2.1);                               // a bun
+    if (lk.style === 3) { fillEl(lk.hair, cx - 3, cy - 3.4, 2.2, 2.2); fillEl(lk.hair, cx + 3, cy - 3.4, 2.2, 2.2); fillEl(lk.hair, cx, cy - 4.6, 2.4, 2.2); }  // curls
+    if (lk.style === 1 && !side && !back) { fillEl(lk.hair, cx - 3.9, cy - 0.5, 1.3, 3); fillEl(lk.hair, cx + 3.9, cy - 0.5, 1.3, 3); }
+  }
+  /** Face, glasses or headset, from the front. Cost: O(1). */
+  function faceFront(lk, cx, cy, skinD) {
+    fillEl(lk.skin, cx - 4, cy + 0.3, 0.9, 1.2); fillEl(lk.skin, cx + 4, cy + 0.3, 0.9, 1.2);                 // ears
+    fillEl(lk.skin, cx, cy, 4.1, 4.5);
+  }
+  function faceDetail(lk, cx, cy, skinD) {
+    fillEl("rgba(255,120,120,0.16)", cx - 2.6, cy + 1.6, 1, 0.7); fillEl("rgba(255,120,120,0.16)", cx + 2.6, cy + 1.6, 1, 0.7);
+    fillEl(C_DARK, cx - 1.65, cy + 0.4, 0.55, 0.8); fillEl(C_DARK, cx + 1.65, cy + 0.4, 0.55, 0.8);
+    stroke(mix(lk.hair, "#000000", 0.2), 0.5, cx - 2.4, cy - 1.2, cx - 0.9, cy - 1.4); stroke(mix(lk.hair, "#000000", 0.2), 0.5, cx + 0.9, cy - 1.4, cx + 2.4, cy - 1.2);
+    g.strokeStyle = mix(lk.skin, "#7a2f2f", 0.45); g.lineWidth = 0.5; g.lineCap = "round"; g.beginPath(); g.arc(cx, cy + 2, 1.05, 0.25, Math.PI - 0.25); g.stroke();
+    if (lk.acc === 1) { g.strokeStyle = C_DARK; g.lineWidth = 0.45; g.beginPath(); g.arc(cx - 1.65, cy + 0.4, 1.35, 0, 6.2832); g.stroke(); g.beginPath(); g.arc(cx + 1.65, cy + 0.4, 1.35, 0, 6.2832); g.stroke(); stroke(C_DARK, 0.45, cx - 0.3, cy + 0.2, cx + 0.3, cy + 0.2); }
+    if (lk.acc === 2) { g.strokeStyle = "#cfd6ea"; g.lineWidth = 0.8; g.beginPath(); g.arc(cx, cy - 0.6, 4.7, Math.PI * 1.02, Math.PI * 1.98); g.stroke(); fillEl(lk.shirt, cx - 4.3, cy + 0.6, 1.2, 1.7); fillEl(lk.shirt, cx + 4.3, cy + 0.6, 1.2, 1.7); stroke("#cfd6ea", 0.45, cx - 4.1, cy + 1.8, cx - 1.6, cy + 3.3); }
+  }
+  /** The upper body: shirt, jacket or hoodie. Cost: O(1). */
+  function torso(lk, y0, h, w, lanyard) {
+    var base = lk.fit === 1 ? mix(lk.shirt, "#1c2233", 0.55) : lk.shirt, dark = mix(base, "#000000", 0.2);
+    fillRR(base, -w / 2, y0, w, h, 3.1);
+    g.save(); rrect(-w / 2, y0, w, h, 3.1); g.clip(); g.fillStyle = dark; g.globalAlpha = 0.5; g.fillRect(w / 2 - 2.2, y0, 2.4, h); g.globalAlpha = 1; g.restore();
+    if (lk.fit === 1) {                                                           // jacket: white shirt in a V, a coloured pocket square
+      g.fillStyle = "#eef1fa"; g.beginPath(); g.moveTo(-1.9, y0); g.lineTo(1.9, y0); g.lineTo(0, y0 + 5.2); g.closePath(); g.fill();
+      g.fillStyle = mix(base, "#ffffff", 0.2); g.beginPath(); g.moveTo(-1.9, y0); g.lineTo(-3.5, y0 + 0.3); g.lineTo(-0.4, y0 + 5.6); g.lineTo(0, y0 + 5.2); g.closePath(); g.fill();
+      fillRR(lk.shirt, 2, y0 + 3.6, 1.6, 1, 0.3);
+    } else if (lk.fit === 2) {                                                    // hoodie: the hood round the neck and a pouch
+      fillEl(mix(base, "#000000", 0.12), 0, y0 + 0.3, 3.4, 1.3); stroke("#f2f4fb", 0.4, -0.9, y0 + 1.2, -0.9, y0 + 4); stroke("#f2f4fb", 0.4, 0.9, y0 + 1.2, 0.9, y0 + 4);
+      fillRR(dark, -2.8, y0 + h - 3.3, 5.6, 2.2, 0.8);
+    } else { g.fillStyle = mix(base, "#000000", 0.15); g.beginPath(); g.ellipse(0, y0 + 0.2, 1.9, 1.1, 0, 0, Math.PI); g.fill(); }   // t-shirt: round neck
+    if (lanyard) { stroke("#e9edff", 0.4, -1.3, y0 + 0.4, 0, y0 + 4.4); stroke("#e9edff", 0.4, 1.3, y0 + 0.4, 0, y0 + 4.4); fillRR("#f4f6ff", -1.1, y0 + 4.3, 2.2, 2.7, 0.4); g.fillStyle = lk.shirt; g.fillRect(-1.1, y0 + 4.3, 2.2, 0.7); }
+  }
+  /** One person standing or walking, seen from the front, the back or the side. (x, fy) is the middle of the feet. Cost: O(1). */
   function drawStanding(x, fy, lk, face, step, extra) {
-    var ox = Math.round(x) - 6, oy = Math.round(fy) - 24, flip = face === "left";
-    var swing = step === 1 ? 1 : (step === 3 ? -1 : 0);
-    var bob = (step === 1 || step === 3) ? 1 : 0; oy -= bob;
-    function P(c, rx, ry, w, h) { R(c, ox + (flip ? 12 - rx - w : rx), oy + ry, w, h); }
-    var skinD = mix(lk.skin, "#000000", 0.18), shirtL = mix(lk.shirt, "#ffffff", 0.25), shirtD = mix(lk.shirt, "#000000", 0.25);
-    var armL = swing > 0 ? 1 : 0, armR = swing < 0 ? 1 : 0, legL = swing > 0 ? 1 : 0, legR = swing < 0 ? 1 : 0;
-    RA("#000000", 0.28, ox + 1, fy - 1, 10, 2);                             // the shadow on the floor
-    if (face === "left" || face === "right") {
-      P(C_PANTS, 4, 18, 2, 5 - legL); P(C_PANTS, 6, 18, 2, 5 - legR); P(C_SHOE, 4, 23 - legL, 3, 1); P(C_SHOE, 6, 23 - legR, 3, 1);
-      P(shirtD, 3, 10, 6, 8); P(lk.shirt, 3, 10, 6, 7);
-      P(lk.shirt, 4, 10, 3, 7 + armL); P(lk.skin, 5, 17 + armL, 2, 2);
-      P(skinD, 5, 9, 2, 1);
-      P(lk.skin, 3, 1, 7, 8); P(lk.hair, 3, 0, 7, 3); P(lk.hair, 3, 3, 2, lk.style === 1 ? 8 : 4);
-      P(C_DARK, 8, 5, 1, 2); P(skinD, 10, 6, 1, 1);
-      if (lk.acc === 1) { P(C_DARK, 7, 4, 3, 1); P(C_DARK, 7, 4, 1, 3); }
-      if (lk.acc === 2) { P("#c9d2ea", 3, 2, 1, 5); P("#c9d2ea", 3, 7, 4, 1); }
-      if (lk.style === 2) P(lk.hair, 3, -2, 4, 3);
-      if (extra === "sip") { P("#e9edff", 8, 12, 3, 3); }
-      return;
-    }
-    P(C_PANTS, 3, 18, 3, 5 - legL); P(C_PANTS, 6, 18, 3, 5 - legR); P(C_SHOE, 3, 23 - legL, 3, 1); P(C_SHOE, 6, 23 - legR, 3, 1);
-    P(lk.shirt, 2, 10, 8, 8); P(shirtD, 2, 17, 8, 1);
-    P(lk.shirt, 0, 10, 2, 7 + armL); P(lk.shirt, 10, 10, 2, 7 + armR); P(lk.skin, 0, 17 + armL, 2, 2); P(lk.skin, 10, 17 + armR, 2, 2);
-    P(skinD, 5, 9, 2, 1);
-    if (face === "up") {
-      P(lk.hair, 2, 0, 8, 9); P(lk.skin, 1, 4, 1, 2); P(lk.skin, 10, 4, 1, 2);
-      if (lk.style === 1) P(lk.hair, 1, 3, 10, 9);
-      if (lk.acc === 2) { P("#c9d2ea", 1, 2, 1, 5); P("#c9d2ea", 10, 2, 1, 5); P("#c9d2ea", 2, 0, 8, 1); }
-    } else {
-      P(lk.skin, 2, 1, 8, 8); P(lk.hair, 2, 0, 8, 3); P(lk.hair, 2, 3, 1, 2); P(lk.hair, 9, 3, 1, 2);
-      if (lk.style === 1) { P(lk.hair, 1, 2, 1, 9); P(lk.hair, 10, 2, 1, 9); }
-      P(C_DARK, 4, 5, 1, 2); P(C_DARK, 7, 5, 1, 2); P(skinD, 5, 8, 2, 1);
-      if (lk.acc === 1) { P(C_DARK, 3, 4, 3, 1); P(C_DARK, 6, 4, 3, 1); P(C_DARK, 3, 4, 1, 3); P(C_DARK, 8, 4, 1, 3); }
-      if (lk.acc === 2) { P("#c9d2ea", 1, 2, 1, 5); P("#c9d2ea", 10, 2, 1, 5); P("#c9d2ea", 1, 7, 3, 1); }
-      P("#e9edff", 5, 12, 2, 2);                                              // the badge on the shirt
-      if (extra === "sip") { P("#e9edff", 8, 9, 3, 3); P(skinD, 8, 8, 2, 1); }
-    }
-    if (lk.style === 2) P(lk.hair, 4, -2, 4, 3);
+    var side = face === "left" || face === "right", back = face === "up";
+    var sw = step === 1 ? 1 : (step === 3 ? -1 : 0), bob = (step === 1 || step === 3) ? 0.7 : 0, skinD = mix(lk.skin, "#000000", 0.16);
+    at(x, fy - bob, face === "left", function () {
+      fillEl("rgba(0,0,0,0.26)", 0, 0.6 + bob, 6.2, 1.7);                                                  // the shadow on the floor
+      var cy = -24.4, armC = lk.fit === 2 || lk.fit === 0 ? lk.shirt : mix(lk.shirt, "#1c2233", 0.55);
+      if (side) {
+        stroke(mix(lk.pants, "#000000", 0.15), 3, -0.2, -11, -sw * 2.3, -1.4); stroke(lk.pants, 3, 0.2, -11, sw * 2.3, -1.4);
+        fillEl("#f1f3fa", -sw * 2.3 + 0.6, -0.9, 2.1, 1); fillEl("#f1f3fa", sw * 2.3 + 0.6, -0.9, 2.1, 1);
+        hairBack(lk, cy, true);
+        stroke(skinD, 2.4, 0, -21, 0, -19);
+        torso(lk, -20.3, 10, 7.4, false);
+        fillEl(lk.skin, 0.3, cy, 3.9, 4.5); fillEl(lk.skin, 4, cy + 0.9, 0.75, 0.75);                    // the head and the nose
+        hairTop(lk, 0, cy, true, false); fillEl(lk.skin, -0.9, cy + 0.5, 0.8, 1.1);
+        fillEl(C_DARK, 2.1, cy + 0.4, 0.5, 0.75); stroke(mix(lk.hair, "#000000", 0.2), 0.5, 1.3, cy - 1.3, 2.9, cy - 1.3);
+        if (lk.acc === 1) { g.strokeStyle = C_DARK; g.lineWidth = 0.45; g.beginPath(); g.arc(2.1, cy + 0.4, 1.3, 0, 6.2832); g.stroke(); stroke(C_DARK, 0.45, 0.8, cy + 0.3, -3, cy - 0.2); }
+        if (lk.acc === 2) { g.strokeStyle = "#cfd6ea"; g.lineWidth = 0.8; g.beginPath(); g.arc(-0.2, cy - 0.6, 4.6, Math.PI * 1.05, Math.PI * 1.95); g.stroke(); fillEl(lk.shirt, -0.9, cy + 0.6, 1.3, 1.7); }
+        stroke(armC, 2.5, 0, -18.8, sw * 2.6, -12.4); fillEl(lk.skin, sw * 2.8, -11.5, 1.2, 1.2);
+        if (extra === "sip") { fillRR("#f1f3fa", 2.4, -14.2, 2.6, 3, 0.5); stroke(armC, 2.5, 0, -18.8, 3, -14); }
+        return;
+      }
+      stroke(mix(lk.pants, "#000000", 0.1), 3.2, -2.1, -11, -2.1 - sw * 0.7, -1.6); stroke(lk.pants, 3.2, 2.1, -11, 2.1 + sw * 0.7, -1.6);
+      if (sw) { g.globalAlpha = 1; }
+      fillRR("#f1f3fa", -4, -2, 3.8, 2, 1); fillRR("#f1f3fa", 0.2, -2, 3.8, 2, 1); fillRR(C_DARK, -4, -0.9, 3.8, 0.9, 0.4); fillRR(C_DARK, 0.2, -0.9, 3.8, 0.9, 0.4);
+      hairBack(lk, cy, false);
+      stroke(skinD, 2.6, 0, -21.4, 0, -19);
+      torso(lk, -20.4, 10.4, 10.2, !back);
+      var lift = extra === "sip" ? 1 : 0;
+      stroke(armC, 2.7, -5, -19, -5.7, -12 + (sw > 0 ? 1 : 0)); fillEl(lk.skin, -5.8, -10.8 + (sw > 0 ? 1 : 0), 1.3, 1.3);
+      if (lift) { stroke(armC, 2.7, 5, -19, 6.4, -15); fillEl(lk.skin, 5.9, -14.2, 1.3, 1.3); fillRR("#f1f3fa", 5.6, -18, 2.8, 3, 0.5); }
+      else { stroke(armC, 2.7, 5, -19, 5.7, -12 + (sw < 0 ? 1 : 0)); fillEl(lk.skin, 5.8, -10.8 + (sw < 0 ? 1 : 0), 1.3, 1.3); }
+      if (back) { hairTop(lk, 0, cy, false, true); if (lk.acc === 2) { g.strokeStyle = "#cfd6ea"; g.lineWidth = 0.8; g.beginPath(); g.arc(0, cy - 0.6, 4.7, Math.PI * 1.02, Math.PI * 1.98); g.stroke(); fillEl(lk.shirt, -4.3, cy + 0.6, 1.2, 1.7); fillEl(lk.shirt, 4.3, cy + 0.6, 1.2, 1.7); } return; }
+      faceFront(lk, 0, cy, skinD); hairTop(lk, 0, cy, false, false); faceDetail(lk, 0, cy, skinD);
+    });
   }
 
   /** A person from behind at a desk: head, shoulders and the arms at work, with the back of the chair in front. Cost: O(1). */
   function drawSeated(p, t, working) {
-    var lk = p.look, ox = Math.round(p.x) - 6, oy = Math.round(p.y) - 24, fr = reduce ? 0 : Math.floor(t * 8);
-    function P(c, rx, ry, w, h) { R(c, ox + rx, oy + ry, w, h); }
-    var skinD = mix(lk.skin, "#000000", 0.18), shirtD = mix(lk.shirt, "#000000", 0.28);
-    P(lk.hair, 2, 0, 8, 9); P(lk.skin, 1, 4, 1, 2); P(lk.skin, 10, 4, 1, 2);
-    if (lk.style === 1) P(lk.hair, 1, 3, 10, 9);
-    if (lk.style === 2) P(lk.hair, 4, -2, 4, 3);
-    if (lk.acc === 2) { P("#c9d2ea", 1, 2, 1, 5); P("#c9d2ea", 10, 2, 1, 5); P("#c9d2ea", 2, 0, 8, 1); }
-    P(skinD, 5, 9, 2, 1);
-    P(lk.shirt, 1, 10, 10, 8); P(shirtD, 1, 17, 10, 1);
-    var a = working ? fr % 2 : 0, b = working ? (fr + 1) % 2 : 0;
-    P(lk.shirt, 0, 11 - a, 2, 5); P(lk.shirt, 10, 11 - b, 2, 5);
-    P(lk.skin, 0, 10 - a, 2, 1); P(lk.skin, 10, 10 - b, 2, 1);
-    // the back of the chair, in front of the person
-    P("#2a3452", 1, 13, 10, 10); P("#3c4a70", 1, 13, 10, 1); P("#1c2540", 1, 22, 10, 1); P("#1c2540", 5, 23, 2, 3);
+    var lk = p.look, fr = reduce ? 0 : Math.floor(t * 8), skinD = mix(lk.skin, "#000000", 0.16);
+    var a = working ? fr % 2 : 0, b = working ? (fr + 1) % 2 : 0, armC = lk.fit === 1 ? mix(lk.shirt, "#1c2233", 0.55) : lk.shirt;
+    at(Math.round(p.x), Math.round(p.y), false, function () {
+      var cy = -19.6;
+      hairBack(lk, cy, false);
+      stroke(skinD, 2.6, 0, -16.6, 0, -14.6);
+      fillRR(armC, -5.6, -15.8, 11.2, 8, 3.2);
+      stroke(armC, 2.5, -5, -14, -5.6, -16.4 - a); stroke(armC, 2.5, 5, -14, 5.6, -16.4 - b);
+      fillEl(lk.skin, -5.6, -17.2 - a, 1.2, 1.2); fillEl(lk.skin, 5.6, -17.2 - b, 1.2, 1.2);
+      hairTop(lk, 0, cy, false, true);
+      if (lk.acc === 2) { g.strokeStyle = "#cfd6ea"; g.lineWidth = 0.8; g.beginPath(); g.arc(0, cy - 0.6, 4.7, Math.PI * 1.02, Math.PI * 1.98); g.stroke(); fillEl(lk.shirt, -4.3, cy + 0.6, 1.2, 1.7); fillEl(lk.shirt, 4.3, cy + 0.6, 1.2, 1.7); }
+      // the back of the chair, in front of the person
+      fillRR(TH.chair, -5.6, -11.2, 11.2, 10.4, 2.6); fillRR(TH.chairHi, -5.6, -11.2, 11.2, 1.3, 0.8); fillRR(TH.chairDk, -5.6, -2, 11.2, 1.2, 0.6); fillRR(TH.chairDk, -1, -0.9, 2, 3, 0.5);
+    });
   }
 
   /** A person on the sofa. Cost: O(1). */
   function drawSitter(x, fy, lk) {
-    var ox = Math.round(x) - 6, oy = Math.round(fy) - 24;
-    function P(c, rx, ry, w, h) { R(c, ox + rx, oy + ry, w, h); }
-    var skinD = mix(lk.skin, "#000000", 0.18);
-    P(lk.skin, 2, 1, 8, 8); P(lk.hair, 2, 0, 8, 3); P(lk.hair, 2, 3, 1, 2); P(lk.hair, 9, 3, 1, 2);
-    if (lk.style === 1) { P(lk.hair, 1, 2, 1, 9); P(lk.hair, 10, 2, 1, 9); }
-    if (lk.style === 2) P(lk.hair, 4, -2, 4, 3);
-    P(C_DARK, 4, 5, 1, 2); P(C_DARK, 7, 5, 1, 2); P(skinD, 5, 8, 2, 1);
-    if (lk.acc === 1) { P(C_DARK, 3, 4, 3, 1); P(C_DARK, 6, 4, 3, 1); P(C_DARK, 3, 4, 1, 3); P(C_DARK, 8, 4, 1, 3); }
-    P(skinD, 5, 9, 2, 1); P(lk.shirt, 1, 10, 10, 7); P(lk.skin, 0, 14, 2, 3); P(lk.skin, 10, 14, 2, 3);
-    P(C_PANTS, 2, 17, 8, 3); P(C_SHOE, 2, 20, 3, 1); P(C_SHOE, 7, 20, 3, 1);
+    var skinD = mix(lk.skin, "#000000", 0.16), armC = lk.fit === 1 ? mix(lk.shirt, "#1c2233", 0.55) : lk.shirt;
+    at(Math.round(x), Math.round(fy), false, function () {
+      var cy = -19.2;
+      hairBack(lk, cy, false);
+      stroke(skinD, 2.6, 0, -16.4, 0, -14.5);
+      torso(lk, -15.6, 8.4, 10, false);
+      stroke(armC, 2.6, -5, -14.2, -5.4, -9.4); fillEl(lk.skin, -5.4, -8.4, 1.2, 1.2); stroke(armC, 2.6, 5, -14.2, 5.4, -9.4); fillEl(lk.skin, 5.4, -8.4, 1.2, 1.2);
+      fillRR(lk.pants, -4.8, -8.4, 9.6, 3.6, 1.6); fillRR("#f1f3fa", -4.6, -5.2, 3.8, 1.8, 0.9); fillRR("#f1f3fa", 0.8, -5.2, 3.8, 1.8, 0.9);
+      faceFront(lk, 0, cy, skinD); hairTop(lk, 0, cy, false, false); faceDetail(lk, 0, cy, skinD);
+    });
   }
 
   /** A little speech bubble with a picture or dots in it. Cost: O(1). */
@@ -448,7 +507,7 @@
   }
 
   // ---- furniture
-  var WOOD = "#9a7752", WOOD_HI = "#b48d63", WOOD_FRONT = "#6b5037", WOOD_DK = "#4a3826";
+  var WOOD = TH.wood, WOOD_HI = TH.woodHi, WOOD_FRONT = TH.woodFront, WOOD_DK = TH.woodDk;
   /** A desk with its monitor, keyboard and whatever lies on it. Cost: O(1). */
   function drawDesk(d, st, t) {
     var x = d.x, y = d.y, col = ROLE[d.role].color, busy = !!st;
@@ -485,7 +544,7 @@
   /** The chair at a desk when nobody sits in it. Cost: O(1). */
   function drawEmptyChair(d) {
     var x = d.seat.x - 6, y = d.seat.y - 2;
-    R("#2a3452", x, y, 12, 9); R("#3c4a70", x, y, 12, 1); R("#1c2540", x, y + 8, 12, 1); R("#1c2540", x + 5, y + 9, 2, 3);
+    at(x + 6, y + 12, false, function () { fillRR(TH.chair, -6, -12, 12, 10.4, 2.6); fillRR(TH.chairHi, -6, -12, 12, 1.3, 0.8); fillRR(TH.chairDk, -6, -3, 12, 1.2, 0.6); fillRR(TH.chairDk, -1, -1.9, 2, 3, 0.5); });
   }
 
   /** A pile of folders on a tray, at most eight high. Cost: O(min(n, 8)). */
@@ -980,6 +1039,7 @@
     var on = v === "office";
     galaxy.forEach(function (e) { if (e) e.hidden = on; });
     if (modes) modes.hidden = on;
+    var shl = document.getElementById("mapshape-l"); if (shl) shl.hidden = on;
     wrapEl.hidden = !on; if (officeHint) officeHint.hidden = !on;
     buttons.forEach(function (b) { b.setAttribute("aria-pressed", b.getAttribute("data-map-view") === v ? "true" : "false"); });
     try { if (!keep) localStorage.setItem("tasklane.mapview", v); } catch (e) { /* private mode */ }
@@ -987,6 +1047,8 @@
     document.dispatchEvent(new CustomEvent("tasklane:view", { detail: v }));
     if (on) start(); else stop();
   }
+  try { applyLook(localStorage.getItem("tasklane.maplook") || "calm"); } catch (e) { /* private mode */ }
+  document.addEventListener("tasklane:look", function (e) { applyLook(e.detail); if (active) resize(); });
   buttons.forEach(function (b) { b.addEventListener("click", function () { setView(b.getAttribute("data-map-view")); }); });
   var want = "galaxy";
   try { want = new URLSearchParams(location.search).get("view") || localStorage.getItem("tasklane.mapview") || "galaxy"; } catch (e) { /* ignore */ }
