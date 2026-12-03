@@ -257,7 +257,9 @@ async fn a_run_still_going_at_the_drain_deadline_is_given_back_with_no_attempt_u
 async fn a_run_that_ends_within_the_drain_time_is_not_interrupted() {
     let Some(d) = db().await else { return };
     let orch = d.orch("host-1-aaaaaaaa");
-    let (_t, j) = d.ticket("T-plain").await;
+    // The fake engine holds a ref with "slow" in it for 2.5 s. A run that took a few milliseconds could end between
+    // two looks of `wait_running` (50 ms apart) and the test would say that the job never started.
+    let (_t, j) = d.ticket("T-slow-ends").await;
     let (stop_tx, stop_rx) = watch::channel(false);
     let tasks = runtime::spawn_workers(&orch, 1, &stop_rx);
     wait_running(&d, j).await;
