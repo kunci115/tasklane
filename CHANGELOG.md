@@ -1,13 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.10 (2026-12-03)
 
-### Changed
+A new look for the Live map and the office. **There is no new migration**: the database is the one alpha.9 uses. The choice of look is kept in the browser.
+
 - The office follows the flow of the work: Inbox, Triage, Developers, CI lab, Review, You (approvals), Release and the Break room, left to right and top to bottom, with faint arrows along the lanes and a flatter floor. On a phone width the room is laid out in four rows of two and fits the screen without sideways scrolling.
 - The Live map has a Look choice (Calm, Galaxy, Blueprint, Sunset) that colours both the galaxy and the office, and the galaxy a Shape choice (Rings or Spiral). The choice is kept in the browser. Galaxy adds a starfield and nebula, Blueprint a drawing-paper grid.
 - The office people are drawn as small figures with hair styles, glasses or headsets, outfits (hoodie, jacket, t-shirt), arms and trainers, instead of blocks. The office takes the Look too (night, daylight, warm).
-
-
 - **All the README's pictures and the demo animation show the new console.** The setup steps (first start, connect GitHub, connect the agent), Health & setup, the last 24 hours and the disk, the AI tools' activity and the replay were still in the old look; the animation now goes from the Overview to a decision, its change and the Office view. Pictures only.
 - **A restart test no longer fails now and then in CI** (`a_run_that_ends_within_the_drain_time_is_not_interrupted`, "the job never started"): its ticket finished in a few milliseconds and the test could miss it running. Tests only.
 
