@@ -1039,7 +1039,7 @@
     var on = v === "office";
     galaxy.forEach(function (e) { if (e) e.hidden = on; });
     if (modes) modes.hidden = on;
-    var shl = document.getElementById("mapshape-l"); if (shl) shl.hidden = on;
+    var shl = document.getElementById("mapshape-l"); if (shl) shl.style.display = on ? "none" : "";
     wrapEl.hidden = !on; if (officeHint) officeHint.hidden = !on;
     buttons.forEach(function (b) { b.setAttribute("aria-pressed", b.getAttribute("data-map-view") === v ? "true" : "false"); });
     try { if (!keep) localStorage.setItem("tasklane.mapview", v); } catch (e) { /* private mode */ }
