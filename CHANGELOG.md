@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.9 (2026-12-03)
+
+A new look for the console, and a few things that make it quicker to use. **There is no new migration**: the database is the one alpha.8 uses. **The console now follows the system's light or dark setting** unless you chose one with the theme button (it used to start dark).
 
 - **The Overview says what changed since you last looked, and how much disk is free.** A line under the title reads "Since you last looked, 3 h ago: 1 merged, 2 new tickets, 1 now waiting for you." (nothing is shown on a first visit). A visit lasts until half an hour passes without a page load, so a reload keeps the same starting point. The strip shows the free disk space of the data directory, marked when it is below the limit development waits for; it is read at most every 30 seconds. No migration.
 - **Ask the AI starts with the asking.** The start page has a box for a first question; Enter sends it (Shift and Enter make a new line, and a phone's Enter stays a new line) and the answer streams into the new conversation. The repository of your latest conversation is chosen for you. Leaving the box empty starts a blank conversation as before. No migration.
