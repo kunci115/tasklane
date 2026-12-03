@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **All the README's pictures and the demo animation show the new console.** The setup steps (first start, connect GitHub, connect the agent), Health & setup, the last 24 hours and the disk, the AI tools' activity and the replay were still in the old look; the animation now goes from the Overview to a decision, its change and the Office view. Pictures only.
+- **A restart test no longer fails now and then in CI** (`a_run_that_ends_within_the_drain_time_is_not_interrupted`, "the job never started"): its ticket finished in a few milliseconds and the test could miss it running. Tests only.
+
 ## 0.1.0-alpha.9 (2026-12-03)
 
 A new look for the console, and a few things that make it quicker to use. **There is no new migration**: the database is the one alpha.8 uses. **The console now follows the system's light or dark setting** unless you chose one with the theme button (it used to start dark).
