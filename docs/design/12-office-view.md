@@ -96,7 +96,10 @@ developer when `TASKLANE_MAX_DEV` is above two) leave the extra task without a c
 
 * Live only. The replay of the galaxy has no counterpart here; it would need who-sat-where to be derived from the audit
   events, which hold the state a ticket went to but not which agent held it.
-* At most two developer desks. A narrow screen scrolls the room sideways instead of laying it out again in a column.
+* At most two developer desks. The parts of the office stand in the order the work flows (Inbox, Triage, Developers, CI lab,
+  Review, You, Release, Break room), reading left to right and top to bottom. A wide page shows two rows of four; a page
+  narrower than 560 px shows four rows of two, so a phone shows the whole room without scrolling sideways. `layoutFor(n, mode)`
+  builds either; each part keeps the size it was designed in and its furniture is moved down or up to its row (`dy`).
 * The people do not remember a walk across a reload (they are placed where they should be), and nothing is heard.
 * The names and faces are fixed. Showing the model behind a desk waits for the engine to report which model ran.
 
