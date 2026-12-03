@@ -63,8 +63,8 @@ test("an employee looks the same every time and wears the colour of the role", (
 });
 
 test("the room has the desks the settings allow, all inside the room and none on another", () => {
-  for (const n of [undefined, 0, 1, 2, 3, 40]) {
-    const L = o.layoutFor(n);
+  for (const [n, mode] of [undefined, 0, 1, 2, 3, 40].flatMap((k) => [[k, "wide"], [k, "tall"]])) {
+    const L = o.layoutFor(n, mode);
     const by = (r) => L.desks.filter((d) => d.role === r).length;
     assert.equal(by("triage"), 2);
     assert.equal(by("review"), 2);
@@ -73,7 +73,7 @@ test("the room has the desks the settings allow, all inside the room and none on
     for (const d of L.desks) {
       const s = L.stations[d.role];
       assert.ok(d.x >= s.x0 && d.x + d.w <= s.x0 + s.w, d.id + " stands in its own part of the office");
-      assert.ok(d.x >= 0 && d.x + d.w <= o.W && d.y > 0 && d.seat.y < o.H);
+      assert.ok(d.x >= 0 && d.x + d.w <= L.w && d.y > 0 && d.seat.y < L.h);
     }
     for (let i = 0; i < L.desks.length; i++) {
       for (let j = i + 1; j < L.desks.length; j++) {
@@ -83,17 +83,29 @@ test("the room has the desks the settings allow, all inside the room and none on
       }
     }
     // the stations tile each row exactly
-    for (const row of ["A", "B"]) {
+    for (let row = 0; row < L.rows; row++) {
       const list = Object.values(L.stations).filter((s) => s.row === row).sort((p, q) => p.x0 - q.x0);
       let x = 0;
       for (const s of list) { assert.equal(s.x0, x); x += s.w; }
-      assert.equal(x, o.W);
+      assert.equal(x, L.w);
     }
   }
 });
 
-test("anybody can walk from anywhere to any desk or corner of the break room, by lanes that turn at right angles", () => {
-  const L = o.layoutFor(2), g = o.buildGraph(L);
+test("the parts stand in the order the work flows, in a wide room and in a tall one", () => {
+  const order = ["inbox", "triage", "develop", "ci", "review", "you", "runner", "lounge"];
+  for (const mode of ["wide", "tall"]) {
+    const L = o.layoutFor(2, mode);
+    const read = Object.values(L.stations).sort((p, q) => p.row - q.row || p.x0 - q.x0).map((s) => s.key);
+    assert.deepEqual(read, order, mode + " reads left to right and top to bottom");
+  }
+  assert.equal(o.layoutFor(2, "wide").rows, 2);
+  assert.equal(o.layoutFor(2, "tall").rows, 4);
+  assert.ok(o.layoutFor(2, "tall").w <= 420, "a tall room fits a phone");
+});
+
+for (const mode of ["wide", "tall"]) test("anybody can walk from anywhere to any desk or corner of the break room, by lanes that turn at right angles (" + mode + ")", () => {
+  const L = o.layoutFor(2, mode), g = o.buildGraph(L);
   const targets = L.desks.map((d) => "seat:" + d.id).concat(L.spots.map((s) => "spot:" + s.id));
   for (const from of targets) {
     for (const to of targets) {

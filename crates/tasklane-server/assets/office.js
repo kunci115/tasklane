@@ -7,7 +7,7 @@
   "use strict";
 
   // ------------------------------------------------------------------ tables
-  var W = 640, H = 288;                     // the room, in logical pixels; the canvas scales it to the page
+  var W = 736, H = 288;                     // the room, in logical pixels (set from the layout); the canvas scales it to the page
   var ROLE = {
     triage: { color: "#5b9bf0", title: "Triage" },
     develop: { color: "#ff8a3d", title: "Developer" },
@@ -87,40 +87,66 @@
     };
   }
 
-  // the room: two rows of stations, a lane to walk along beneath each row
-  var ROWA = 32, ROWB = 158, DESKA = 60, DESKB = 190, WALKA = 132, WALKB = 262, DW = 40, PITCH = 64;
+  // the room: stations in the order the work flows, reading left to right and top to bottom, a lane to walk along under each row.
+  // On a wide page there are two rows of four, on a narrow one four rows of two (`layoutFor(n, "tall")`), so a phone shows all of it.
+  var ROW0 = 32, ROWPITCH = 126, DESKOFF = 28, WALKOFF = 100, DW = 40, PITCH = 64;
+  // how each part was drawn: its width, and the top of the row it was drawn in (its furniture is drawn there and then moved down or up)
+  var DESIGN = { inbox: { w: 120, y0: 32 }, triage: { w: 152, y0: 32 }, you: { w: 168, y0: 32 }, lounge: { w: 200, y0: 32 },
+    develop: { w: 136, y0: 158 }, ci: { w: 136, y0: 158 }, review: { w: 152, y0: 158 }, runner: { w: 216, y0: 158 } };
+  var ROWSET = {
+    wide: [["inbox", "triage", "develop", "ci"], ["review", "you", "runner", "lounge"]],
+    tall: [["inbox", "triage"], ["develop", "ci"], ["review", "you"], ["runner", "lounge"]]
+  };
 
-  /** Where everything stands, for this many developer desks (one or two). Cost: O(D) in the number of desks (at most 8). */
-  function layoutFor(devDesks) {
-    var n = Math.max(1, Math.min(2, (devDesks | 0) || 2));
-    var st = {}, x = 0;
-    [["inbox", 120], ["triage", 152], ["you", 168], ["lounge", 200]].forEach(function (r) { st[r[0]] = { key: r[0], x0: x, w: r[1], y0: ROWA, row: "A" }; x += r[1]; });
-    x = 0;
-    [["develop", 136], ["ci", 136], ["review", 152], ["runner", 216]].forEach(function (r) { st[r[0]] = { key: r[0], x0: x, w: r[1], y0: ROWB, row: "B" }; x += r[1]; });
+  /**
+   * Where everything stands, for this many developer desks (one or two) and this shape of room ("wide" or "tall").
+   * Every part keeps the size it was designed in; what is left of a row is shared out as space round the parts.
+   * Cost: O(D) in the number of desks (at most 8).
+   */
+  function layoutFor(devDesks, mode) {
+    var n = Math.max(1, Math.min(2, (devDesks | 0) || 2)), m = mode === "tall" ? "tall" : "wide", rows = ROWSET[m];
+    var width = 0;
+    rows.forEach(function (keys) { var sum = 0; keys.forEach(function (k) { sum += DESIGN[k].w; }); width = Math.max(width, sum); });
+    var st = {}, laneY = [];
+    rows.forEach(function (keys, ri) {
+      var sum = 0, x = 0, y0 = ROW0 + ROWPITCH * ri;
+      keys.forEach(function (k) { sum += DESIGN[k].w; });
+      var extra = width - sum, per = Math.floor(extra / keys.length);
+      laneY.push(y0 + WALKOFF);
+      keys.forEach(function (k, ki) {
+        var w = DESIGN[k].w + per + (ki === keys.length - 1 ? extra - per * keys.length : 0), pad = Math.floor((w - DESIGN[k].w) / 2);
+        st[k] = { key: k, x0: x, w: w, y0: y0, row: ri, ix: x + pad, dy: y0 - DESIGN[k].y0 };
+        x += w;
+      });
+    });
+    var height = ROW0 + ROWPITCH * rows.length + 4;
     var desks = [];
-    function row(role, count, y, walkY) {
+    function row(role, count) {
       for (var i = 0; i < count; i++) {
-        var dx = st[role].x0 + 12 + i * PITCH;
-        desks.push({ id: role + i, role: role, i: i, name: NAMES[role][i], x: dx, y: y, w: DW, walkY: walkY, station: role,
-          seat: { x: dx + DW / 2, y: y + 21 } });
+        var dx = st[role].ix + 12 + i * PITCH, dy = st[role].y0 + DESKOFF;
+        desks.push({ id: role + i, role: role, i: i, name: NAMES[role][i], x: dx, y: dy, w: DW, walkY: st[role].y0 + WALKOFF, station: role,
+          seat: { x: dx + DW / 2, y: dy + 21 } });
       }
     }
-    row("triage", 2, DESKA, WALKA);
-    row("develop", n, DESKB, WALKB);
-    row("review", 2, DESKB, WALKB);
-    row("runner", 2, DESKB, WALKB);
-    var lx = st.lounge.x0;
+    row("triage", 2); row("develop", n); row("review", 2); row("runner", 2);
+    var lg = st.lounge, lx = lg.ix, ldy = lg.dy;
     var spots = [
       { id: 0, x: lx + 26, y: 80, kind: "sofa" }, { id: 1, x: lx + 46, y: 80, kind: "sofa" }, { id: 2, x: lx + 66, y: 80, kind: "sofa" },
       { id: 3, x: lx + 122, y: 78, kind: "coffee" }, { id: 4, x: lx + 153, y: 78, kind: "cooler" },
       { id: 5, x: lx + 92, y: 124, kind: "table" }, { id: 6, x: lx + 144, y: 124, kind: "table" }, { id: 7, x: lx + 176, y: 112, kind: "window" }
-    ];
-    var anchor = {
-      inbox: { x: st.inbox.x0 + 64, y: 64 }, triage: { x: st.triage.x0 + st.triage.w - 22, y: 100 }, you: { x: st.you.x0 + 70, y: 76 },
-      develop: { x: st.develop.x0 + st.develop.w - 22, y: 240 }, ci: { x: st.ci.x0 + 66, y: 206 }, review: { x: st.review.x0 + st.review.w - 22, y: 240 },
-      runner: { x: st.runner.x0 + 138, y: 240 }, done: { x: st.runner.x0 + 180, y: 248 }, door: { x: -10, y: 110 }
+    ].map(function (sp) { sp.y += ldy; return sp; });
+    // anchors as they were designed (the furniture is drawn there, then moved by the part's `dy`) and as they stand now
+    function A(k, ox, oy) { return { x: st[k].ix + ox, y: oy }; }
+    var design = {
+      inbox: A("inbox", 64, 64), triage: A("triage", 130, 100), you: A("you", 70, 76), develop: A("develop", 114, 240), ci: A("ci", 66, 206),
+      review: A("review", 130, 240), runner: A("runner", 138, 240), done: A("runner", 180, 248), door: { x: -10, y: 110 }
     };
-    return { w: W, h: H, stations: st, desks: desks, spots: spots, anchor: anchor, devDesks: n };
+    var anchor = {};
+    Object.keys(design).forEach(function (k) { var owner = k === "done" ? "runner" : k; anchor[k] = { x: design[k].x, y: design[k].y + (st[owner] ? st[owner].dy : 0) }; });
+    // the clock goes in the gap between two windows of the top wall
+    var windows = Math.floor((width - 14) / 90), clockX = 14 + Math.max(0, Math.min(windows - 2, 5)) * 90 + 65;
+    return { w: width, h: height, mode: m, rows: rows.length, laneY: laneY, clockX: clockX, windows: windows, stations: st, desks: desks, spots: spots,
+      anchor: anchor, anchorD: design, devDesks: n };
   }
 
   /** The lanes people walk along, as nodes and links. Cost: O(V log V), V at most ~70 nodes. */
@@ -128,23 +154,25 @@
     var nodes = {}, edges = {};
     function node(id, x, y) { nodes[id] = { x: x, y: y }; edges[id] = edges[id] || []; return id; }
     function link(a, b) { edges[a].push(b); edges[b].push(a); }
-    var lanes = { A: [], B: [] }, laneY = { A: WALKA, B: WALKB };
-    function onLane(row, x) {
-      var id = row + ":" + Math.round(x);
-      if (!nodes[id]) { node(id, Math.round(x), laneY[row]); lanes[row].push(id); }
+    var lanes = [];
+    L.laneY.forEach(function () { lanes.push([]); });
+    function onLane(r, x) {
+      var id = "r" + r + ":" + Math.round(x);
+      if (!nodes[id]) { node(id, Math.round(x), L.laneY[r]); lanes[r].push(id); }
       return id;
     }
-    ["A", "B"].forEach(function (r) { onLane(r, 6); onLane(r, 634); });
-    // vertical aisles at the boundaries of the bottom row
-    var s = L.stations, aisles = [s.ci.x0, s.review.x0, s.runner.x0];
-    aisles.forEach(function (x) { link(onLane("A", x), onLane("B", x)); });
+    lanes.forEach(function (_, r) { onLane(r, 6); onLane(r, L.w - 6); });
+    // vertical aisles at the left edge of every part that has a row above it
+    var s = L.stations;
+    Object.keys(s).forEach(function (k) { if (s[k].row > 0 && s[k].x0 > 0) link(onLane(s[k].row - 1, s[k].x0), onLane(s[k].row, s[k].x0)); });
+    for (var r1 = 1; r1 < lanes.length; r1++) link(onLane(r1 - 1, 6), onLane(r1, 6));
     L.desks.forEach(function (d) {
-      var lane = onLane(d.walkY === WALKA ? "A" : "B", d.seat.x), sid = node("seat:" + d.id, d.seat.x, d.seat.y);
+      var lane = onLane(L.laneY.indexOf(d.walkY), d.seat.x), sid = node("seat:" + d.id, d.seat.x, d.seat.y);
       link(lane, sid);
     });
-    // the break room: a lane of its own, joined to the lane below the top row
-    var lx = s.lounge.x0, ly = 92;
-    var join = onLane("A", lx + 76), lane0 = node("L:join", lx + 76, ly);
+    // the break room: a lane of its own, joined to the lane below its row
+    var lg = s.lounge, lx = lg.ix, ly = 92 + lg.dy;
+    var join = onLane(lg.row, lx + 76), lane0 = node("L:join", lx + 76, ly);
     link(join, lane0);
     var lounge = [lane0];
     L.spots.forEach(function (sp) {
@@ -155,9 +183,9 @@
     });
     lounge.sort(function (a, b) { return nodes[a].x - nodes[b].x; });
     for (var i = 1; i < lounge.length; i++) link(lounge[i - 1], lounge[i]);
-    ["A", "B"].forEach(function (r) {
-      lanes[r].sort(function (a, b) { return nodes[a].x - nodes[b].x; });
-      for (var j = 1; j < lanes[r].length; j++) link(lanes[r][j - 1], lanes[r][j]);
+    lanes.forEach(function (ln) {
+      ln.sort(function (a, b) { return nodes[a].x - nodes[b].x; });
+      for (var j = 1; j < ln.length; j++) link(ln[j - 1], ln[j]);
     });
     return { nodes: nodes, edges: edges };
   }
@@ -289,15 +317,15 @@
 
   var g = ctx, S = 1;          // where drawing goes and how many device pixels one logical pixel is
   var statCv = document.createElement("canvas"), lightCv = document.createElement("canvas");
-  var L = layoutFor(2), graph = buildGraph(L);
+  var L = layoutFor(2, "wide"), graph = buildGraph(L);
   var people = [], hits = [], flights = [], parts = [], pulses = [];
   var data = null, tickets = {}, seatOf = {}, fetchedAt = 0, active = false, raf = 0, timer = 0, ticker = 0, lastDraw = 0, lastTs = 0, hoverKey = null;
   var cards = {}, chips = {}, signs = {};
-  var stamp = { until: 0 };
+  var stamp = { until: 0 }, OY = 0;     // OY moves what is drawn down, for the furniture of a part that was drawn in another row
 
   /** Fills a rectangle, snapped to whole device pixels so edges stay sharp at any size. Cost: O(1). */
   function R(c, x, y, w, h) {
-    var x0 = Math.round(x * S), y0 = Math.round(y * S), x1 = Math.round((x + w) * S), y1 = Math.round((y + h) * S);
+    var x0 = Math.round(x * S), y0 = Math.round((y + OY) * S), x1 = Math.round((x + w) * S), y1 = Math.round((y + OY + h) * S);
     g.fillStyle = c; g.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
   }
   /** The same with some transparency. Cost: O(1). */
@@ -323,12 +351,13 @@
     var sctx = statCv.getContext("2d"); g = sctx;
     sctx.clearRect(0, 0, statCv.width, statCv.height);
     R(TH.floor, 0, 0, W, H);
-    for (var ty = 2; ty < H / 16; ty++) for (var tx = 0; tx < W / 16; tx++) { if ((tx + ty) % 2) RA(TH.tile, TH.tileA, tx * 16, ty * 16, 16, 16); }
     // the wall along the top
     R(TH.wall, 0, 0, W, 32); R(TH.wallTop, 0, 0, W, 2); R(TH.wallBot, 0, 29, W, 3); R(TH.wallLn, 0, 28, W, 1);
     var dp = daypart();
-    for (var wi = 0; wi < 7; wi++) {
+    for (var wi = 0; wi < L.windows; wi++) {
       var wx = 14 + wi * 90;
+      var ibx = L.stations.inbox.ix, trx = L.stations.triage.ix;
+      if ((wx + 40 > ibx + 10 && wx < ibx + 110) || (wx + 40 > trx + 90 && wx < trx + 142)) continue;      // the wall furniture of the inbox and the triage room stands there
       R("#0d1424", wx, 5, 40, 21);
       var sky = dp === "night" ? ["#0c1535", "#16224a"] : (dp === "dusk" ? ["#e0814e", "#6a4a9a"] : ["#7fc6f5", "#c3e8ff"]);
       R(sky[0], wx + 2, 7, 36, 9); R(sky[1], wx + 2, 16, 36, 8);
@@ -339,37 +368,42 @@
     }
     // carpets: one tint per part of the office
     Object.keys(L.stations).forEach(function (k) {
-      var s = L.stations[k], h = s.row === "A" ? 120 : 124, y0 = s.row === "A" ? 36 : 160;
+      var s = L.stations[k], h = s.row === L.rows - 1 ? 124 : 120, y0 = s.y0 + 4;
       RA(ZONE_COLOR[k], TH.carpet, s.x0 + 3, y0, s.w - 6, h);
       RA(ZONE_COLOR[k], 0.3, s.x0 + 3, y0, s.w - 6, 1); RA(ZONE_COLOR[k], 0.3, s.x0 + 3, y0 + h - 1, s.w - 6, 1);
       RA(ZONE_COLOR[k], 0.3, s.x0 + 3, y0, 1, h); RA(ZONE_COLOR[k], 0.3, s.x0 + s.w - 4, y0, 1, h);
     });
-    // the lanes between
-    RA("#000000", 0.16, 0, WALKA - 10, W, 22); RA("#000000", 0.16, 0, WALKB - 10, W, 22);
-    for (var lx = 4; lx < W; lx += 14) { RA("#ffffff", 0.07, lx, WALKA + 1, 6, 1); RA("#ffffff", 0.07, lx, WALKB + 1, 6, 1); }
+    // the lanes between, with a faint arrow now and then to show which way the work goes
+    L.laneY.forEach(function (ly) {
+      RA("#000000", 0.16, 0, ly - 10, W, 22);
+      for (var lx = 30; lx < W - 20; lx += 64) { RA("#ffffff", 0.1, lx, ly, 1, 1); RA("#ffffff", 0.1, lx - 1, ly - 1, 1, 3); RA("#ffffff", 0.1, lx - 2, ly - 2, 1, 5); }
+    });
     // glass round the office of the person who approves
     var y = L.stations.you;
-    RA("#9fd8ff", 0.35, y.x0 + 3, 36, 1, 120); RA("#9fd8ff", 0.35, y.x0 + y.w - 4, 36, 1, 120);
-    RA("#9fd8ff", 0.2, y.x0 + 3, 155, 52, 1); RA("#9fd8ff", 0.2, y.x0 + y.w - 56, 155, 52, 1);
+    RA("#9fd8ff", 0.35, y.x0 + 3, y.y0 + 4, 1, 120); RA("#9fd8ff", 0.35, y.x0 + y.w - 4, y.y0 + 4, 1, 120);
+    RA("#9fd8ff", 0.2, y.x0 + 3, y.y0 + 123, 52, 1); RA("#9fd8ff", 0.2, y.x0 + y.w - 56, y.y0 + 123, 52, 1);
     // a low wall between the rows, with gaps where people cross
-    var gaps = [L.stations.ci.x0, L.stations.review.x0, L.stations.runner.x0];
-    for (var gx = 0; gx < W; gx += 4) {
-      if (gaps.some(function (a) { return Math.abs(a - gx) < 14; })) continue;
-      R(TH.low, gx, 156, 4, 4); R(TH.lowHi, gx, 156, 4, 1);
+    var gaps = Object.keys(L.stations).map(function (k) { return L.stations[k]; }).filter(function (q) { return q.row > 0 && q.x0 > 0; }).map(function (q) { return q.x0; });
+    for (var ri = 1; ri < L.rows; ri++) {
+      var wy = ROW0 + ROWPITCH * ri - 2;
+      for (var gx = 0; gx < W; gx += 4) {
+        if (gaps.some(function (a) { return Math.abs(a - gx) < 14; })) continue;
+        R(TH.low, gx, wy, 4, 4); R(TH.lowHi, gx, wy, 4, 1);
+      }
     }
     // the door that new tickets come in through
     R("#0d1424", 0, 92, 9, 36); R("#2a3452", 1, 94, 7, 32); R("#3c4a70", 1, 94, 7, 1); R("#ffb800", 6, 110, 1, 2); RA("#ffffff", 0.06, 0, 128, 14, 2);
     // inbox: pigeonholes on the wall
-    var ib = L.stations.inbox;
+    var ib = L.stations.inbox; ib = { x0: ib.ix };
     R("#10172b", ib.x0 + 10, 8, 100, 20);
     for (var cx = 0; cx < 8; cx++) for (var cy = 0; cy < 2; cy++) { R("#1b2542", ib.x0 + 12 + cx * 12, 10 + cy * 9, 10, 8); if (rnd(cx * 3 + cy) > 0.5) R("#d9dfef", ib.x0 + 14 + cx * 12, 12 + cy * 9, 6, 4); }
     // a board on the wall of the triage room, with scribbles
-    var tr = L.stations.triage;
+    var tr = { x0: L.stations.triage.ix };
     R("#e8ecf6", tr.x0 + 90, 6, 52, 20); R("#aab3cc", tr.x0 + 90, 25, 52, 1);
     for (var sc = 0; sc < 4; sc++) R(sc % 2 ? "#5b9bf0" : "#7b86a6", tr.x0 + 94, 9 + sc * 4, 14 + Math.floor(rnd(sc + 4) * 26), 1);
     // rug of the break room
-    var lg = L.stations.lounge;
-    RA("#8a4b58", 0.22, lg.x0 + 70, 98, 112, 50); RA("#8a4b58", 0.35, lg.x0 + 70, 98, 112, 1); RA("#8a4b58", 0.35, lg.x0 + 70, 147, 112, 1);
+    var lg = L.stations.lounge; OY = lg.dy;
+    RA("#8a4b58", 0.22, lg.ix + 70, 98, 112, 50); RA("#8a4b58", 0.35, lg.ix + 70, 98, 112, 1); RA("#8a4b58", 0.35, lg.ix + 70, 147, 112, 1); OY = 0;
     g = ctx;
   }
 
@@ -622,8 +656,8 @@
       gr.addColorStop(0, "rgba(0,0,0," + a + ")"); gr.addColorStop(1, "rgba(0,0,0,0)");
       lc.fillStyle = gr; lc.fillRect((x - r) * S, (y - r) * S, r * 2 * S, r * 2 * S);
     }
-    Object.keys(L.stations).forEach(function (k) { var s = L.stations[k]; hole(s.x0 + s.w / 2, s.row === "A" ? 92 : 220, 96, 0.5); });
-    hole(L.stations.lounge.x0 + 100, 92, 90, 0.4);
+    Object.keys(L.stations).forEach(function (k) { var s = L.stations[k]; hole(s.x0 + s.w / 2, s.y0 + 60, 96, 0.5); });
+    hole(L.stations.lounge.ix + 100, 92 + L.stations.lounge.dy, 90, 0.4);
     lamps.forEach(function (d) { hole(d.x + DW / 2, d.y + 6, 58, 0.85); });
     lc.globalCompositeOperation = "source-over";
     g.drawImage(lightCv, 0, 0);
@@ -700,12 +734,13 @@
       hits.push({ x: d.x, y: d.y - 14, w: DW, h: 34, d: d });
     });
     // furniture of the room
-    var st = L.stations, a = L.anchor;
+    var st = L.stations, a = L.anchorD;
+    function sh(k, by, f) { var dy = st[k].dy; items.push({ by: by + dy, f: function () { OY = dy; f(); OY = 0; } }); }
     var counts = stackCounts(Object.keys(tickets).map(function (k) { return tickets[k]; }), attendedIds());
-    items.push({ by: 80, f: function () { drawCounter(st.inbox.x0 + 14, 56, 100); drawStack(a.inbox, counts.inbox.n, counts.inbox.level, t); } });
-    items.push({ by: 114, f: function () { R("#5a4630", a.triage.x - 10, a.triage.y - 4, 24, 16); R("#7a6044", a.triage.x - 10, a.triage.y - 4, 24, 2); drawStack({ x: a.triage.x + 2, y: a.triage.y - 4 }, counts.triage.n, counts.triage.level, t); } });
-    items.push({ by: 100, f: function () {
-      var x = st.you.x0 + 34, y = 64, need = counts.you.n;
+    sh("inbox", 80, function () { drawCounter(st.inbox.ix + 14, 56, 100); drawStack(a.inbox, counts.inbox.n, counts.inbox.level, t); });
+    sh("triage", 114, function () { R("#5a4630", a.triage.x - 10, a.triage.y - 4, 24, 16); R("#7a6044", a.triage.x - 10, a.triage.y - 4, 24, 2); drawStack({ x: a.triage.x + 2, y: a.triage.y - 4 }, counts.triage.n, counts.triage.level, t); });
+    sh("you", 100, function () {
+      var x = st.you.ix + 34, y = 64, need = counts.you.n;
       RA("#000000", 0.3, x + 2, y + 21, 78, 5);
       R(WOOD_DK, x + 3, y + 14, 4, 8); R(WOOD_DK, x + 69, y + 14, 4, 8);
       R(WOOD_HI, x, y, 76, 1); R("#b88f5c", x, y + 1, 76, 12); R(WOOD_FRONT, x, y + 13, 76, 5); R(WOOD_DK, x, y + 17, 76, 1);
@@ -718,29 +753,31 @@
       R("#ffd36a", x + 62 + ring, y - 5, 7, 5); R("#b88a1c", x + 61 + ring, y, 9, 1); R("#ffd36a", x + 65, y - 8, 1, 3);
       if (need && !reduce && Math.floor(t * 2) % 2) { RA("#ffb800", 0.5, x + 58, y - 10, 15, 2); }
       R("#2a3452", x + 28, y + 24, 14, 9); R("#3c4a70", x + 28, y + 24, 14, 1); R("#1c2540", x + 33, y + 33, 4, 3);
-    } });
-    items.push({ by: 246, f: function () { R("#5a4630", a.develop.x - 10, a.develop.y - 4, 24, 16); R("#7a6044", a.develop.x - 10, a.develop.y - 4, 24, 2); drawStack({ x: a.develop.x + 2, y: a.develop.y - 4 }, counts.develop.n, counts.develop.level, t); } });
-    items.push({ by: 230, f: function () { drawRack(st.ci.x0 + 18, 176, counts.ci.n, t); drawRack(st.ci.x0 + 52, 176, Math.max(0, counts.ci.n - 6), t); RA("#000000", 0.3, st.ci.x0 + 14, 228, 70, 4); } });
-    items.push({ by: 262, f: function () {
-      var x = st.ci.x0 + 54, y = 244;
+    });
+    sh("develop", 246, function () { R("#5a4630", a.develop.x - 10, a.develop.y - 4, 24, 16); R("#7a6044", a.develop.x - 10, a.develop.y - 4, 24, 2); drawStack({ x: a.develop.x + 2, y: a.develop.y - 4 }, counts.develop.n, counts.develop.level, t); });
+    sh("ci", 230, function () { drawRack(st.ci.ix + 18, 176, counts.ci.n, t); drawRack(st.ci.ix + 52, 176, Math.max(0, counts.ci.n - 6), t); RA("#000000", 0.3, st.ci.ix + 14, 228, 70, 4); });
+    sh("ci", 262, function () {
+      var x = st.ci.ix + 54, y = 244;
       R("#2a3452", x, y, 78, 6); R("#3c4a70", x, y, 78, 1); R("#10172b", x + 2, y + 6, 74, 4);
       for (var i = 0; i < 6; i++) { var on = i < counts.ci.n; R("#0b0f1a", x + 3 + i * 12, y - 12, 8, 12); R(on ? "#39ffb6" : "#1b3a30", x + 4 + i * 12, y - 11, 6, 10); if (on) RA("#39ffb6", 0.4, x + 2 + i * 12, y - 13, 10, 14); }
-    } });
-    items.push({ by: 246, f: function () { R("#5a4630", a.review.x - 10, a.review.y - 4, 24, 16); R("#7a6044", a.review.x - 10, a.review.y - 4, 24, 2); drawStack({ x: a.review.x + 2, y: a.review.y - 4 }, counts.review.n, counts.review.level, t); } });
-    items.push({ by: 246, f: function () { R("#5a4630", a.runner.x - 10, a.runner.y - 4, 24, 16); R("#7a6044", a.runner.x - 10, a.runner.y - 4, 24, 2); drawStack({ x: a.runner.x + 2, y: a.runner.y - 4 }, counts.runner.n, counts.runner.level, t); } });
-    items.push({ by: 254, f: function () {
+    });
+    sh("review", 246, function () { R("#5a4630", a.review.x - 10, a.review.y - 4, 24, 16); R("#7a6044", a.review.x - 10, a.review.y - 4, 24, 2); drawStack({ x: a.review.x + 2, y: a.review.y - 4 }, counts.review.n, counts.review.level, t); });
+    sh("runner", 246, function () { R("#5a4630", a.runner.x - 10, a.runner.y - 4, 24, 16); R("#7a6044", a.runner.x - 10, a.runner.y - 4, 24, 2); drawStack({ x: a.runner.x + 2, y: a.runner.y - 4 }, counts.runner.n, counts.runner.level, t); });
+    sh("runner", 254, function () {
       // a pallet of boxes: one for each merge of the day, at most twelve
       var m = Math.min(12, (data && data.merged_24h) || 0), px = a.done.x - 24, py = 248;
       R("#7a6044", px, py + 4, 48, 5); R("#5a4630", px, py + 8, 48, 2);
       for (var i = 0; i < m; i++) { var cx = px + 2 + (i % 4) * 11, cy = py - Math.floor(i / 4) * 9 - 4; R("#c9a36b", cx, cy, 10, 8); R("#e0bf86", cx, cy, 10, 1); R("#8a6a3a", cx + 4, cy, 2, 8); }
-    } });
-    var lg = st.lounge.x0;
-    items.push({ by: 76, f: function () { drawSofa(lg); } });
-    items.push({ by: 74, f: function () { drawCoffee(lg); drawCooler(lg); } });
-    items.push({ by: 122, f: function () { drawTable(lg, t); } });
-    items.push({ by: 150, f: function () { drawPlant(lg + 184, 126, true); } });
-    items.push({ by: 120, f: function () { drawPlant(st.inbox.x0 + 106, 98, true); drawPlant(st.you.x0 + st.you.w - 18, 104, false); } });
-    items.push({ by: 250, f: function () { drawPlant(st.ci.x0 + st.ci.w - 16, 232, false); drawPlant(st.runner.x0 + st.runner.w - 16, 190, true); } });
+    });
+    var lg = st.lounge.ix;
+    sh("lounge", 76, function () { drawSofa(lg); });
+    sh("lounge", 74, function () { drawCoffee(lg); drawCooler(lg); });
+    sh("lounge", 122, function () { drawTable(lg, t); });
+    sh("lounge", 150, function () { drawPlant(lg + 184, 126, true); });
+    sh("inbox", 120, function () { drawPlant(st.inbox.ix + 106, 98, true); });
+    sh("you", 120, function () { drawPlant(st.you.ix + 168 - 18, 104, false); });
+    sh("ci", 250, function () { drawPlant(st.ci.ix + 136 - 16, 232, false); });
+    sh("runner", 250, function () { drawPlant(st.runner.ix + 216 - 16, 190, true); });
     // people, and the chair of anybody who is not at a desk
     L.desks.forEach(function (d) { if (!busyDesk[d.id] || busyDesk[d.id].mode !== "seat") items.push({ by: d.seat.y + 1, f: function () { drawEmptyChair(d); } }); });
     people.forEach(function (p) {
@@ -780,7 +817,7 @@
       RA(q.c, Math.max(0, a), x, y, q.puff ? 3 + k * 3 : 2, q.puff ? 3 + k * 3 : 2);
     });
     // the clock on the wall
-    var cx = L.stations.lounge.x0 + 98, cy = 17, now = new Date();
+    var cx = L.clockX, cy = 17, now = new Date();
     R("#0d1424", cx - 10, cy - 10, 20, 20); R("#e9edff", cx - 8, cy - 8, 16, 16); R("#10172b", cx - 7, cy - 7, 14, 14); R("#e9edff", cx - 6, cy - 6, 12, 12);
     var mn = now.getMinutes() / 60 * 2 * Math.PI, hr = ((now.getHours() % 12) + now.getMinutes() / 60) / 12 * 2 * Math.PI;
     line("#10172b", cx, cy, cx + Math.round(Math.sin(mn) * 5), cy - Math.round(Math.cos(mn) * 5));
@@ -807,7 +844,7 @@
       var s = L.stations[k], e = el("div", "ozone"), dot = el("i"), tx = el("span", null, ZONE_LABEL[k]);
       dot.style.background = ZONE_COLOR[k];
       e.appendChild(dot); e.appendChild(tx);
-      e.style.left = pct(s.x0 + 6, W); e.style.top = pct((s.row === "A" ? WALKA : WALKB) - 24, H);
+      e.style.left = pct(s.x0 + 6, W); e.style.top = pct(s.y0 + WALKOFF - 24, H);
       zonesEl.appendChild(e);
       signs[k] = e;
       if (k !== "lounge" && k !== "ci") { var c = el("span", "ocount"); c.hidden = true; zonesEl.appendChild(c); chips[k] = c; }
@@ -821,7 +858,7 @@
       if (!a || !n) { c.hidden = true; return; }
       c.hidden = false; c.textContent = k === "done" ? n + " merged · 24 h" : (k === "ci" ? n + " in CI" : "×" + n);
       var ax, ay;
-      if (k === "ci") { ax = L.stations.ci.x0 + 56; ay = 253; }
+      if (k === "ci") { ax = L.stations.ci.ix + 56; ay = 253 + L.stations.ci.dy; }
       else if (k === "done") { ax = a.x - 58; ay = a.y - 50; }
       else { ax = a.x + 10; ay = a.y - 18; }
       c.style.left = pct(ax, W); c.style.top = pct(ay, H);
@@ -938,11 +975,10 @@
 
   // ---- data
   /** Takes in a new picture of the work: who sits where, which folders travel, what is waiting. Cost: O(A + P). */
-  function onData(d, t) {
+  function onData(d, t, instant) {
     var first = !data;
     if (first || (d.desks && d.desks.develop !== L.devDesks)) {
-      L = layoutFor(d.desks && d.desks.develop); graph = buildGraph(L); makePeople(); resize(); buildSigns(); seatOf = {};
-      Object.keys(cards).forEach(function (k) { cards[k].root.remove(); }); cards = {};
+      setLayout(d.desks && d.desks.develop, L.mode); resize();
     }
     data = d; fetchedAt = Date.now() / 1000;
     var next = {};
@@ -952,7 +988,7 @@
     if (prev) {
       Object.keys(next).forEach(function (id) {
         var p0 = prev[id], n0 = next[id];
-        if (p0 && p0.state === "ci_running" && (n0.state === "developing" || n0.state === "failed")) smoke({ x: L.stations.ci.x0 + 40, y: 216 }, t, "#ff7a8f");
+        if (p0 && p0.state === "ci_running" && (n0.state === "developing" || n0.state === "failed")) smoke({ x: L.stations.ci.ix + 40, y: 216 + L.stations.ci.dy }, t, "#ff7a8f");
       });
     }
     // a ticket that merged leaves the pipeline: the clerk stamps it
@@ -971,7 +1007,7 @@
     people.forEach(function (p) {
       var b = byDesk[p.deskId] || null;
       p.busy = b; p.ticket = b ? (b.ticket != null ? b.ticket : b.pull) : null;
-      send(p, b ? p.deskId : null, first);
+      send(p, b ? p.deskId : null, first || instant);
     });
     var counts = stackCounts(d.tickets, attendedIds());
     placeChips(counts); renderStrip(counts); renderSr(); renderCards();
@@ -997,8 +1033,17 @@
   }
 
   // ---- size and loop
+  /** Builds the room again, for this many developer desks and this shape; everybody goes back to the break room until the next picture. Cost: O(D + V). */
+  function setLayout(dev, mode) {
+    L = layoutFor(dev, mode); graph = buildGraph(L); W = L.w; H = L.h;
+    makePeople(); buildSigns(); seatOf = {};
+    Object.keys(cards).forEach(function (k) { cards[k].root.remove(); }); cards = {};
+    stage.style.setProperty("--ow", String(W)); stage.style.setProperty("--oh", String(H));
+  }
   function resize() {
     var css = Math.max(320, stage.clientWidth || wrapEl.clientWidth || 640);
+    var want = css < 560 ? "tall" : "wide";
+    if (want !== L.mode) { setLayout(L.devDesks, want); if (data) onData(data, performance.now() / 1000, true); }
     DPR = Math.min(window.devicePixelRatio || 1, 2);
     S = css * DPR / W;
     var cw = Math.round(W * S), chh = Math.round(H * S);

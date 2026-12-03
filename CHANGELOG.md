@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Changed
+- The office follows the flow of the work: Inbox, Triage, Developers, CI lab, Review, You (approvals), Release and the Break room, left to right and top to bottom, with faint arrows along the lanes and a flatter floor. On a phone width the room is laid out in four rows of two and fits the screen without sideways scrolling.
 - The Live map has a Look choice (Calm, Galaxy, Blueprint, Sunset) that colours both the galaxy and the office, and the galaxy a Shape choice (Rings or Spiral). The choice is kept in the browser. Galaxy adds a starfield and nebula, Blueprint a drawing-paper grid.
 - The office people are drawn as small figures with hair styles, glasses or headsets, outfits (hoodie, jacket, t-shirt), arms and trainers, instead of blocks. The office takes the Look too (night, daylight, warm).
 
