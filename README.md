@@ -39,7 +39,8 @@ It is the orchestration layer around an agent, not another agent: a durable job 
 ## Why tasklane
 
 - **You stay in control.** Each repository is `triage` (a person approves every plan) or `full` (hands-off, and it can ask about risky tickets). Risk levels come from fixed rules (migrations, auth, secrets, CI and deploy config, payments, personal data); the model can only raise a level, never lower it. A timer never approves anything.
-- **Approvals mean something.** An approval is bound to a hash of the exact plan or diff. Change one line and the approval no longer applies.
+- **Approvals mean something.** An approval is bound to a hash of the exact plan or diff, and the plan includes its acceptance criteria. Change one line and the approval no longer applies.
+- **The review does not take itself on trust.** The reviewer answers for each acceptance criterion, says what it did not check, and can be a different model than the developer (or two reviewers that do not see each other).
 - **The agent holds no keys.** The daemon pushes and merges with short-lived, single-repository tokens. The agent runs read-only, or in a locked-down Docker container with no secrets.
 - **Work survives crashes.** A Postgres queue with `SKIP LOCKED` claims, leases, heartbeats and fencing tokens means a job never runs twice and a dead worker's job is picked up again.
 - **Two installs do not collide.** An install claims a repository on GitHub with an atomic ref; a second install on the same repository stays out of the way.
@@ -50,10 +51,10 @@ It is the orchestration layer around an agent, not another agent: a durable job 
 
 ![How tasklane handles an issue: triage, risk level, approval when needed, development, re-check, pull request, CI, review, merge](docs/img/how-it-works.svg)
 
-1. **Triage.** A read-only agent reads the issue and the code and writes a plan. In `triage` mode the plan waits for a person; in `full` mode the ticket goes on by itself, unless the repository asks about risky tickets. A ticket made from a security alert, an app's report or an AI tool always waits for a person.
+1. **Triage.** A read-only agent reads the issue and the code and writes a plan with a few checkable acceptance criteria. In `triage` mode the plan waits for a person; in `full` mode the ticket goes on by itself, unless the repository asks about risky tickets. A ticket made from a security alert, an app's report or an AI tool always waits for a person.
 2. **Develop.** After approval (or at once in a `full` repository), the developer agent edits files in a throwaway git worktree. It cannot push.
 3. **Re-check.** tasklane scores the real diff with the same fixed rules. In `triage` mode (and in `full` with the risky-ticket setting) a protected path or a much bigger change than planned sends it back for approval of that exact diff.
-4. **Pull request, review, CI.** tasklane opens the PR and a second agent reviews the diff at once, so a change the reviewer sends back does not wait for a slow CI run on code that is about to change. Then it waits for your CI. Requested changes, and a red CI, go back to the developer, within a retry budget. Only a commit that was both approved and passed CI is merged.
+4. **Pull request, review, CI.** tasklane opens the PR and a second agent reviews the diff at once (it answers for each acceptance criterion and lists what it did not check; it can run on another model's engine, or be split in two reviewers), so a change the reviewer sends back does not wait for a slow CI run on code that is about to change. Then it waits for your CI. Requested changes, and a red CI, go back to the developer, within a retry budget. Only a commit that was both approved and passed CI is merged.
 5. **Merge.** Only the reviewed head commit is merged, into the repository's target branch (its default branch unless you set another, for example `dev`), and only if branch rules pass on the server. Promotion to production is outside the system.
 
 ## Quickstart
@@ -138,6 +139,7 @@ When something goes wrong (CI fails twice, three failed attempts, token budget u
 | Leaked credentials | The agent never sees tokens; the daemon uses short-lived per-run tokens scoped to one repository |
 | Runaway cost | Per-ticket token budget, attempt limits, a bounded queue, a pause-all switch |
 | A merge nobody reviewed | The merge step takes the exact reviewed commit; a retry never skips review |
+| A web page on another site reaching a local console (DNS rebinding) | A console bound to a loopback address answers only to `localhost`, `127.0.0.1`, `[::1]`, the host of `TASKLANE_PUBLIC_URL` and the names in `TASKLANE_ALLOWED_HOSTS`; any other `Host` gets `421` |
 | Two installs acting on one repository | Atomic ownership claim on GitHub; the loser skips the repository |
 | Stale tickets | Tickets nobody answers are closed as stale, never approved by time |
 
@@ -151,6 +153,7 @@ The agent can run **unsandboxed** only if you explicitly opt in; the default is 
 | Agent engine | Claude through the Claude Code CLI (API key or subscription token), or **any command-line coding agent** (Codex, Gemini CLI, Aider, ...) through the generic engine plug-in |
 | Isolation | Read-only agents for triage and review; developer in a git worktree, optionally inside a locked-down Docker container whose only way out is an allowlist proxy to the model API |
 | Roles | Owner and team approver, with different levels they may approve |
+| Review | A fixed list of eight reasons to hold a change back, one answer per acceptance criterion, a "not checked" list in the status comment and on the ticket page, an optional engine of its own for the reviewer (`TASKLANE_REVIEWER_ENGINE_CMD`) and an optional split in two reviewers (`TASKLANE_REVIEW_SPLIT=1`) |
 | Review loop | Collaborators' comments and change requests on the pull request are given back to the developer agent; the new change is re-scored, tested and reviewed again |
 | Chat | Telegram bot for questions and `/task`, approvals by button on a card laid out for a phone (who may decide, where the ticket came from), and the outcome of each ticket reported back to the group that raised it |
 | Console | Setup, approvals, tickets (search and paging), repositories, people, activity, live map (galaxy and office, with a choice of look), replay, Ask the AI, health |
@@ -192,11 +195,11 @@ The agent can run **unsandboxed** only if you explicitly opt in; the default is 
 
 ## Project status
 
-tasklane is **pre-release (0.1.0-alpha.10)**. Expect rough edges, and read the next two points before you rely on it.
+tasklane is **pre-release (0.1.0-alpha.11)**. Expect rough edges, and read the next two points before you rely on it.
 
 - **Verified:** the whole pipeline from issue to merge runs in tests against a real Postgres and git. Two supervised runs against live GitHub and live Claude (one-click App creation, subscription token, Docker sandbox) took issues to merged pull requests, two installs on one repository were run side by side, and the developer was shown to act on reported feedback inside the sandbox. They found and fixed seven bugs, listed in the [CHANGELOG](CHANGELOG.md).
 - **Run live with stand-ins:** a real daemon on a scratch database, with the test plug-in as ticket source and engine and a pretend `docker`, was driven through every console page, the pipeline (hands-off `full`, `triage` with approval and rejection from the console, `full` with the risky-ticket setting), MCP with its tools and the installer for Claude Desktop (the program from the downloaded file run by Node), the report and alert APIs, `/metrics`, the audit export, Ask the AI streaming, the disk cleaner, pause and resume, and the watchdog: 106 checks passed. The optional GBrain gateway and the MCP tools that use it were also run against a real GBrain 0.60 (reads, one-source isolation, notes with their censoring), not with a model.
-- **Not yet run for real:** Telegram (fake API only), more than one approver, and the newest features, which are tested against a stand-in ticket source and model only: the Pull requests page (AI review and Merge), New project (and planning it with the AI), the branch pull requests go to, closing an issue once its change reaches the default branch, people with their own sign-in and model account, the developer's browser, messages to a running agent, pictures and PDFs in issues, the SIEM endpoints, Cursor, Codex and the other AI tools over MCP (only the Claude Code CLI was tried), the installer for Claude Desktop in the app itself, the GBrain tools with a model and the Docker route of the GBrain tutorial, and the Knowledge page's tool broker with the Claude CLI in Docker (it was exercised with a fake agent and a real local HTTP server). The checklist for running them once on a throwaway organization is in [docs/real-run-checklist.md](docs/real-run-checklist.md). GitHub webhooks have run for real (issue and comment events through a tunnel).
+- **Not yet run for real:** Telegram (fake API only), more than one approver, and the newest features, which are tested against a stand-in ticket source and model only: the acceptance criteria and the answers to them (so whether a model writes good ones is not known), the reviewer on a second engine, the split review, the Pull requests page (AI review and Merge), New project (and planning it with the AI), the branch pull requests go to, closing an issue once its change reaches the default branch, people with their own sign-in and model account, the developer's browser, messages to a running agent, pictures and PDFs in issues, the SIEM endpoints, Cursor, Codex and the other AI tools over MCP (only the Claude Code CLI was tried), the installer for Claude Desktop in the app itself, the GBrain tools with a model and the Docker route of the GBrain tutorial, and the Knowledge page's tool broker with the Claude CLI in Docker (it was exercised with a fake agent and a real local HTTP server). The checklist for running them once on a throwaway organization is in [docs/real-run-checklist.md](docs/real-run-checklist.md). GitHub webhooks have run for real (issue and comment events through a tunnel).
 - **Please do your own supervised dry run** on a throwaway repository before you point it at real work. [docs/operations.md](docs/operations.md) lists the limits honestly.
 
 ## Built with
