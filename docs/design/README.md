@@ -8,6 +8,7 @@ Status: draft 1. Stage 1 = GitHub as ticket source, Claude as agent engine, one 
 | [02-schema.md](02-schema.md) | Postgres tables |
 | [03-plugin-interfaces.md](03-plugin-interfaces.md) | Contracts for ticket source, agent engine, notifier, chat channel, device adapter, memory |
 | [04-threat-model.md](04-threat-model.md) | Assets, trust boundaries, 12 threats with controls and residual risk, tests owed |
+| [16-verify-not-trust.md](16-verify-not-trust.md) | Acceptance criteria locked to the plan hash, a reviewer that says what it did not check, a reviewer on its own engine, and a review split in two; what each costs and what is not claimed |
 | [15-mcp-for-developers.md](15-mcp-for-developers.md) | The orchestrator for a developer's own AI tool (Claude Code, Cursor, Codex, Gemini CLI) over MCP: a personal token, six tools to check where tickets stand, hand work over and answer the agent, no way to approve or merge, and the risks of giving a model that much |
 | [14-app-reports.md](14-app-reports.md) | Reports from your own apps: the API an app's server calls (signed token, repositories a platform may write to, limits), what a person wrote fenced as data, the ticket always waits for a person, and where a report stands read back in ten plain words |
 | [13-operations-numbers.md](13-operations-numbers.md) | The numbers behind "is it stuck, slow or expensive": the age of the oldest job a worker could take, runs by role over the last 24 hours (time and tokens), on `/metrics` and the Health page, and the watchdog's rules on them |

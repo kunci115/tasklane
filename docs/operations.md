@@ -148,6 +148,14 @@ The reviewer agent may hold a change back for eight things only, and only in the
 
 Each repository can change this under **Repositories > Settings**: **Review rules for this repository** (one rule per line, up to 10, for example "Every new table has a migration"; the reviewer checks them besides its fixed list and a broken rule is a `repo_rules` finding) and **The reviewer may not block on** (categories, separated by commas, that are only noted on the issue and never sent back, for example `performance, missing_tests`). The categories themselves cannot be extended: the fixed list is what keeps the review from asking for anything.
 
+**Acceptance criteria.** Triage writes 2 to 6 checkable statements into the plan ("an empty search returns an empty list and no error"). The approver reads them with the plan, and the plan's hash covers them, so changing one is changing the plan. The reviewer answers `met`, `unmet` or `unclear` for each, with the file or test that shows it. A criterion that is not met, or that the reviewer cannot tell, holds the change back even if the reviewer called it "approve", and in the last round it stops the ticket for a person, as a bug does. A ticket without criteria (an older one, or a trivial change) is reviewed as before. The status comment says "Criteria met: 2 of 3."
+
+**What was not checked.** The reviewer always lists what a person should not assume it verified. The list is in the status comment ("Not checked: …") and on the ticket page next to the verdict. It is the reviewer's own account, not a proof.
+
+**Another model for the review.** `TASKLANE_REVIEWER_ENGINE_CMD` (with `TASKLANE_REVIEWER_ENGINE_ENV`, the variables that engine may see, and nothing else is passed) starts a second engine plug-in used only for the reviewer, for example `python3 -I /opt/tasklane/plugins/engine-cli/engine_cli.py` with that engine's own command and key. Triage, development and the other roles stay on `TASKLANE_ENGINE_CMD`. `tasklane doctor` checks it and warns when it is the same command as the developer's.
+
+**Two reviewers.** With `TASKLANE_REVIEW_SPLIT=1` the review is asked twice, one after the other: a reviewer for the standards of the code (`bug`, `security`, `missing_tests`, `repo_rules`, `performance`) and one for whether the change delivers the ticket and its criteria (`ticket_mismatch`, `breaks_existing`, `criteria_unmet`). They do not see each other's answer, each is heard only on its own categories, and the stricter verdict wins. It takes about twice the reviewer's tokens and time. Both can use the reviewer's own engine. **Mind the budget:** the per-ticket token budget counts only what an engine reports; `engine-cli` reports nothing (see above), so a reviewer on it, split or not, is not metered.
+
 The review cannot go round for ever:
 
 - Only a *blocking* finding in the list sends the work back to the developer, and the developer is told that short list and nothing else.
@@ -236,6 +244,9 @@ The console covers everything a normal install needs. Environment variables are 
 | `TASKLANE_DATABASE_URL` | yes | Postgres URL. Migrations run on start. |
 | `TASKLANE_ADMIN_TOKEN` | no | At least 24 characters. Signs in to the console. If unset, one is generated on first start and kept in the data volume. |
 | `TASKLANE_SOURCE_CMD` | no | Command that starts the ticket-source plug-in. Defaults to the shipped GitHub plug-in. |
+| `TASKLANE_REVIEWER_ENGINE_CMD` | no | Command that starts a second agent-engine plug-in used only for the reviewer (see "What the reviewer checks"). Without it the reviewer uses `TASKLANE_ENGINE_CMD`. |
+| `TASKLANE_REVIEWER_ENGINE_ENV` | no | Comma-separated names of the environment variables the reviewer's engine may see. The main engine's keys are not passed to it. |
+| `TASKLANE_REVIEW_SPLIT` | no | `1` asks two reviewers one after the other, standards and specification, instead of one. About twice the reviewer's tokens. |
 | `TASKLANE_ENGINE_CMD` | no | Command that starts the agent-engine plug-in. Defaults to the shipped Claude plug-in. |
 | `TASKLANE_SOURCE_ENV` / `TASKLANE_ENGINE_ENV` | no | Comma-separated names of variables to pass to that plug-in. **Nothing else is inherited**, apart from `PATH`. |
 | `TASKLANE_CHAT_CMD`, `TASKLANE_CHAT_ENV` | no | Chat plug-in (see "Chat"). |
