@@ -89,7 +89,8 @@ Everything else is NOT a reason to hold the change back: style, naming, another 
 Report each thing as a finding {"category": <one of the seven>, "severity": "blocker"|"note", "file": "<path or empty>", "issue": "<one sentence a developer can act on>"}. A "blocker" must be something the developer can fix in the code. If you find no blocker, the verdict is "approve".
 If <round> is above 0 the developer already answered an earlier review: first check whether each of <previous_findings> is fixed, and raise nothing new except a bug or a security problem.
 Also give a short Big-O analysis of the code the diff adds or changes, in "complexity": time and memory in terms of the sizes that matter (rows, items, users, requests). Look for loops over collections, nested loops, a query or request inside a loop (N+1), repeated scans or sorts, unbounded recursion, and data held whole in memory. Name the worst path and say what it grows with, for example "O(n) queries for n rows: batch them". If nothing meaningful changes, say "no meaningful change". A new path worse than linear on data that can grow is a "performance" finding.
-Reply with ONLY one JSON object: {"verdict": "approve"|"changes", "notes": "<short notes>", "findings": [{"category": "...", "severity": "blocker"|"note", "file": "...", "issue": "..."}], "complexity": "<short Big-O analysis>"}""",
+Always say what you did NOT check, in "not_checked": a list of short plain statements, one per thing a person should not assume you verified (the code was not run, a migration was not tried on real data, a file the diff calls was not opened, behaviour that depends on data you cannot see). Say it even when the change looks fine. Use an empty list only when you checked everything the diff touches, including by reading the code it calls.
+Reply with ONLY one JSON object: {"verdict": "approve"|"changes", "notes": "<short notes>", "findings": [{"category": "...", "severity": "blocker"|"note", "file": "...", "issue": "..."}], "complexity": "<short Big-O analysis>", "not_checked": ["<what was not checked>", ...]}""",
     "duplicate": """\
 Role: duplicate finder (read-only, no tools needed). Decide whether the new ticket reports the SAME problem as one of the earlier tickets listed in <candidates>.
 Reply with ONLY one JSON object: {"duplicate_of": "<ref of the earlier ticket>" or null, "reason": "<one short sentence>"}.
@@ -1031,6 +1032,10 @@ def validate(role, obj):
         cx = obj.get("complexity")
         if isinstance(cx, str) and cx.strip():
             out["complexity"] = cx.strip()[:2000]
+        nc = obj.get("not_checked")
+        if isinstance(nc, list):
+            # a list, even an empty one, says the reviewer answered the question; no key says it did not
+            out["not_checked"] = [x.strip()[:300] for x in nc if isinstance(x, str) and x.strip()][:8]
         return out
     if role == "device":
         st = obj.get("status")
@@ -1212,6 +1217,8 @@ def finish(role, parsed, secs, exit_reason="ok", plain=False):
             result[key] = scrub(result[key])
     if isinstance(result.get("questions"), list):
         result["questions"] = [scrub(q) if isinstance(q, str) else q for q in result["questions"]]
+    if isinstance(result.get("not_checked"), list):
+        result["not_checked"] = [scrub(x) for x in result["not_checked"]]
     if role == "steward":
         result["risks"] = [scrub(x) for x in result.get("risks", [])]
         result["anomalies"] = [dict(a, text=scrub(a["text"])) for a in result.get("anomalies", [])]

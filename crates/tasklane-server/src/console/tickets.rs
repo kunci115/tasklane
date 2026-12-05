@@ -224,7 +224,21 @@ pub fn describe_event_full(
                     "ok"
                 },
                 "eye",
-                s(d, "notes").to_string(),
+                {
+                    // what the reviewer says it did not check sits with its notes, so nobody reads "approved" as "verified"
+                    let unchecked: Vec<&str> = d
+                        .get("not_checked")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    if unchecked.is_empty() {
+                        s(d, "notes").to_string()
+                    } else {
+                        format!("{} Not checked: {}", s(d, "notes"), unchecked.join("; "))
+                            .trim()
+                            .to_string()
+                    }
+                },
             )
         }
         "ticket.rescored_at_review" => (
@@ -1897,6 +1911,22 @@ pub async fn retry_form(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_review_shows_what_was_not_checked_next_to_its_notes() {
+        let note = |d: Value| describe_event_full("ticket.reviewed", &d).3;
+        assert_eq!(
+            note(
+                serde_json::json!({"verdict": "approve", "notes": "fine", "not_checked": ["not run", "no data"]})
+            ),
+            "fine Not checked: not run; no data"
+        );
+        assert_eq!(
+            note(serde_json::json!({"verdict": "approve", "notes": "fine", "not_checked": []})),
+            "fine"
+        );
+        assert_eq!(note(serde_json::json!({"verdict": "approve"})), "");
+    }
 
     #[test]
     fn an_ai_tool_is_named_by_the_label_of_its_token_and_the_label_is_escaped() {

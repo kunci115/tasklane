@@ -224,6 +224,8 @@ def _run(params):
             return {"verdict": "changes", "notes": "please add a test"}
         if "escalate" in ref and once("escalate"):
             return {"verdict": "escalate", "notes": "touches billing"}
+        if "unchecked" in ref:
+            return {"verdict": "approve", "notes": "looks fine", "not_checked": ["the code was not run"]}
         return {"verdict": "approve", "notes": "looks fine", "complexity": "O(n) in the changed lines"}
     raise ValueError(role)
 

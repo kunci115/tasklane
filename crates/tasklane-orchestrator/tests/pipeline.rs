@@ -2086,6 +2086,32 @@ async fn a_reviewer_who_always_asks_for_the_same_thing_is_heard_twice_and_then_t
 }
 
 #[tokio::test]
+async fn what_the_reviewer_did_not_check_is_kept_and_shown_in_the_status_comment() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    let t = ticket(&w, "T-unchecked").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let kept: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail->'not_checked' FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.reviewed'",
+    )
+    .bind(t)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, serde_json::json!(["the code was not run"]));
+    w.orch.sweep_status().await.unwrap();
+    assert!(
+        w.read_state("edits.log")
+            .contains("Not checked: the code was not run"),
+        "a person reads it where they read the verdict"
+    );
+}
+
+#[tokio::test]
 async fn a_category_the_repository_does_not_let_the_reviewer_block_on_is_only_a_note() {
     let Some(pool) = test_pool().await else {
         return;

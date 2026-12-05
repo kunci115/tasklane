@@ -173,14 +173,25 @@ fn line(action: &str, d: &Value, base: &str) -> Option<String> {
                         .collect()
                 })
                 .unwrap_or_default();
+            // what the reviewer says it did not check: a person should not take these as verified
+            let unchecked: Vec<&str> = d
+                .get("not_checked")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).take(3).collect())
+                .unwrap_or_default();
+            let unchecked = if unchecked.is_empty() {
+                String::new()
+            } else {
+                format!(" Not checked: {}", plain(&unchecked.join("; "), NOTE_CHARS))
+            };
             match text("verdict") {
-                "approve" if left.is_empty() => "Reviewed: approved.".to_string(),
+                "approve" if left.is_empty() => format!("Reviewed: approved.{unchecked}"),
                 "approve" => format!(
-                    "Reviewed: approved. Not blocking, for people to read: {}",
+                    "Reviewed: approved. Not blocking, for people to read: {}{unchecked}",
                     plain(&left.join("; "), NOTE_CHARS)
                 ),
-                "changes" => format!("Reviewed: changes requested. {notes}"),
-                "escalate" => format!("Reviewed: a person must decide. {notes}"),
+                "changes" => format!("Reviewed: changes requested. {notes}{unchecked}"),
+                "escalate" => format!("Reviewed: a person must decide. {notes}{unchecked}"),
                 _ => "Reviewed.".to_string(),
             }
         }
@@ -539,6 +550,31 @@ mod tests {
         let visible = step.chars().filter(|c| *c != '\u{200b}').count();
         assert!(visible < NOTE_CHARS + 60, "{visible}: {step}");
         assert!(!step.contains("@x"), "{step}");
+    }
+
+    #[test]
+    fn what_the_reviewer_did_not_check_is_in_the_comment_and_cannot_mention_anyone() {
+        let text = render(
+            &facts(State::CiRunning),
+            &[ev(
+                "ticket.reviewed",
+                json!({"verdict": "approve", "notes": "fine", "not_checked": ["the migration was not run", "ask @boss"]}),
+            )],
+        );
+        let step = text.lines().find(|l| l.contains("Reviewed")).unwrap();
+        assert!(
+            step.contains("Not checked: the migration was not run"),
+            "{step}"
+        );
+        assert!(!step.contains("@boss"), "{step}");
+        // an engine that does not say, and one that says nothing was left unchecked, add nothing
+        for d in [
+            json!({"verdict": "approve"}),
+            json!({"verdict": "approve", "not_checked": []}),
+        ] {
+            let text = render(&facts(State::CiRunning), &[ev("ticket.reviewed", d)]);
+            assert!(!text.contains("Not checked"), "{text}");
+        }
     }
 
     #[test]
