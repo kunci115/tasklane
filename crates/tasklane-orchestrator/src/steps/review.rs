@@ -150,6 +150,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     let out = out?;
     o.record_run(job, "reviewer", &out).await?;
     o.mark_messages_delivered(&pending.1).await;
+    let not_checked = not_checked_of(&out);
     let verdict = out
         .get("verdict")
         .and_then(Value::as_str)
@@ -274,7 +275,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         &mut tx,
         t.id,
         "ticket.reviewed",
-        json!({"verdict": verdict, "notes": notes, "head": reviewed_head, "round": round, "blockers": blockers, "left": left}),
+        json!({"verdict": verdict, "notes": notes, "head": reviewed_head, "round": round, "blockers": blockers, "left": left, "not_checked": not_checked}),
     )
     .await?;
     o.finish_job(&mut tx, job).await?;
@@ -324,6 +325,21 @@ fn findings_of(out: &Value, verdict: &str, notes: &str) -> Vec<Finding> {
             issue: notes.chars().take(600).collect(),
         }],
         None => vec![],
+    }
+}
+
+/// What the reviewer says it did not check. `null` when the engine did not answer the question (an older
+/// one): that is not the same as an empty list, which says everything was checked.
+fn not_checked_of(out: &Value) -> Value {
+    match out.get("not_checked").and_then(Value::as_array) {
+        Some(list) => json!(list
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().chars().take(300).collect::<String>())
+            .filter(|s| !s.is_empty())
+            .take(8)
+            .collect::<Vec<_>>()),
+        None => Value::Null,
     }
 }
 
