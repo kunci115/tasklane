@@ -48,6 +48,9 @@ pub struct Settings {
     pub user_daily_limit: i64,
     pub source: PluginSpec,
     pub engine: PluginSpec,
+    /// A second agent engine for the reviewer role only (`TASKLANE_REVIEWER_ENGINE_CMD`), so the code is
+    /// reviewed by a different model than the one that wrote it. Without it the reviewer uses `engine`.
+    pub reviewer_engine: Option<PluginSpec>,
     pub chat: Option<PluginSpec>,
     pub source_name: String,
     pub secure_cookies: bool,
@@ -349,6 +352,11 @@ impl Settings {
                 "TASKLANE_ENGINE_ENV",
             )?
             .ok_or(ConfigError::Missing("TASKLANE_ENGINE_CMD"))?,
+            reviewer_engine: plugin(
+                vars,
+                "TASKLANE_REVIEWER_ENGINE_CMD",
+                "TASKLANE_REVIEWER_ENGINE_ENV",
+            )?,
             chat: plugin(vars, "TASKLANE_CHAT_CMD", "TASKLANE_CHAT_ENV")?,
             source_name: get(vars, "TASKLANE_SOURCE_NAME").unwrap_or_else(|| "github".into()),
             secure_cookies: public.starts_with("https://"),
@@ -453,6 +461,26 @@ mod tests {
         let s = Settings::from_map(&vars).unwrap();
         assert_eq!(s.source.args[1], "/p/source-github/source_github.py");
         assert_eq!(s.public_url.as_deref(), Some("https://t.example.com"));
+    }
+
+    #[test]
+    fn the_reviewer_can_have_its_own_engine_with_only_the_variables_it_names() {
+        let mut v = base();
+        assert!(Settings::from_map(&v).unwrap().reviewer_engine.is_none());
+        v.insert(
+            "TASKLANE_REVIEWER_ENGINE_CMD".into(),
+            "python3 -I /p/engine-cli/engine_cli.py".into(),
+        );
+        v.insert("TASKLANE_REVIEWER_ENGINE_ENV".into(), "OTHER_KEY".into());
+        v.insert("OTHER_KEY".into(), "k".into());
+        v.insert("ANTHROPIC_API_KEY".into(), "must-not-pass".into());
+        let r = Settings::from_map(&v).unwrap().reviewer_engine.unwrap();
+        assert_eq!(r.args, vec!["-I", "/p/engine-cli/engine_cli.py"]);
+        assert!(r.env.iter().any(|(k, _)| k == "OTHER_KEY"));
+        assert!(
+            !r.env.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY"),
+            "the main engine's key is not handed to another vendor's engine"
+        );
     }
 
     #[test]

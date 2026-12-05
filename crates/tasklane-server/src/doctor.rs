@@ -130,6 +130,16 @@ pub async fn run(s: &Settings, pool: Option<&PgPool>, db_error: Option<String>) 
     );
     out.push(plugin("ticket source plug-in", &s.source).await);
     out.push(plugin("agent engine plug-in", &s.engine).await);
+    if let Some(r) = &s.reviewer_engine {
+        out.push(plugin("reviewer engine plug-in", r).await);
+        if r.program == s.engine.program && r.args == s.engine.args {
+            out.push(check(
+                Level::Warn,
+                "reviewer engine",
+                "the reviewer runs the same command as the developer, so it has the same blind spots; point TASKLANE_REVIEWER_ENGINE_CMD at another model's engine",
+            ));
+        }
+    }
     let sandbox = s
         .engine
         .env

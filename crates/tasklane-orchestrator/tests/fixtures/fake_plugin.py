@@ -100,6 +100,12 @@ def _run(params):
                                        "secret_keys": sorted((t.get("secret") or {}).keys()), "allow": t.get("allow_paths"),
                                        "config": t.get("auth_config")} for t in params.get("tools") or []]}) + "\n")
     ref = params["ticket"]["ref"]
+    if os.environ.get("FAKE_REVIEWER_ONLY"):
+        # a second engine that only reviews: any other role reaching it is a bug of the caller
+        if role != "reviewer":
+            raise ValueError("this engine only reviews, not " + role)
+        with open(os.path.join(STATE, "second_engine.log"), "a") as f:
+            f.write(ref + "\n")
     if role == "planner":
         t = params["ticket"]
         with open(os.path.join(STATE, "planner.log"), "a") as f:
