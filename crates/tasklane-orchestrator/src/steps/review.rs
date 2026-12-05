@@ -111,6 +111,15 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     o.check_budget(t.id).await?;
     let item = o.item(&t).await?;
     let pending = o.pending_messages(t.id).await;
+    // the acceptance criteria the approver saw as part of the plan (none for older tickets or a trivial change)
+    let criteria: Vec<String> =
+        sqlx::query_scalar::<_, Value>("SELECT criteria FROM tickets WHERE id = $1")
+            .bind(t.id)
+            .fetch_one(&o.pool)
+            .await
+            .ok()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
     // how many times the work was sent back already, and what was asked the last time
     let round = review_rounds(o, t.id).await;
     let previous = previous_blockers(o, t.id).await;
@@ -135,6 +144,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
                 "live_dir": o.cfg.live_dir(),
                 "tools": o.tools_for(&t.service, "reviewer").await,
                 "diff": diff,
+                "criteria": criteria,
                 "workspace": checkout.as_ref().map(|c| c.worktree.clone()),
                 "round": round,
                 "previous_findings": previous,
@@ -150,7 +160,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     let out = out?;
     o.record_run(job, "reviewer", &out).await?;
     o.mark_messages_delivered(&pending.1).await;
-    let not_checked = not_checked_of(&out);
+    let mut not_checked = not_checked_of(&out);
     let verdict = out
         .get("verdict")
         .and_then(Value::as_str)
@@ -162,6 +172,17 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     // it is a bug or a security problem. Nobody is asked in full mode: a reviewer who wants a
     // person to decide is treated like one who asks for changes.
     let mut findings = findings_of(&out, &verdict, &notes);
+    // each acceptance criterion is answered for: one that is not met, or that the reviewer cannot tell, holds the
+    // change back, even when the reviewer's own verdict was "approve"
+    let (answers, unmet) = criteria_answers(&out, &criteria);
+    if !criteria.is_empty() && out.get("criteria").is_none() {
+        // an engine that does not answer for criteria: nothing is held back, and nobody should think it was checked
+        not_checked.get_or_insert_with(Vec::new).push(
+            "the acceptance criteria were not checked: this reviewer did not answer for them"
+                .into(),
+        );
+    }
+    findings.extend(unmet);
     // categories this repository does not let the reviewer block on stay as notes
     let skipped: Vec<&str> = t
         .agent_profile
@@ -175,6 +196,13 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         }
     }
     let mut verdict = verdict;
+    if verdict == "approve"
+        && findings
+            .iter()
+            .any(|f| f.category == "criteria_unmet" && f.blocks())
+    {
+        verdict = "changes".into();
+    }
     let mut left: Vec<Finding> = Vec::new();
     let mut blockers: Vec<Finding> = Vec::new();
     if verdict == "approve" {
@@ -275,7 +303,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         &mut tx,
         t.id,
         "ticket.reviewed",
-        json!({"verdict": verdict, "notes": notes, "head": reviewed_head, "round": round, "blockers": blockers, "left": left, "not_checked": not_checked}),
+        json!({"verdict": verdict, "notes": notes, "head": reviewed_head, "round": round, "blockers": blockers, "left": left, "not_checked": not_checked, "criteria": answers}),
     )
     .await?;
     o.finish_job(&mut tx, job).await?;
@@ -330,17 +358,66 @@ fn findings_of(out: &Value, verdict: &str, notes: &str) -> Vec<Finding> {
 
 /// What the reviewer says it did not check. `null` when the engine did not answer the question (an older
 /// one): that is not the same as an empty list, which says everything was checked.
-fn not_checked_of(out: &Value) -> Value {
-    match out.get("not_checked").and_then(Value::as_array) {
-        Some(list) => json!(list
+fn not_checked_of(out: &Value) -> Option<Vec<String>> {
+    out.get("not_checked")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().chars().take(300).collect::<String>())
+                .filter(|s| !s.is_empty())
+                .take(8)
+                .collect()
+        })
+}
+
+/// The reviewer's answer for each acceptance criterion, as (the answers to keep in the audit trail, the findings for
+/// criteria not met). A criterion the reviewer left out counts as unclear. With no `criteria` key at all (an engine
+/// that does not know them) nothing is held back: the caller notes that they were not checked.
+fn criteria_answers(out: &Value, criteria: &[String]) -> (Value, Vec<Finding>) {
+    let Some(list) = out.get("criteria").and_then(Value::as_array) else {
+        return (Value::Null, vec![]);
+    };
+    let mut answers = Vec::new();
+    let mut unmet = Vec::new();
+    for (i, text) in criteria.iter().enumerate() {
+        let n = i as u64 + 1;
+        let said = list
             .iter()
-            .filter_map(Value::as_str)
-            .map(|s| s.trim().chars().take(300).collect::<String>())
-            .filter(|s| !s.is_empty())
-            .take(8)
-            .collect::<Vec<_>>()),
-        None => Value::Null,
+            .find(|a| a.get("n").and_then(Value::as_u64) == Some(n));
+        let verdict = said
+            .and_then(|a| a.get("verdict"))
+            .and_then(Value::as_str)
+            .filter(|v| ["met", "unmet", "unclear"].contains(v))
+            .unwrap_or("unclear");
+        let evidence: String = said
+            .and_then(|a| a.get("evidence"))
+            .and_then(Value::as_str)
+            .unwrap_or("the reviewer did not answer for this criterion")
+            .chars()
+            .take(300)
+            .collect();
+        if verdict != "met" {
+            unmet.push(Finding {
+                category: "criteria_unmet".into(),
+                severity: "blocker".into(),
+                file: String::new(),
+                issue: format!(
+                    "Criterion {n} is {}: {text} ({evidence})",
+                    if verdict == "unmet" {
+                        "not met"
+                    } else {
+                        "not shown to be met"
+                    }
+                )
+                .chars()
+                .take(600)
+                .collect(),
+            });
+        }
+        answers.push(json!({"n": n, "verdict": verdict, "evidence": evidence}));
     }
+    (json!(answers), unmet)
 }
 
 fn lines_of(findings: &[Finding]) -> String {

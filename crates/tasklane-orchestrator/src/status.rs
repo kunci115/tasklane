@@ -184,6 +184,20 @@ fn line(action: &str, d: &Value, base: &str) -> Option<String> {
             } else {
                 format!(" Not checked: {}", plain(&unchecked.join("; "), NOTE_CHARS))
             };
+            // how many of the plan's acceptance criteria the reviewer found met
+            let criteria = d
+                .get("criteria")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .map(|a| {
+                    let met = a
+                        .iter()
+                        .filter(|c| c.get("verdict").and_then(Value::as_str) == Some("met"))
+                        .count();
+                    format!(" Criteria met: {met} of {}.", a.len())
+                })
+                .unwrap_or_default();
+            let unchecked = format!("{criteria}{unchecked}");
             match text("verdict") {
                 "approve" if left.is_empty() => format!("Reviewed: approved.{unchecked}"),
                 "approve" => format!(

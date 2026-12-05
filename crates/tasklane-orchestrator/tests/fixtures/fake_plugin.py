@@ -152,6 +152,8 @@ def _run(params):
         level = 3 if "l3" in ref else 1
         questions = ["Which page?"] if "ask" in ref else []
         out = {"level": level, "plan": f"plan for {ref}", "questions": questions}
+        if "criteria" in ref or "nokey" in ref:
+            out["criteria"] = ["an empty list gives no error", "the old name still answers"]
         if "costly" in ref:
             out["usage"] = {"tokens_in": 900, "tokens_out": 200}
         return out
@@ -224,6 +226,17 @@ def _run(params):
             return {"verdict": "changes", "notes": "please add a test"}
         if "escalate" in ref and once("escalate"):
             return {"verdict": "escalate", "notes": "touches billing"}
+        if "criteria" in ref and params.get("criteria"):
+            # the second criterion is met only after the developer was sent back once
+            seen = os.path.join(STATE, "criteria_seen")
+            second = "met" if os.path.exists(seen) else "unmet"
+            open(seen, "w").close()
+            if "silent" in ref:
+                return {"verdict": "approve", "notes": "fine", "criteria": [{"n": 1, "verdict": "met", "evidence": "a.py"}]}
+            return {"verdict": "approve", "notes": "fine", "criteria": [
+                {"n": 1, "verdict": "met", "evidence": "test_a.py"}, {"n": 2, "verdict": second, "evidence": "no test shows it"}]}
+        if "nokey" in ref:
+            return {"verdict": "approve", "notes": "fine"}
         if "unchecked" in ref:
             return {"verdict": "approve", "notes": "looks fine", "not_checked": ["the code was not run"]}
         return {"verdict": "approve", "notes": "looks fine", "complexity": "O(n) in the changed lines"}
