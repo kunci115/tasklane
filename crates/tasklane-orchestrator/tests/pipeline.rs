@@ -2208,6 +2208,39 @@ async fn a_reviewer_that_does_not_know_criteria_holds_nothing_back_and_says_they
 }
 
 #[tokio::test]
+async fn the_reviewer_runs_on_its_own_engine_and_no_other_role_does() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let mut w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    let env = [
+        ("FAKE_STATE_DIR", w.state_dir().display().to_string()),
+        (
+            "FAKE_REMOTE_ROOT",
+            w.dir.path().join("remote").display().to_string(),
+        ),
+        ("FAKE_REVIEWER_ONLY", "1".to_string()),
+    ];
+    w.orch.set_reviewer_engine(Some(
+        tasklane_orchestrator::host::PluginClient::spawn(&spec(&env)).unwrap(),
+    ));
+    let t = ticket(&w, "T-two-engines").await;
+    drive(&w).await;
+    assert_eq!(
+        state(&w.pool, t).await,
+        "merged",
+        "triage and development ran on the main engine, which the second one would have refused"
+    );
+    assert_eq!(
+        w.read_state("second_engine.log").trim(),
+        "T-two-engines",
+        "the review, and only the review, ran on the second engine"
+    );
+    assert!(w.orch.plugins_ready().await, "both engines answer");
+}
+
+#[tokio::test]
 async fn what_the_reviewer_did_not_check_is_kept_and_shown_in_the_status_comment() {
     let Some(pool) = test_pool().await else {
         return;

@@ -175,6 +175,8 @@ pub struct Orchestrator {
     pub(crate) queue: Queue,
     pub(crate) source: PluginClient,
     pub(crate) engine: PluginClient,
+    /// An engine for the reviewer role only. Without one the reviewer uses `engine`.
+    pub(crate) reviewer_engine: Option<PluginClient>,
     pub(crate) cfg: Config,
     pub(crate) ws: Workspaces,
     pub(crate) instance: tokio::sync::OnceCell<crate::ownership::Instance>,
@@ -295,6 +297,7 @@ impl Orchestrator {
             queue,
             source,
             engine,
+            reviewer_engine: None,
             cfg,
             ws,
             instance: tokio::sync::OnceCell::new(),
@@ -304,6 +307,17 @@ impl Orchestrator {
                 interrupt: tokio::sync::watch::channel(false).0,
             },
         }
+    }
+
+    /// Let another agent engine do the reviewing. The reviewer then answers from a different model than the
+    /// developer, which rarely misses the same things. Every other role stays on the main engine.
+    pub fn set_reviewer_engine(&mut self, engine: Option<PluginClient>) {
+        self.reviewer_engine = engine;
+    }
+
+    /// The engine the reviewer role runs on.
+    pub(crate) fn review_engine(&self) -> &PluginClient {
+        self.reviewer_engine.as_ref().unwrap_or(&self.engine)
     }
 
     /// Stop claiming new jobs. Jobs already running go on. `/readyz` reports "draining".
@@ -964,8 +978,13 @@ impl Orchestrator {
                 Err(CallError::Timeout) | Err(CallError::Closed) | Err(CallError::Io(_))
             )
         };
+        let reviewer_alive = match &self.reviewer_engine {
+            Some(r) => alive(r.call("describe", json!({}), t).await),
+            None => true,
+        };
         alive(self.source.call("describe", json!({}), t).await)
             && alive(self.engine.call("describe", json!({}), t).await)
+            && reviewer_alive
     }
 
     /// Remove checkouts left behind by crashed runs.
@@ -981,6 +1000,15 @@ impl Orchestrator {
                 Duration::from_secs(60),
             )
             .await;
+        if let Some(r) = &self.reviewer_engine {
+            let _ = r
+                .call(
+                    "sweep",
+                    json!({"older_than_secs": longest}),
+                    Duration::from_secs(60),
+                )
+                .await;
+        }
     }
 
     /// Old bookkeeping rows: finished jobs, audit events, console sessions, chat hints.

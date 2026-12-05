@@ -87,20 +87,13 @@ impl Orchestrator {
     /// Stop the run registered under `key` (`t<ticket>` for a ticket, `c<conversation>` for an answer in the
     /// console). Cost: one short-lived helper process, O(1) in the work of the run.
     pub(crate) async fn stop_run_key(&self, key: String) -> bool {
-        let spec = self.engine.spec();
-        let out = tokio::task::spawn_blocking(move || {
-            std::process::Command::new(&spec.program)
-                .args(&spec.args)
-                .arg("--cancel")
-                .arg(&key)
-                .env_clear()
-                .envs(spec.env.iter().map(|(k, v)| (k, v)))
-                .output()
-        })
-        .await;
-        match out {
-            Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).contains("\"cancelled\": true"),
-            _ => false,
+        if cancel_on(self.engine.spec(), key.clone()).await {
+            return true;
+        }
+        // the run may be a review on the reviewer's own engine
+        match &self.reviewer_engine {
+            Some(r) => cancel_on(r.spec(), key).await,
+            None => false,
         }
     }
 
@@ -157,5 +150,23 @@ impl Orchestrator {
             )
             .await;
         Ok(true)
+    }
+}
+
+/// Ask one engine's helper process to stop the run registered under `key`.
+async fn cancel_on(spec: crate::host::PluginSpec, key: String) -> bool {
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(&spec.program)
+            .args(&spec.args)
+            .arg("--cancel")
+            .arg(&key)
+            .env_clear()
+            .envs(spec.env.iter().map(|(k, v)| (k, v)))
+            .output()
+    })
+    .await;
+    match out {
+        Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).contains("\"cancelled\": true"),
+        _ => false,
     }
 }

@@ -130,7 +130,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             .await
             .ok();
     let out = o
-        .engine
+        .review_engine()
         .call(
             "run",
             json!({

@@ -100,13 +100,18 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
     let source_spec = connections::source_spec(&s.source, gh.as_ref(), &secrets);
     let engine_spec = connections::engine_spec(&s.engine, &agent, &secrets);
-    let orch = Arc::new(Orchestrator::new(
+    let mut orchestrator = Orchestrator::new(
         pool.clone(),
         queue,
         PluginClient::spawn(&source_spec)?,
         PluginClient::spawn(&engine_spec)?,
         cfg,
-    ));
+    );
+    if let Some(spec) = &s.reviewer_engine {
+        orchestrator.set_reviewer_engine(Some(PluginClient::spawn(spec)?));
+        eprintln!("the reviewer runs on its own engine: {}", spec.program);
+    }
+    let orch = Arc::new(orchestrator);
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = vec![];
