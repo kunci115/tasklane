@@ -2241,6 +2241,119 @@ async fn the_reviewer_runs_on_its_own_engine_and_no_other_role_does() {
 }
 
 #[tokio::test]
+async fn two_split_reviewers_each_judge_only_their_own_categories_and_the_answers_join() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |c| c.review_split = true).await;
+    hands_off(&w).await;
+    let t = ticket(&w, "T-criteria-split").await;
+    drive(&w).await;
+    assert_eq!(
+        state(&w.pool, t).await,
+        "merged",
+        "the standards reviewer's ticket_mismatch is not its to judge, so it is dropped"
+    );
+    let calls: Vec<serde_json::Value> = w
+        .read_state("focus_calls.log")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|c| c["focus"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["standards", "spec"]
+    );
+    assert_eq!(
+        calls[0]["criteria"].as_array().unwrap().len(),
+        0,
+        "the standards reviewer is not given the criteria"
+    );
+    assert_eq!(
+        calls[1]["criteria"].as_array().unwrap().len(),
+        2,
+        "the specification reviewer is"
+    );
+    let d: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.reviewed'",
+    )
+    .bind(t)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        d["split"],
+        serde_json::json!({"standards": "approve", "spec": "approve"})
+    );
+    assert_eq!(d["criteria"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        d["not_checked"],
+        serde_json::json!(["the code was not run", "the migration was not tried"]),
+        "what either one did not check, once"
+    );
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE actor = 'reviewer'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        runs, 2,
+        "both runs are recorded, so the token budget counts both"
+    );
+}
+
+#[tokio::test]
+async fn a_bug_the_standards_reviewer_finds_sends_the_work_back_even_if_the_other_approves() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |c| c.review_split = true).await;
+    hands_off(&w).await;
+    let t = ticket(&w, "T-split-bug").await;
+    drive(&w).await;
+    let first: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.reviewed' ORDER BY id LIMIT 1",
+    )
+    .bind(t)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(first["verdict"], "changes");
+    assert_eq!(
+        first["split"],
+        serde_json::json!({"standards": "changes", "spec": "approve"})
+    );
+    let cats: Vec<&str> = first["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["category"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        cats,
+        ["bug"],
+        "the standards reviewer's ticket_mismatch was dropped"
+    );
+}
+
+#[tokio::test]
+async fn without_the_switch_the_reviewer_is_asked_once_and_with_no_focus() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    ticket(&w, "T-one-reviewer").await;
+    drive(&w).await;
+    assert_eq!(w.read_state("focus_calls.log"), "");
+    assert!(w
+        .read_state("review_diffs.log")
+        .lines()
+        .any(|l| !l.is_empty()));
+}
+
+#[tokio::test]
 async fn what_the_reviewer_did_not_check_is_kept_and_shown_in_the_status_comment() {
     let Some(pool) = test_pool().await else {
         return;

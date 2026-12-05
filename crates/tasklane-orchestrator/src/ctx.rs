@@ -56,6 +56,9 @@ pub struct Config {
     /// Treat a pull request with no checks at all as green. Off by default: a PR
     /// whose checks have not registered yet must not be merged on an empty list.
     pub allow_no_checks: bool,
+    /// Review twice, with two reviewers that do not see each other: one for the standards of the code, one for
+    /// whether the change delivers the ticket and its acceptance criteria.
+    pub review_split: bool,
     /// Name who requested and approved a change in its commit trailers and pull request (off: `TASKLANE_ATTRIBUTION=off`).
     pub attribution: bool,
     /// Stop creating tickets from the source while this many triage jobs are already waiting
@@ -104,6 +107,7 @@ impl Config {
             max_diff_lines: 800,
             max_diff_bytes: 200_000,
             allow_no_checks: false,
+            review_split: false,
             attribution: true,
             max_pending_triage: 25,
             token_ttl_secs: 3600,

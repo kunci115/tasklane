@@ -307,6 +307,17 @@ def build_prompt(role, params):
             for i, c in enumerate([x for x in crit if isinstance(x, str) and x.strip()][:8], 1):
                 parts.append("%d. %s" % (i, escape_untrusted(c.strip()[:300])))
             parts += ["</criteria>"]
+        focus = params.get("focus")
+        if focus == "standards":
+            # engine text: one of two reviewers that do not see each other
+            parts += ["", "Focus of this review: you are the standards reviewer. Judge only bug, security, missing_tests, "
+                      "repo_rules and performance. Another reviewer judges whether the change does what the ticket and its "
+                      "criteria say; do not raise ticket_mismatch, breaks_existing or criteria_unmet."]
+        elif focus == "spec":
+            parts += ["", "Focus of this review: you are the specification reviewer. Judge only ticket_mismatch, "
+                      "breaks_existing and criteria_unmet: does the diff do what the ticket, the team's messages and the "
+                      "criteria say, and nothing that changes other behaviour? Another reviewer judges bugs, security, "
+                      "tests, rules and performance; do not raise those."]
         parts += ["", "<diff>", escape_untrusted(params.get("diff", "")), "</diff>"]
         if params.get("workspace"):
             # engine text, not data: where the reviewer can look things up. The diff is still what it judges.

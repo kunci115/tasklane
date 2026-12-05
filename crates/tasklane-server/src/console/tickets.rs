@@ -244,6 +244,14 @@ pub fn describe_event_full(
                         })
                         .unwrap_or_default();
                     let mut text = format!("{}{met}", s(d, "notes"));
+                    // two reviewers that did not see each other: what each of them said
+                    if let Some(sp) = d.get("split").filter(|v| v.is_object()) {
+                        text = format!(
+                            "Standards: {}, specification: {}. {text}",
+                            s(sp, "standards"),
+                            s(sp, "spec")
+                        );
+                    }
                     if !unchecked.is_empty() {
                         text.push_str(&format!(" Not checked: {}", unchecked.join("; ")));
                     }
@@ -1936,6 +1944,12 @@ mod tests {
             "fine"
         );
         assert_eq!(note(serde_json::json!({"verdict": "approve"})), "");
+        assert_eq!(
+            note(
+                serde_json::json!({"verdict": "changes", "notes": "x", "split": {"standards": "approve", "spec": "changes"}})
+            ),
+            "Standards: approve, specification: changes. x"
+        );
     }
 
     #[test]
