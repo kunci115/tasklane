@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 /// The only things a reviewer may block a change for.
-pub const CATEGORIES: [&str; 7] = [
+pub const CATEGORIES: [&str; 8] = [
     "ticket_mismatch", // the change does something other than the ticket and the team's messages say
     "bug",             // wrong behaviour in the lines that changed
     "security",        // injection, leaked secrets, missing authorisation in the changed lines
@@ -18,13 +18,14 @@ pub const CATEGORIES: [&str; 7] = [
     "breaks_existing", // changes behaviour that was not meant to change
     "repo_rules",      // the repository's own written rules (branching, gates, formatting checks)
     "performance",     // a path worse than linear on data that grows
+    "criteria_unmet", // an acceptance criterion of the approved plan is not met, or cannot be told from the diff
 ];
 
 /// Problems that can still stop a change in the last round, and that count in every round
 /// whichever file the reviewer names. A change that does not deliver the ticket is one of them:
 /// it is the failure a reviewer words differently each time, so matching it by file would let it
 /// fall to a note after the first round, and merging it anyway ends with a feature nobody can use.
-const HARD: [&str; 3] = ["bug", "security", "ticket_mismatch"];
+const HARD: [&str; 4] = ["bug", "security", "ticket_mismatch", "criteria_unmet"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
@@ -132,6 +133,24 @@ mod tests {
                 "{findings:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_criterion_that_is_not_met_still_stops_the_last_round_like_a_bug() {
+        let unmet = [f("criteria_unmet", "blocker", "")];
+        assert!(matches!(
+            decide("changes", &unmet, 0, 2, &[]),
+            Outcome::Changes { .. }
+        ));
+        // in a later round a new wish is only a note, a missed criterion is not
+        assert!(matches!(
+            decide("changes", &unmet, 1, 2, &[]),
+            Outcome::Changes { .. }
+        ));
+        assert!(
+            matches!(decide("changes", &unmet, 2, 2, &[]), Outcome::Stop { ref blockers } if blockers.len() == 1),
+            "after the last round a person decides"
+        );
     }
 
     #[test]

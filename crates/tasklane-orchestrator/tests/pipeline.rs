@@ -2086,6 +2086,128 @@ async fn a_reviewer_who_always_asks_for_the_same_thing_is_heard_twice_and_then_t
 }
 
 #[tokio::test]
+async fn the_criteria_join_the_plan_the_approver_sees_and_the_hash_covers() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    let t = ticket(&w, "T-criteria-plan").await;
+    w.orch.run_one().await.unwrap();
+    let (plan, hash, crit): (String, String, serde_json::Value) =
+        sqlx::query_as("SELECT plan_text, plan_hash, criteria FROM tickets WHERE id = $1")
+            .bind(t)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(
+        plan.contains(
+            "Acceptance criteria:\n1. an empty list gives no error\n2. the old name still answers"
+        ),
+        "{plan}"
+    );
+    assert_eq!(crit.as_array().unwrap().len(), 2);
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        hash,
+        format!("{:x}", Sha256::digest(plan.as_bytes())),
+        "the approver approves the criteria with the plan: they are in the hash"
+    );
+}
+
+#[tokio::test]
+async fn a_criterion_not_met_sends_an_approving_reviewer_back_and_then_it_is_met() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    let t = ticket(&w, "T-criteria-fix").await;
+    drive(&w).await;
+    assert_eq!(state(&w.pool, t).await, "merged");
+    let verdicts = reviews(&w, t).await;
+    assert_eq!(
+        verdicts,
+        vec![("changes".to_string(), 0), ("approve".to_string(), 1)],
+        "approve with an unmet criterion is changes; once it is met, approve"
+    );
+    let first: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.reviewed' ORDER BY id LIMIT 1",
+    )
+    .bind(t)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(first["blockers"][0]["category"], "criteria_unmet");
+    assert!(
+        first["blockers"][0]["issue"]
+            .as_str()
+            .unwrap()
+            .contains("Criterion 2 is not met"),
+        "{first}"
+    );
+    w.orch.sweep_status().await.unwrap();
+    assert!(
+        w.read_state("edits.log").contains("Criteria met: 2 of 2."),
+        "the status comment says how many were met"
+    );
+}
+
+#[tokio::test]
+async fn a_criterion_the_reviewer_leaves_out_counts_as_unclear() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    let t = ticket(&w, "T-criteria-silent").await;
+    drive(&w).await;
+    let first: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.reviewed' ORDER BY id LIMIT 1",
+    )
+    .bind(t)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(first["verdict"], "changes");
+    assert_eq!(first["criteria"][1]["verdict"], "unclear");
+    assert!(first["blockers"][0]["issue"]
+        .as_str()
+        .unwrap()
+        .contains("not shown to be met"));
+}
+
+#[tokio::test]
+async fn a_reviewer_that_does_not_know_criteria_holds_nothing_back_and_says_they_were_not_checked()
+{
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let w = world(pool, |_| {}).await;
+    hands_off(&w).await;
+    let t = ticket(&w, "T-nokey").await;
+    drive(&w).await;
+    assert_eq!(
+        state(&w.pool, t).await,
+        "merged",
+        "an engine that cannot answer is not a blocker"
+    );
+    let nc: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail->'not_checked' FROM audit_events WHERE ticket_id = $1 AND action = 'ticket.reviewed'",
+    )
+    .bind(t)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert!(
+        nc[0]
+            .as_str()
+            .unwrap()
+            .contains("acceptance criteria were not checked"),
+        "{nc}"
+    );
+}
+
+#[tokio::test]
 async fn what_the_reviewer_did_not_check_is_kept_and_shown_in_the_status_comment() {
     let Some(pool) = test_pool().await else {
         return;

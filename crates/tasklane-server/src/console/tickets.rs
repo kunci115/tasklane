@@ -231,13 +231,23 @@ pub fn describe_event_full(
                         .and_then(Value::as_array)
                         .map(|a| a.iter().filter_map(Value::as_str).collect())
                         .unwrap_or_default();
-                    if unchecked.is_empty() {
-                        s(d, "notes").to_string()
-                    } else {
-                        format!("{} Not checked: {}", s(d, "notes"), unchecked.join("; "))
-                            .trim()
-                            .to_string()
+                    let met = d
+                        .get("criteria")
+                        .and_then(Value::as_array)
+                        .filter(|a| !a.is_empty())
+                        .map(|a| {
+                            let met = a
+                                .iter()
+                                .filter(|c| c.get("verdict").and_then(Value::as_str) == Some("met"))
+                                .count();
+                            format!(" Criteria met: {met} of {}.", a.len())
+                        })
+                        .unwrap_or_default();
+                    let mut text = format!("{}{met}", s(d, "notes"));
+                    if !unchecked.is_empty() {
+                        text.push_str(&format!(" Not checked: {}", unchecked.join("; ")));
                     }
+                    text.trim().to_string()
                 },
             )
         }

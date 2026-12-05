@@ -13,6 +13,23 @@ struct TriageOutput {
     plan: String,
     #[serde(default)]
     questions: Vec<String>,
+    /// Checkable statements the reviewer later answers for. They join the plan text, so the approver sees them
+    /// and the plan hash covers them.
+    #[serde(default)]
+    criteria: Vec<String>,
+}
+
+/// The plan as the approver reads it and the hash covers it: the plan, then the numbered criteria.
+fn plan_with_criteria(plan: &str, criteria: &[String]) -> String {
+    if criteria.is_empty() {
+        return plan.to_string();
+    }
+    let list: Vec<String> = criteria
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{}. {c}", i + 1))
+        .collect();
+    format!("{plan}\n\nAcceptance criteria:\n{}", list.join("\n"))
 }
 
 pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult, Error> {
@@ -83,6 +100,14 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     let out: TriageOutput =
         serde_json::from_value(out).map_err(|e| Error::BadOutput(e.to_string()))?;
     let suggestion = Level::try_from(out.level).map_err(Error::BadOutput)?;
+    let criteria: Vec<String> = out
+        .criteria
+        .iter()
+        .map(|c| c.trim().chars().take(240).collect::<String>())
+        .filter(|c| !c.is_empty())
+        .take(6)
+        .collect();
+    let plan = plan_with_criteria(&out.plan, &criteria);
     o.queue
         .checkpoint(job, &json!({"stage": "triaged", "level": out.level}))
         .await?;
@@ -141,9 +166,9 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         transition(State::New, State::Triaged, Actor::Orchestrator)?;
         transition(State::Triaged, to, Actor::Orchestrator)?;
     }
-    let plan_hash = sha256_hex(&out.plan);
+    let plan_hash = sha256_hex(&plan);
     let moved = sqlx::query(
-        "UPDATE tickets SET state = $2, level = $3, level_reasons = $4, plan_hash = $5, plan_text = $6, updated_at = now()
+        "UPDATE tickets SET state = $2, level = $3, level_reasons = $4, plan_hash = $5, plan_text = $6, criteria = $7, updated_at = now()
          WHERE id = $1 AND state = 'new'",
     )
     .bind(t.id)
@@ -151,7 +176,8 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
     .bind(i16::from(u8::from(level)))
     .bind(json!(why))
     .bind(&plan_hash)
-    .bind(super::develop::cap(&out.plan))
+    .bind(super::develop::cap(&plan))
+    .bind(json!(criteria))
     .execute(&mut *tx)
     .await?;
     {
