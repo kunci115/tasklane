@@ -188,6 +188,15 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
         api::health_routes()
     }
     .with_state(state);
+    // a page on another site cannot reach the console through a name of its own (DNS rebinding)
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        Arc::new(tasklane_server::host_guard::HostGuard::new(
+            &s.bind,
+            s.public_url.as_deref(),
+            s.allowed_hosts.as_deref(),
+        )),
+        tasklane_server::host_guard::check,
+    ));
     eprintln!(
         "tasklane ({:?}) listening on {}; {} workers",
         s.role,

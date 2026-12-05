@@ -7,6 +7,7 @@ pub mod config;
 pub mod connections;
 pub mod console;
 pub mod doctor;
+pub mod host_guard;
 pub mod leader;
 pub mod mcp;
 mod ops;

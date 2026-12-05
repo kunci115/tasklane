@@ -84,6 +84,8 @@ pub struct Settings {
     /// How long a shutdown waits for running jobs before it hands them back to the queue.
     pub drain_secs: u64,
     pub public_url: Option<String>,
+    /// `TASKLANE_ALLOWED_HOSTS`: the names the console answers to (see `host_guard`).
+    pub allowed_hosts: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -385,6 +387,7 @@ impl Settings {
             watch_failed: get(vars, "TASKLANE_AUTO_RESUME").as_deref() != Some("off"),
             retention_days: num(vars, "TASKLANE_RETENTION_DAYS", 365i64)?.max(7),
             drain_secs: num(vars, "TASKLANE_DRAIN_SECS", 120u64)?.clamp(5, 3600),
+            allowed_hosts: get(vars, "TASKLANE_ALLOWED_HOSTS"),
             public_url: get(vars, "TASKLANE_PUBLIC_URL")
                 .map(|u| u.trim_end_matches('/').to_string()),
         })
@@ -484,6 +487,20 @@ mod tests {
         assert!(
             !r.env.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY"),
             "the main engine's key is not handed to another vendor's engine"
+        );
+    }
+
+    #[test]
+    fn the_names_the_console_answers_to_can_be_listed() {
+        let mut v = base();
+        assert!(Settings::from_map(&v).unwrap().allowed_hosts.is_none());
+        v.insert(
+            "TASKLANE_ALLOWED_HOSTS".into(),
+            " a.example, b.example ".into(),
+        );
+        assert_eq!(
+            Settings::from_map(&v).unwrap().allowed_hosts.as_deref(),
+            Some("a.example, b.example")
         );
     }
 
