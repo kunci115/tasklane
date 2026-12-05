@@ -79,6 +79,7 @@ async fn run(cmd: &str) -> Result<(), Box<dyn std::error::Error>> {
     cfg.dev_timeout = std::time::Duration::from_secs(s.dev_timeout_secs);
     cfg.ci_timeout_secs = s.ci_timeout_secs;
     cfg.allow_no_checks = s.allow_no_checks;
+    cfg.review_split = s.review_split;
     cfg.attribution = s.attribution;
     cfg.cleanup_ended = s.cleanup_ended;
     cfg.watch_failed = s.watch_failed;

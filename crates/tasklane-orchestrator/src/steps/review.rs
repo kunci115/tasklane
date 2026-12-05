@@ -129,36 +129,28 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         o.ws.prepare_readonly_at(&t.service, &reviewed_head, job.id)
             .await
             .ok();
-    let out = o
-        .review_engine()
-        .call(
-            "run",
-            json!({
-                "role": "reviewer",
-                "ticket": {"service": t.service, "ref": t.external_ref, "title": text_of(&item, "title"), "body": text_of(&item, "body"), "comments": []},
-                "profile": o.profile_for(&t).await,
-                "account_owner": o.account_owner(t.id, &super::text_of(&item, "author")).await,
-                "references": o.references_for(&t.service).await,
-                "messages": o.all_messages(t.id).await,
-                "run_key": format!("t{}", t.id),
-                "live_dir": o.cfg.live_dir(),
-                "tools": o.tools_for(&t.service, "reviewer").await,
-                "diff": diff,
-                "criteria": criteria,
-                "workspace": checkout.as_ref().map(|c| c.worktree.clone()),
-                "round": round,
-                "previous_findings": previous,
-                "budget": {"max_secs": o.cfg.call_timeout.as_secs(), "max_tokens": 100000},
-                "read_only": true
-            }),
-            o.cfg.call_timeout,
-        )
-        .await;
+    let params = json!({
+        "role": "reviewer",
+        "ticket": {"service": t.service, "ref": t.external_ref, "title": text_of(&item, "title"), "body": text_of(&item, "body"), "comments": []},
+        "profile": o.profile_for(&t).await,
+        "account_owner": o.account_owner(t.id, &super::text_of(&item, "author")).await,
+        "references": o.references_for(&t.service).await,
+        "messages": o.all_messages(t.id).await,
+        "run_key": format!("t{}", t.id),
+        "live_dir": o.cfg.live_dir(),
+        "tools": o.tools_for(&t.service, "reviewer").await,
+        "diff": diff,
+        "workspace": checkout.as_ref().map(|c| c.worktree.clone()),
+        "round": round,
+        "previous_findings": previous,
+        "budget": {"max_secs": o.cfg.call_timeout.as_secs(), "max_tokens": 100000},
+        "read_only": true
+    });
+    let out = reviewer_answer(o, job, params, &criteria).await;
     if let Some(c) = &checkout {
         o.ws.remove_worktree(c).await;
     }
     let out = out?;
-    o.record_run(job, "reviewer", &out).await?;
     o.mark_messages_delivered(&pending.1).await;
     let mut not_checked = not_checked_of(&out);
     let verdict = out
@@ -181,6 +173,10 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
             "the acceptance criteria were not checked: this reviewer did not answer for them"
                 .into(),
         );
+    }
+    if out.get("criteria").is_some() {
+        // the answers above are the findings for criteria; the reviewer need not say them twice
+        findings.retain(|f| f.category != "criteria_unmet");
     }
     findings.extend(unmet);
     // categories this repository does not let the reviewer block on stay as notes
@@ -303,7 +299,7 @@ pub(crate) async fn run(o: &Orchestrator, job: &ClaimedJob) -> Result<RunResult,
         &mut tx,
         t.id,
         "ticket.reviewed",
-        json!({"verdict": verdict, "notes": notes, "head": reviewed_head, "round": round, "blockers": blockers, "left": left, "not_checked": not_checked, "criteria": answers}),
+        json!({"verdict": verdict, "notes": notes, "head": reviewed_head, "round": round, "blockers": blockers, "left": left, "not_checked": not_checked, "criteria": answers, "split": out.get("split")}),
     )
     .await?;
     o.finish_job(&mut tx, job).await?;
@@ -354,6 +350,110 @@ fn findings_of(out: &Value, verdict: &str, notes: &str) -> Vec<Finding> {
         }],
         None => vec![],
     }
+}
+
+/// The categories each of the two split reviewers answers for. A finding outside its reviewer's set is dropped:
+/// the other one is the judge of it.
+const STANDARDS: [&str; 5] = [
+    "bug",
+    "security",
+    "missing_tests",
+    "repo_rules",
+    "performance",
+];
+const SPEC: [&str; 3] = ["ticket_mismatch", "breaks_existing", "criteria_unmet"];
+
+/// Ask the reviewer, once, or (with `review_split`) twice: a reviewer for the standards of the code, then one for
+/// whether the change delivers the ticket and its criteria. They run one after the other, each with the whole
+/// timeout, because an engine takes one run at a time unless it was told otherwise. They do not see each other's
+/// answer. The result looks like one reviewer's answer, so the rest of the step does not change.
+async fn reviewer_answer(
+    o: &Orchestrator,
+    job: &ClaimedJob,
+    params: Value,
+    criteria: &[String],
+) -> Result<Value, Error> {
+    if !o.cfg.review_split {
+        let mut p = params;
+        p["criteria"] = json!(criteria);
+        let out = o.review_engine().call("run", p, o.cfg.call_timeout).await?;
+        o.record_run(job, "reviewer", &out).await?;
+        return Ok(out);
+    }
+    let mut p = params.clone();
+    p["focus"] = json!("standards");
+    let standards = o.review_engine().call("run", p, o.cfg.call_timeout).await?;
+    o.record_run(job, "reviewer", &standards).await?;
+    let mut p = params;
+    p["focus"] = json!("spec");
+    p["criteria"] = json!(criteria);
+    let spec = o.review_engine().call("run", p, o.cfg.call_timeout).await?;
+    o.record_run(job, "reviewer", &spec).await?;
+    Ok(merge_split(&standards, &spec))
+}
+
+fn verdict_rank(v: &str) -> u8 {
+    match v {
+        "escalate" => 2,
+        "changes" => 1,
+        _ => 0,
+    }
+}
+
+/// One answer from the two split reviewers: the stricter verdict, the findings each may judge, the criteria and the
+/// notes of the specification reviewer, the Big-O analysis of the standards reviewer, and everything either one
+/// did not check.
+fn merge_split(standards: &Value, spec: &Value) -> Value {
+    let said = |v: &Value| {
+        v.get("verdict")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (vs, vp) = (said(standards), said(spec));
+    let verdict = if verdict_rank(&vs) >= verdict_rank(&vp) {
+        &vs
+    } else {
+        &vp
+    };
+    let mut findings: Vec<Finding> = Vec::new();
+    for (sub, verdict, mine) in [(standards, &vs, &STANDARDS[..]), (spec, &vp, &SPEC[..])] {
+        findings.extend(
+            findings_of(sub, verdict, &text_of(sub, "notes"))
+                .into_iter()
+                .filter(|f| mine.contains(&f.category.as_str())),
+        );
+    }
+    let notes: Vec<String> = [("standards", standards), ("specification", spec)]
+        .iter()
+        .map(|(name, v)| (name, text_of(v, "notes")))
+        .filter(|(_, n)| !n.trim().is_empty())
+        .map(|(name, n)| format!("{name}: {n}"))
+        .collect();
+    let mut out = json!({
+        "verdict": verdict,
+        "notes": notes.join(" / "),
+        "findings": findings,
+        "split": {"standards": vs, "spec": vp},
+    });
+    if let Some(c) = standards.get("complexity") {
+        out["complexity"] = c.clone();
+    }
+    if let Some(c) = spec.get("criteria") {
+        out["criteria"] = c.clone();
+    }
+    let (a, b) = (not_checked_of(standards), not_checked_of(spec));
+    if a.is_some() || b.is_some() {
+        let mut all = a.unwrap_or_default();
+        for x in b.unwrap_or_default() {
+            if !all.contains(&x) {
+                all.push(x);
+            }
+        }
+        all.truncate(8);
+        out["not_checked"] = json!(all);
+    }
+    out
 }
 
 /// What the reviewer says it did not check. `null` when the engine did not answer the question (an older
@@ -513,4 +613,53 @@ async fn freshen_branch(
         return None;
     }
     Some(new_head)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_split_answers_join_into_one_the_rest_of_the_step_can_read() {
+        let standards = json!({"verdict": "approve", "notes": "clean", "complexity": "O(n)",
+            "findings": [{"category": "ticket_mismatch", "severity": "blocker", "issue": "not mine"},
+                         {"category": "performance", "severity": "note", "issue": "slow", "file": "a.py"}],
+            "not_checked": ["not run"]});
+        let spec = json!({"verdict": "changes", "notes": "misses one criterion",
+            "findings": [{"category": "bug", "severity": "blocker", "issue": "not mine either"}],
+            "criteria": [{"n": 1, "verdict": "unmet", "evidence": "x"}], "not_checked": ["not run", "no data"]});
+        let m = merge_split(&standards, &spec);
+        assert_eq!(m["verdict"], "changes", "the stricter of the two");
+        assert_eq!(
+            m["notes"],
+            "standards: clean / specification: misses one criterion"
+        );
+        let cats: Vec<&str> = m["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["category"].as_str().unwrap())
+            .collect();
+        assert_eq!(cats, ["performance"], "each judges only its own categories");
+        assert_eq!(m["complexity"], "O(n)");
+        assert_eq!(m["criteria"][0]["verdict"], "unmet");
+        assert_eq!(m["not_checked"], json!(["not run", "no data"]));
+        // an escalation beats a request for changes; two engines that do not say what they did not check say nothing
+        let e = merge_split(
+            &json!({"verdict": "escalate"}),
+            &json!({"verdict": "changes"}),
+        );
+        assert_eq!(e["verdict"], "escalate");
+        assert!(e.get("not_checked").is_none());
+    }
+
+    #[test]
+    fn an_old_engine_that_gives_only_notes_is_read_as_a_ticket_mismatch_of_the_specification_reviewer(
+    ) {
+        let m = merge_split(
+            &json!({"verdict": "approve"}),
+            &json!({"verdict": "changes", "notes": "wrong thing"}),
+        );
+        assert_eq!(m["findings"][0]["category"], "ticket_mismatch");
+    }
 }

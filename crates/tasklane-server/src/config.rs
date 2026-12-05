@@ -74,6 +74,9 @@ pub struct Settings {
     pub dev_timeout_secs: u64,
     pub ci_timeout_secs: i64,
     pub allow_no_checks: bool,
+    /// Two read-only reviews that do not see each other, one for the standards of the code and one for whether it
+    /// delivers the ticket (`TASKLANE_REVIEW_SPLIT=1`).
+    pub review_split: bool,
     pub attribution: bool,
     pub cleanup_ended: bool,
     pub watch_failed: bool,
@@ -376,6 +379,7 @@ impl Settings {
             dev_timeout_secs: num(vars, "TASKLANE_DEV_TIMEOUT_SECS", 1800u64)?.clamp(60, 86_400),
             ci_timeout_secs: num(vars, "TASKLANE_CI_TIMEOUT_SECS", 3600i64)?.clamp(60, 172_800),
             allow_no_checks: get(vars, "TASKLANE_ALLOW_NO_CHECKS").as_deref() == Some("1"),
+            review_split: get(vars, "TASKLANE_REVIEW_SPLIT").as_deref() == Some("1"),
             attribution: get(vars, "TASKLANE_ATTRIBUTION").as_deref() != Some("off"),
             cleanup_ended: get(vars, "TASKLANE_CLEANUP").as_deref() != Some("off"),
             watch_failed: get(vars, "TASKLANE_AUTO_RESUME").as_deref() != Some("off"),

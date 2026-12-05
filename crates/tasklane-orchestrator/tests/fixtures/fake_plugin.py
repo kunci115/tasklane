@@ -214,6 +214,19 @@ def _run(params):
                     emit({"kind": "text", "t": piece["text"]})
             return {"answer": script.get("answer") or "".join(p.get("text", "") for p in script["pieces"] if "tool" not in p)}
         return {"answer": "The answer is 42."}
+    if role == "reviewer" and params.get("focus"):
+        with open(os.path.join(STATE, "focus_calls.log"), "a") as f:
+            f.write(json.dumps({"focus": params["focus"], "criteria": params.get("criteria") or []}) + "\n")
+        if params["focus"] == "standards":
+            # the standards reviewer also (wrongly) raises a ticket mismatch: the merge drops what it may not judge
+            findings = [{"category": "ticket_mismatch", "severity": "blocker", "file": "", "issue": "not what the ticket says"}]
+            if "split-bug" in ref:
+                findings.append({"category": "bug", "severity": "blocker", "file": "app.py", "issue": "the loop skips the last row"})
+            return {"verdict": "changes" if "split-bug" in ref else "approve", "notes": "standards look at the code",
+                    "findings": findings, "complexity": "O(n)", "not_checked": ["the code was not run"]}
+        return {"verdict": "approve", "notes": "does what the ticket says", "findings": [],
+                "criteria": [{"n": i + 1, "verdict": "met", "evidence": "test"} for i in range(len(params.get("criteria") or []))],
+                "not_checked": ["the code was not run", "the migration was not tried"]}
     if role == "reviewer":
         with open(os.path.join(STATE, "review_diffs.log"), "a") as f:
             f.write(params.get("diff", "") + "\n")
