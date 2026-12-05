@@ -80,7 +80,7 @@ impl HostGuard {
             return true;
         };
         let name = name_of(host);
-        is_loopback(&name) || allowed.iter().any(|a| *a == name)
+        is_loopback(&name) || allowed.contains(&name)
     }
 }
 
