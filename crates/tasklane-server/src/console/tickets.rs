@@ -1926,305 +1926,6 @@ pub async fn retry_form(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_review_shows_what_was_not_checked_next_to_its_notes() {
-        let note = |d: Value| describe_event_full("ticket.reviewed", &d).3;
-        assert_eq!(
-            note(
-                serde_json::json!({"verdict": "approve", "notes": "fine", "not_checked": ["not run", "no data"]})
-            ),
-            "fine Not checked: not run; no data"
-        );
-        assert_eq!(
-            note(serde_json::json!({"verdict": "approve", "notes": "fine", "not_checked": []})),
-            "fine"
-        );
-        assert_eq!(note(serde_json::json!({"verdict": "approve"})), "");
-        assert_eq!(
-            note(
-                serde_json::json!({"verdict": "changes", "notes": "x", "split": {"standards": "approve", "spec": "changes"}})
-            ),
-            "Standards: approve, specification: changes. x"
-        );
-    }
-
-    #[test]
-    fn an_ai_tool_is_named_by_the_label_of_its_token_and_the_label_is_escaped() {
-        let said = |action: &str, d: Value| describe_event(action, &d).0;
-        assert_eq!(
-            said(
-                "mcp.call",
-                serde_json::json!({"tool": "create_ticket", "ok": true, "token": 4, "label": "manager laptop"})
-            ),
-            "the AI tool “manager laptop” used create_ticket"
-        );
-        assert_eq!(
-            said(
-                "mcp.call",
-                serde_json::json!({"tool": "get_ticket", "ok": false, "label": ""})
-            ),
-            "an AI tool tried get_ticket and it did not work"
-        );
-        assert_eq!(
-            said("mcp.call", serde_json::json!({"tool": "x", "ok": true})),
-            "an AI tool used x"
-        );
-        assert_eq!(
-            said(
-                "mcp.call",
-                serde_json::json!({"tool": "x", "ok": true, "label": "<b>&</b>"})
-            ),
-            "the AI tool “&lt;b&gt;&amp;&lt;/b&gt;” used x"
-        );
-        assert_eq!(
-            said(
-                "mcp.token_created",
-                serde_json::json!({"label": "work laptop"})
-            ),
-            "Made a token for an AI tool “work laptop”"
-        );
-        assert_eq!(
-            said(
-                "mcp.ticket_created",
-                serde_json::json!({"label": "manager laptop"})
-            ),
-            "Made through MCP by the AI tool “manager laptop”"
-        );
-    }
-
-    fn live_file(lines: &[String]) -> (tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("t1.jsonl");
-        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-        (dir, path)
-    }
-
-    fn ev(kind: &str, text: &str) -> String {
-        serde_json::json!({"at": 1.0, "kind": kind, "text": text}).to_string()
-    }
-
-    #[test]
-    fn the_live_log_escapes_what_the_agent_wrote() {
-        let (_d, p) = live_file(&[
-            ev("say", "<script>alert(1)</script>"),
-            serde_json::json!({"at": 1.0, "kind": "tool", "tool": "<b>Bash</b>", "text": "ls & \"x\""})
-                .to_string(),
-        ]);
-        let h = live_log_html(&p, false);
-        assert!(!h.contains("<script>") && !h.contains("<b>Bash"), "{h}");
-        assert!(h.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{h}");
-        assert!(h.contains("&lt;b&gt;Bash&lt;/b&gt;") && h.contains("ls &amp; &quot;x&quot;"));
-        assert!(h.contains("class=\"ev say\"") && h.contains("class=\"ev tool\""));
-    }
-
-    #[test]
-    fn the_live_log_shows_the_last_80_events_and_skips_bad_lines() {
-        let mut lines: Vec<String> = (0..120)
-            .map(|i| ev("say", &format!("event-{i}.")))
-            .collect();
-        lines.insert(100, "not json at all".into());
-        lines.push("{\"kind\":\"say\",\"text\":\"half writ".into());
-        let (_d, p) = live_file(&lines);
-        let h = live_log_html(&p, false);
-        assert_eq!(h.matches("class=\"ev say\"").count(), 80, "{h}");
-        assert!(h.contains("event-119.") && h.contains("event-40.") && !h.contains("event-39."));
-        assert!(!h.contains("not json") && !h.contains("half writ"));
-    }
-
-    #[test]
-    fn the_live_log_reads_only_the_end_of_a_big_file() {
-        let big = "x".repeat(1000);
-        let lines: Vec<String> = (0..1000)
-            .map(|i| ev("out", &format!("{big}{i}.")))
-            .collect();
-        let (_d, p) = live_file(&lines);
-        assert!(std::fs::metadata(&p).unwrap().len() > LIVE_TAIL_BYTES);
-        let h = live_log_html(&p, false);
-        assert_eq!(h.matches("class=\"ev out\"").count(), 80);
-        assert!(h.contains("999."));
-    }
-
-    #[test]
-    fn the_live_log_says_running_only_while_the_run_is_open_and_fresh() {
-        let (_d, p) = live_file(&[ev("start", "go"), ev("say", "working")]);
-        let h = live_log_html(&p, false);
-        assert!(h.contains("pill ok\">running"), "{h}");
-        assert!(!h.contains("last run"));
-
-        let (_d, p) = live_file(&[ev("say", "done"), ev("end", "ok")]);
-        let h = live_log_html(&p, false);
-        assert!(h.contains("last run") && !h.contains("running"), "{h}");
-        assert!(h.contains("class=\"ev end\""));
-
-        let (_d, p) = live_file(&[ev("end", "timeout")]);
-        assert!(live_log_html(&p, false).contains("class=\"ev end bad\""));
-
-        // an open run nobody has written to for a while is not running
-        let (_d, p) = live_file(&[ev("say", "stuck")]);
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
-        std::fs::File::options()
-            .write(true)
-            .open(&p)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        let h = live_log_html(&p, false);
-        assert!(h.contains("last run") && h.contains("10 min ago"), "{h}");
-        // ... unless the orchestrator holds a running job for the ticket (a long silent stretch)
-        let h = live_log_html(&p, true);
-        assert!(h.contains("pill ok\">running"), "{h}");
-    }
-
-    #[test]
-    fn the_live_log_of_a_ticket_without_one_is_a_quiet_note() {
-        let dir = tempfile::tempdir().unwrap();
-        let h = live_log_html(&dir.path().join("t9.jsonl"), false);
-        assert!(
-            h.contains("No agent run recorded for this ticket yet."),
-            "{h}"
-        );
-    }
-
-    const DIFF: &str = "diff --git a/src/a.py b/src/a.py\nindex 1..2 100644\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1,3 +1,4 @@\n keep\n-old <b>\n+new <b>\n+added\n keep2\ndiff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+hello\n";
-
-    #[test]
-    fn the_release_button_is_offered_only_when_a_promote_workflow_is_set() {
-        let with = deploy_steps(
-            "o/r",
-            "dev",
-            "main",
-            Some("promote.yml"),
-            false,
-            (7, "tok<1>"),
-        );
-        assert!(with.contains("action=\"/tickets/7/promote\""), "{with}");
-        assert!(
-            with.contains("Release to production") && with.contains("value=\"minor\" selected")
-        );
-        assert!(
-            with.contains("value=\"tok&lt;1&gt;\""),
-            "the token is escaped"
-        );
-        let without = deploy_steps("o/r", "dev", "main", None, false, (7, "tok"));
-        assert!(!without.contains("/promote\""), "{without}");
-        // a name that is not a file name is no workflow, so no button either
-        let odd = deploy_steps("o/r", "dev", "main", Some("../x"), false, (7, "tok"));
-        assert!(!odd.contains("/promote\""), "{odd}");
-    }
-
-    #[test]
-    fn a_diff_becomes_collapsible_files_with_counts_and_escaped_text() {
-        let h = render_diff(DIFF);
-        assert!(h.contains("2 files changed"));
-        assert!(h.contains("src/a.py") && h.contains("n.txt"));
-        assert!(
-            h.contains("<span class=\"add-n\">+2</span> <span class=\"del-n\">-1</span>"),
-            "{h}"
-        );
-        assert!(
-            h.contains("old &lt;b&gt;") && !h.contains("old <b>"),
-            "text is escaped"
-        );
-        assert!(h.contains("dl add") && h.contains("dl del") && h.contains("dl hunk"));
-        assert!(h.contains("new file"));
-    }
-
-    #[test]
-    fn line_numbers_follow_the_hunk_header() {
-        let h = render_diff(DIFF);
-        assert!(h.contains("<span class=\"no\">1</span><span class=\"no\">1</span><span class=\"tx\">keep</span>"), "{h}");
-        assert!(h.contains("<span class=\"no\"></span><span class=\"no\">3</span><span class=\"tx\">added</span>"), "{h}");
-    }
-
-    #[test]
-    fn something_that_is_not_a_diff_renders_to_nothing_so_the_page_can_fall_back() {
-        assert_eq!(render_diff("+ new line"), "");
-    }
-
-    #[test]
-    fn a_diff_is_counted_without_its_headers() {
-        let diff = "diff --git a/x.sql b/x.sql\nnew file mode 100644\n--- /dev/null\n+++ b/x.sql\n@@ -0,0 +1,2 @@\n+one\n+two\ndiff --git a/y.py b/y.py\n--- a/y.py\n+++ b/y.py\n@@ -1,2 +1,2 @@\n--- a comment line that was removed\n+new\n context\n";
-        assert_eq!(diff_stats(diff), (2, 3, 1));
-        assert_eq!(diff_stats("not a diff"), (0, 0, 0));
-    }
-
-    #[test]
-    fn the_risk_of_a_plan_is_the_line_that_says_so() {
-        assert_eq!(
-            risk_line("Steps:\n1. a\n\n  Risk: a lock on 4 M rows.\nmore"),
-            Some("Risk: a lock on 4 M rows.")
-        );
-        assert_eq!(risk_line("risk: lower case"), Some("risk: lower case"));
-        assert_eq!(risk_line("No such line. Risky business."), None);
-        assert_eq!(risk_line("risk:"), None);
-    }
-
-    #[test]
-    fn a_card_is_folded_by_its_heading_and_anything_else_is_left_alone() {
-        let card =
-            "<div class=\"card\" style=\"margin:1rem 0\"><h2>Where it goes</h2><p>x</p></div>"
-                .to_string();
-        assert_eq!(
-            fold(card.clone(), false),
-            "<details class=\"fold\"><summary>Where it goes</summary><div class=\"in\"><p>x</p></div></details>"
-        );
-        assert!(fold(card, true).contains("<details class=\"fold\" open>"));
-        assert_eq!(fold(String::new(), false), "");
-        assert_eq!(fold("<p>other</p>".into(), false), "<p>other</p>");
-    }
-
-    #[test]
-    fn the_stepper_marks_where_a_ticket_stands() {
-        let h = stepper("awaiting_approval", false, false, false);
-        assert!(h.contains("step done") && h.contains("step stop"));
-        let h = stepper("failed", true, true, true);
-        assert!(h.contains("step fail"));
-        assert!(!stepper("closed_rejected", false, false, false).contains("step done"));
-    }
-
-    #[test]
-    fn events_read_as_sentences() {
-        let d = serde_json::json!({"level": 2, "to": "awaiting_approval", "reasons": ["database migration"]});
-        let (text, class, _, note) = describe_event_full("ticket.triaged", &d);
-        assert!(text.contains("level 2") && text.contains("waiting for a person"));
-        assert_eq!(class, "warn");
-        assert!(note.contains("database migration"));
-        assert_eq!(who("console:admin"), "you");
-        assert_eq!(who("orchestrator"), "tasklane");
-    }
-
-    #[test]
-    fn the_card_for_a_waiting_ticket_lists_the_questions_escaped_and_posts_to_the_message_form() {
-        let qs = vec![
-            "Delete for good or move to `_backup`?".to_string(),
-            "What about <ignored> documents?".to_string(),
-        ];
-        let h = needs_info_card(158, &qs, "tok\"en");
-        assert!(h.contains("Answer the agent's question"));
-        assert!(
-            h.contains("<li style=\"margin:.25rem 0\">Delete for good or move to `_backup`?</li>")
-        );
-        assert!(h.contains("What about &lt;ignored&gt; documents?") && !h.contains("<ignored>"));
-        assert!(h.contains("action=\"/tickets/158/message\""));
-        assert!(
-            h.contains("value=\"tok&quot;en\""),
-            "the token is escaped: {h}"
-        );
-        assert!(h.contains("<textarea name=\"body\"") && h.contains("required"));
-    }
-
-    #[test]
-    fn a_card_without_questions_points_to_the_issue_and_still_has_the_box() {
-        let h = needs_info_card(7, &[], "t");
-        assert!(h.contains("comment the agent left on the issue") && !h.contains("<ol"));
-        assert!(h.contains("<textarea"));
-    }
-}
-
 /// Send the agent a message (given to its next run), or stop the run that is going on and start it again
 /// with the message. Only for people who can approve.
 async fn message_card(st: &AppState, id: i64, state: &str, csrf: &str) -> String {
@@ -2652,4 +2353,303 @@ pub async fn send_message(
         .execute(st.orch.pool())
         .await;
     redirect(&format!("/tickets/{id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_review_shows_what_was_not_checked_next_to_its_notes() {
+        let note = |d: Value| describe_event_full("ticket.reviewed", &d).3;
+        assert_eq!(
+            note(
+                serde_json::json!({"verdict": "approve", "notes": "fine", "not_checked": ["not run", "no data"]})
+            ),
+            "fine Not checked: not run; no data"
+        );
+        assert_eq!(
+            note(serde_json::json!({"verdict": "approve", "notes": "fine", "not_checked": []})),
+            "fine"
+        );
+        assert_eq!(note(serde_json::json!({"verdict": "approve"})), "");
+        assert_eq!(
+            note(
+                serde_json::json!({"verdict": "changes", "notes": "x", "split": {"standards": "approve", "spec": "changes"}})
+            ),
+            "Standards: approve, specification: changes. x"
+        );
+    }
+
+    #[test]
+    fn an_ai_tool_is_named_by_the_label_of_its_token_and_the_label_is_escaped() {
+        let said = |action: &str, d: Value| describe_event(action, &d).0;
+        assert_eq!(
+            said(
+                "mcp.call",
+                serde_json::json!({"tool": "create_ticket", "ok": true, "token": 4, "label": "manager laptop"})
+            ),
+            "the AI tool “manager laptop” used create_ticket"
+        );
+        assert_eq!(
+            said(
+                "mcp.call",
+                serde_json::json!({"tool": "get_ticket", "ok": false, "label": ""})
+            ),
+            "an AI tool tried get_ticket and it did not work"
+        );
+        assert_eq!(
+            said("mcp.call", serde_json::json!({"tool": "x", "ok": true})),
+            "an AI tool used x"
+        );
+        assert_eq!(
+            said(
+                "mcp.call",
+                serde_json::json!({"tool": "x", "ok": true, "label": "<b>&</b>"})
+            ),
+            "the AI tool “&lt;b&gt;&amp;&lt;/b&gt;” used x"
+        );
+        assert_eq!(
+            said(
+                "mcp.token_created",
+                serde_json::json!({"label": "work laptop"})
+            ),
+            "Made a token for an AI tool “work laptop”"
+        );
+        assert_eq!(
+            said(
+                "mcp.ticket_created",
+                serde_json::json!({"label": "manager laptop"})
+            ),
+            "Made through MCP by the AI tool “manager laptop”"
+        );
+    }
+
+    fn live_file(lines: &[String]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t1.jsonl");
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        (dir, path)
+    }
+
+    fn ev(kind: &str, text: &str) -> String {
+        serde_json::json!({"at": 1.0, "kind": kind, "text": text}).to_string()
+    }
+
+    #[test]
+    fn the_live_log_escapes_what_the_agent_wrote() {
+        let (_d, p) = live_file(&[
+            ev("say", "<script>alert(1)</script>"),
+            serde_json::json!({"at": 1.0, "kind": "tool", "tool": "<b>Bash</b>", "text": "ls & \"x\""})
+                .to_string(),
+        ]);
+        let h = live_log_html(&p, false);
+        assert!(!h.contains("<script>") && !h.contains("<b>Bash"), "{h}");
+        assert!(h.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{h}");
+        assert!(h.contains("&lt;b&gt;Bash&lt;/b&gt;") && h.contains("ls &amp; &quot;x&quot;"));
+        assert!(h.contains("class=\"ev say\"") && h.contains("class=\"ev tool\""));
+    }
+
+    #[test]
+    fn the_live_log_shows_the_last_80_events_and_skips_bad_lines() {
+        let mut lines: Vec<String> = (0..120)
+            .map(|i| ev("say", &format!("event-{i}.")))
+            .collect();
+        lines.insert(100, "not json at all".into());
+        lines.push("{\"kind\":\"say\",\"text\":\"half writ".into());
+        let (_d, p) = live_file(&lines);
+        let h = live_log_html(&p, false);
+        assert_eq!(h.matches("class=\"ev say\"").count(), 80, "{h}");
+        assert!(h.contains("event-119.") && h.contains("event-40.") && !h.contains("event-39."));
+        assert!(!h.contains("not json") && !h.contains("half writ"));
+    }
+
+    #[test]
+    fn the_live_log_reads_only_the_end_of_a_big_file() {
+        let big = "x".repeat(1000);
+        let lines: Vec<String> = (0..1000)
+            .map(|i| ev("out", &format!("{big}{i}.")))
+            .collect();
+        let (_d, p) = live_file(&lines);
+        assert!(std::fs::metadata(&p).unwrap().len() > LIVE_TAIL_BYTES);
+        let h = live_log_html(&p, false);
+        assert_eq!(h.matches("class=\"ev out\"").count(), 80);
+        assert!(h.contains("999."));
+    }
+
+    #[test]
+    fn the_live_log_says_running_only_while_the_run_is_open_and_fresh() {
+        let (_d, p) = live_file(&[ev("start", "go"), ev("say", "working")]);
+        let h = live_log_html(&p, false);
+        assert!(h.contains("pill ok\">running"), "{h}");
+        assert!(!h.contains("last run"));
+
+        let (_d, p) = live_file(&[ev("say", "done"), ev("end", "ok")]);
+        let h = live_log_html(&p, false);
+        assert!(h.contains("last run") && !h.contains("running"), "{h}");
+        assert!(h.contains("class=\"ev end\""));
+
+        let (_d, p) = live_file(&[ev("end", "timeout")]);
+        assert!(live_log_html(&p, false).contains("class=\"ev end bad\""));
+
+        // an open run nobody has written to for a while is not running
+        let (_d, p) = live_file(&[ev("say", "stuck")]);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let h = live_log_html(&p, false);
+        assert!(h.contains("last run") && h.contains("10 min ago"), "{h}");
+        // ... unless the orchestrator holds a running job for the ticket (a long silent stretch)
+        let h = live_log_html(&p, true);
+        assert!(h.contains("pill ok\">running"), "{h}");
+    }
+
+    #[test]
+    fn the_live_log_of_a_ticket_without_one_is_a_quiet_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = live_log_html(&dir.path().join("t9.jsonl"), false);
+        assert!(
+            h.contains("No agent run recorded for this ticket yet."),
+            "{h}"
+        );
+    }
+
+    const DIFF: &str = "diff --git a/src/a.py b/src/a.py\nindex 1..2 100644\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1,3 +1,4 @@\n keep\n-old <b>\n+new <b>\n+added\n keep2\ndiff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+hello\n";
+
+    #[test]
+    fn the_release_button_is_offered_only_when_a_promote_workflow_is_set() {
+        let with = deploy_steps(
+            "o/r",
+            "dev",
+            "main",
+            Some("promote.yml"),
+            false,
+            (7, "tok<1>"),
+        );
+        assert!(with.contains("action=\"/tickets/7/promote\""), "{with}");
+        assert!(
+            with.contains("Release to production") && with.contains("value=\"minor\" selected")
+        );
+        assert!(
+            with.contains("value=\"tok&lt;1&gt;\""),
+            "the token is escaped"
+        );
+        let without = deploy_steps("o/r", "dev", "main", None, false, (7, "tok"));
+        assert!(!without.contains("/promote\""), "{without}");
+        // a name that is not a file name is no workflow, so no button either
+        let odd = deploy_steps("o/r", "dev", "main", Some("../x"), false, (7, "tok"));
+        assert!(!odd.contains("/promote\""), "{odd}");
+    }
+
+    #[test]
+    fn a_diff_becomes_collapsible_files_with_counts_and_escaped_text() {
+        let h = render_diff(DIFF);
+        assert!(h.contains("2 files changed"));
+        assert!(h.contains("src/a.py") && h.contains("n.txt"));
+        assert!(
+            h.contains("<span class=\"add-n\">+2</span> <span class=\"del-n\">-1</span>"),
+            "{h}"
+        );
+        assert!(
+            h.contains("old &lt;b&gt;") && !h.contains("old <b>"),
+            "text is escaped"
+        );
+        assert!(h.contains("dl add") && h.contains("dl del") && h.contains("dl hunk"));
+        assert!(h.contains("new file"));
+    }
+
+    #[test]
+    fn line_numbers_follow_the_hunk_header() {
+        let h = render_diff(DIFF);
+        assert!(h.contains("<span class=\"no\">1</span><span class=\"no\">1</span><span class=\"tx\">keep</span>"), "{h}");
+        assert!(h.contains("<span class=\"no\"></span><span class=\"no\">3</span><span class=\"tx\">added</span>"), "{h}");
+    }
+
+    #[test]
+    fn something_that_is_not_a_diff_renders_to_nothing_so_the_page_can_fall_back() {
+        assert_eq!(render_diff("+ new line"), "");
+    }
+
+    #[test]
+    fn a_diff_is_counted_without_its_headers() {
+        let diff = "diff --git a/x.sql b/x.sql\nnew file mode 100644\n--- /dev/null\n+++ b/x.sql\n@@ -0,0 +1,2 @@\n+one\n+two\ndiff --git a/y.py b/y.py\n--- a/y.py\n+++ b/y.py\n@@ -1,2 +1,2 @@\n--- a comment line that was removed\n+new\n context\n";
+        assert_eq!(diff_stats(diff), (2, 3, 1));
+        assert_eq!(diff_stats("not a diff"), (0, 0, 0));
+    }
+
+    #[test]
+    fn the_risk_of_a_plan_is_the_line_that_says_so() {
+        assert_eq!(
+            risk_line("Steps:\n1. a\n\n  Risk: a lock on 4 M rows.\nmore"),
+            Some("Risk: a lock on 4 M rows.")
+        );
+        assert_eq!(risk_line("risk: lower case"), Some("risk: lower case"));
+        assert_eq!(risk_line("No such line. Risky business."), None);
+        assert_eq!(risk_line("risk:"), None);
+    }
+
+    #[test]
+    fn a_card_is_folded_by_its_heading_and_anything_else_is_left_alone() {
+        let card =
+            "<div class=\"card\" style=\"margin:1rem 0\"><h2>Where it goes</h2><p>x</p></div>"
+                .to_string();
+        assert_eq!(
+            fold(card.clone(), false),
+            "<details class=\"fold\"><summary>Where it goes</summary><div class=\"in\"><p>x</p></div></details>"
+        );
+        assert!(fold(card, true).contains("<details class=\"fold\" open>"));
+        assert_eq!(fold(String::new(), false), "");
+        assert_eq!(fold("<p>other</p>".into(), false), "<p>other</p>");
+    }
+
+    #[test]
+    fn the_stepper_marks_where_a_ticket_stands() {
+        let h = stepper("awaiting_approval", false, false, false);
+        assert!(h.contains("step done") && h.contains("step stop"));
+        let h = stepper("failed", true, true, true);
+        assert!(h.contains("step fail"));
+        assert!(!stepper("closed_rejected", false, false, false).contains("step done"));
+    }
+
+    #[test]
+    fn events_read_as_sentences() {
+        let d = serde_json::json!({"level": 2, "to": "awaiting_approval", "reasons": ["database migration"]});
+        let (text, class, _, note) = describe_event_full("ticket.triaged", &d);
+        assert!(text.contains("level 2") && text.contains("waiting for a person"));
+        assert_eq!(class, "warn");
+        assert!(note.contains("database migration"));
+        assert_eq!(who("console:admin"), "you");
+        assert_eq!(who("orchestrator"), "tasklane");
+    }
+
+    #[test]
+    fn the_card_for_a_waiting_ticket_lists_the_questions_escaped_and_posts_to_the_message_form() {
+        let qs = vec![
+            "Delete for good or move to `_backup`?".to_string(),
+            "What about <ignored> documents?".to_string(),
+        ];
+        let h = needs_info_card(158, &qs, "tok\"en");
+        assert!(h.contains("Answer the agent's question"));
+        assert!(
+            h.contains("<li style=\"margin:.25rem 0\">Delete for good or move to `_backup`?</li>")
+        );
+        assert!(h.contains("What about &lt;ignored&gt; documents?") && !h.contains("<ignored>"));
+        assert!(h.contains("action=\"/tickets/158/message\""));
+        assert!(
+            h.contains("value=\"tok&quot;en\""),
+            "the token is escaped: {h}"
+        );
+        assert!(h.contains("<textarea name=\"body\"") && h.contains("required"));
+    }
+
+    #[test]
+    fn a_card_without_questions_points_to_the_issue_and_still_has_the_box() {
+        let h = needs_info_card(7, &[], "t");
+        assert!(h.contains("comment the agent left on the issue") && !h.contains("<ol"));
+        assert!(h.contains("<textarea"));
+    }
 }
