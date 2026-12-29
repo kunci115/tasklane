@@ -195,7 +195,7 @@ pub async fn page(
     }
     b.push_str("</div>");
     // Agent card
-    let ready = (has_key || agent.sandbox == "none" && has_key) && (sandbox == "docker" || allowed);
+    let ready = (has_key || agent.sandbox == "none") && (sandbox == "docker" || allowed);
     b.push_str("<div class=\"card\"><div class=\"row tight\" style=\"align-items:center\"><h2 style=\"margin:0\">Agent (Claude)</h2>");
     b.push_str(if ready {
         "<span class=\"pill ok\">ready</span>"
