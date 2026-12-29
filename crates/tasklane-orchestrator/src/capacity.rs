@@ -36,6 +36,7 @@ fn mem_available() -> Option<u64> {
 /// Available memory in MB given the total, page size and used page counts.
 /// Used pages are wired, active and swap held; the rest is available. This errs
 /// toward less room, which is the safe side for an admission brake.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn macos_available_mb(total: u64, page_kb: u64, wired: u64, active: u64, swap: u64) -> u64 {
     let used = wired.saturating_add(active).saturating_add(swap);
     total.saturating_sub(used.saturating_mul(page_kb)) / 1024
