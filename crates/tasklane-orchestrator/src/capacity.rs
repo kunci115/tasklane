@@ -128,7 +128,11 @@ pub(crate) fn shortfall(cfg: &Config) -> Option<String> {
     // The cleaner's hard watermark holds new runs too, before the old fixed floor is reached. The state is
     // remembered with a margin (hysteresis), so runs do not start and stop around the line.
     if cfg.gc.mode != GcMode::Off {
-        let path = cfg.gc.df_path.clone().unwrap_or_else(|| cfg.data_dir.clone());
+        let path = cfg
+            .gc
+            .df_path
+            .clone()
+            .unwrap_or_else(|| cfg.data_dir.clone());
         if let Some(free) = crate::gc::disk::free_bytes_blocking(&path) {
             let state = cfg.gc.live.observe(free, &cfg.gc.marks);
             if state >= DiskState::Hard {
@@ -162,7 +166,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_meminfo_parser_reads_the_available_line() {
-        assert_eq!(mem_available_mb("MemTotal: 61262848 kB\nMemAvailable:   54534144 kB\n"), Some(53256));
+        assert_eq!(
+            mem_available_mb("MemTotal: 61262848 kB\nMemAvailable:   54534144 kB\n"),
+            Some(53256)
+        );
         assert_eq!(mem_available_mb("MemTotal: 1 kB\n"), None);
         assert_eq!(mem_available_mb("MemAvailable:   0 kB\n"), Some(0));
     }
