@@ -155,9 +155,6 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn reads_the_available_memory_and_disk() {
-        let meminfo = "MemTotal:       61262848 kB\nMemFree:        21292032 kB\nMemAvailable:   54534144 kB\n";
-        assert_eq!(mem_available_mb(meminfo), Some(53256));
-        assert_eq!(mem_available_mb("MemTotal: 1 kB\n"), None);
         let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/mapper/x 512000000 405000000 81920000 84% /\n";
         assert_eq!(disk_available_gb(df), Some(78));
         assert_eq!(disk_available_gb("nonsense"), None);

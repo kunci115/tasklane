@@ -60,7 +60,7 @@ fn ratio(bytes: u64, earlier: &[u64]) -> Option<(u64, f64)> {
         return None;
     }
     let usual = earlier.iter().sum::<u64>() / earlier.len() as u64;
-    (usual > 0).then(|| (usual, bytes as f64 / usual as f64))
+    (usual > 0).then_some((usual, bytes as f64 / usual as f64))
 }
 
 fn class_totals(items: &[Item], class: Class) -> Value {
