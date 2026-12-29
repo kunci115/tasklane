@@ -171,6 +171,7 @@ mod tests {
         assert_eq!(mem_available_mb("MemAvailable:   0 kB\n"), Some(0));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn macos_available_subtracts_wired_active_and_swap() {
         // 16 GiB machine, 4 KiB pages, 1 GiB wired + 512 MiB active -> 14.5 GiB free.
