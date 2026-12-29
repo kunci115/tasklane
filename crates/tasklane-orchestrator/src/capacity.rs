@@ -33,6 +33,14 @@ fn mem_available() -> Option<u64> {
         .and_then(|t| mem_available_mb(&t))
 }
 
+/// Available memory in MB given the total, page size and used page counts.
+/// Used pages are wired, active and swap held; the rest is available. This errs
+/// toward less room, which is the safe side for an admission brake.
+fn macos_available_mb(total: u64, page_kb: u64, wired: u64, active: u64, swap: u64) -> u64 {
+    let used = wired.saturating_add(active).saturating_add(swap);
+    total.saturating_sub(used.saturating_mul(page_kb)) / 1024
+}
+
 #[cfg(target_os = "macos")]
 fn mem_available() -> Option<u64> {
     let out = |cmd: &str| -> Option<u64> {
@@ -68,15 +76,6 @@ fn mem_available() -> Option<u64> {
     let active = pages("Pages active")?;
     let swap = pages("Swap occupied")?;
     Some(macos_available_mb(total, page_kb, wired, active, swap))
-}
-
-/// Available memory in MB given the total, page size and used page counts.
-/// Used pages are wired, active and swap held; the rest is available. This errs
-/// toward less room, which is the safe side for an admission brake.
-#[cfg(target_os = "macos")]
-fn macos_available_mb(total: u64, page_kb: u64, wired: u64, active: u64, swap: u64) -> u64 {
-    let used = wired.saturating_add(active).saturating_add(swap);
-    total.saturating_sub(used.saturating_mul(page_kb)) / 1024
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -171,7 +170,6 @@ mod tests {
         assert_eq!(mem_available_mb("MemAvailable:   0 kB\n"), Some(0));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn macos_available_subtracts_wired_active_and_swap() {
         // 16 GiB machine, 4 KiB pages, 1 GiB wired + 512 MiB active -> 14.5 GiB free.
